@@ -27,7 +27,10 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 ```
-Some tests run only on a Mac, because access lists and the sandbox exist only there. CI runs on Linux.
+Some tests run only on a Mac, because access lists and the sandbox exist only there. CI runs both on Linux and on macOS.
+
+## This repo is public
+Each push is public at once, also a branch and a commit text. No plan, report, private name or path of a computer enters it.
 
 ## Text
 Short sentences in simple English. Each text that an agent reads names the next command.

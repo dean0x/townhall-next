@@ -1,20 +1,22 @@
 name: CI
 
-on: push
+on:
+  pull_request:
+  push:
+    branches: [main]
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: never
 
 jobs:
-  # The one gate. Each check is a step, so a push starts one machine.
-  ci:
+  linux:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -33,3 +35,29 @@ jobs:
           cargo metadata --locked --no-deps --format-version 1 | jq -e
           '[.packages[] | select(.name == "hall-core") | .dependencies[] | select(.kind == null) | .name]
           - ["serde", "toml", "blake3"] == []'
+
+  # Access lists and the sandbox exist only here.
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the toolchain of rust-toolchain.toml
+        run: rustup toolchain install
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+
+  # The one gate. A job that failed, was skipped or was cancelled closes it.
+  ci:
+    needs: [linux, macos]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require both jobs to pass
+        env:
+          LINUX: ${{ needs.linux.result }}
+          MACOS: ${{ needs.macos.result }}
+        run: test "$LINUX" = success && test "$MACOS" = success
