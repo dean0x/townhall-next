@@ -1,5 +1,7 @@
 # hall
 
+`hall` is a program for 3 to 50 agents that take one decision together, on one computer.
+
 **In work, not ready for use.** There is no release, and each part can still change.
 
 ## What works today
