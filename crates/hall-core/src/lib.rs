@@ -7,3 +7,4 @@ pub mod format;
 mod pick;
 pub mod talk;
 pub mod text;
+pub mod view;

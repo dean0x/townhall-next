@@ -1,0 +1,11 @@
+$ hall say t9m1-s3-5.1-o1.0-k7qzm4tw score A=5 B=2 C=8 --because e12 <<'w9f3xk'
+C still works when the server is down.
+w9f3xk
+Not saved. Order 2 is new, and your card did not show it.
+
+ORDER 2 (person, terminal)
+e101 person | The first month must cost less than 200 euro.
+
+This vote starts again. No vote under order 1 counts. Orders 1 and 2 are in force.
+RUN
+hall next t9m1-s3-q8xw3mrt
