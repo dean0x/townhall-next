@@ -1,0 +1,559 @@
+#![allow(clippy::unwrap_used)]
+
+mod support;
+
+use std::time::Duration;
+
+use hall_core::engine::{Control, Input, Refusal, Reply, Rule, Stop};
+use hall_core::entry::{Door, EntryNo, SeatId};
+use hall_core::talk::{MAIN, RULES, Shown, Talk};
+use hall_core::text::OptionId;
+use hall_core::view::{
+    CliCard, Data, Output, ReadEntry, Receipt, Request, SeatCard, ViewError, ViewKind, Viewer,
+    render,
+};
+use support::{KEY, Play, replay, rid, seat};
+
+const WORD: &str = "t9m1-seat-word";
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Batch {
+    Facts,
+    Option,
+    First,
+    Last,
+    NewLast,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Stage {
+    Fact,
+    Option,
+    First,
+    Object,
+    Answer,
+    Last,
+    Ruling,
+    Restart,
+    Ruled,
+    StoppedFact,
+    StoppedVote,
+}
+
+#[derive(Clone, Copy)]
+enum Access {
+    No,
+    Own,
+    All,
+}
+
+use Access::{All, No, Own};
+use Batch::{Facts, First, Last, NewLast, Option as Options};
+
+// Each row says who can see each batch, regardless of the view.
+const ACCESS: [[Access; 5]; 11] = [
+    // Facts  Options First Last  New last
+    [Own, No, No, No, No],     // Fact
+    [All, Own, No, No, No],    // Option
+    [All, All, Own, No, No],   // First
+    [All, All, Own, No, No],   // Object
+    [All, All, Own, No, No],   // Answer
+    [All, All, Own, Own, No],  // Last
+    [All, All, All, All, No],  // Ruling
+    [All, All, No, No, Own],   // Restart at last
+    [All, All, All, All, All], // Ruled after restart
+    [Own, No, No, No, No],     // Stop before fact close
+    [All, All, All, No, No],   // Stop before first close
+];
+
+struct Sample {
+    batch: Batch,
+    author: SeatId,
+    id: EntryNo,
+    marker: String,
+    ballot: Option<Ballot>,
+}
+
+struct Ballot {
+    scores: [u8; 3],
+    citations: String,
+}
+
+#[derive(Clone, Copy)]
+enum Seen {
+    None,
+    Body,
+    Score,
+    Both,
+}
+
+impl Stage {
+    fn allows(self, sample: &Sample, viewer: Viewer) -> bool {
+        match ACCESS[self as usize][sample.batch as usize] {
+            No => false,
+            Own => viewer == Viewer::Seat(sample.author),
+            All => true,
+        }
+    }
+
+    fn on_card(self, sample: &Sample, viewer: Viewer) -> Seen {
+        match (self, sample.batch) {
+            (
+                Self::Option
+                | Self::First
+                | Self::Object
+                | Self::Last
+                | Self::Restart
+                | Self::StoppedVote,
+                Facts,
+            )
+            | (
+                Self::First
+                | Self::Object
+                | Self::Answer
+                | Self::Last
+                | Self::Restart
+                | Self::StoppedVote,
+                Options,
+            ) => Seen::Body,
+            (Self::Answer, Facts) if viewer == Viewer::Seat(seat(1)) => Seen::Body,
+            (Self::Last, First) if viewer == Viewer::Seat(sample.author) => Seen::Both,
+            _ => Seen::None,
+        }
+    }
+}
+
+fn has_citations(text: &str, citations: &str) -> bool {
+    let phrase = format!(", because {citations}");
+    text.match_indices(&phrase).any(|(i, _)| {
+        matches!(
+            text.as_bytes().get(i + phrase.len()),
+            None | Some(b'\n' | b'.')
+        )
+    })
+}
+
+fn examine(text: &str, sample: &Sample, seen: Seen, stage: Stage, view: ViewKind) {
+    assert_eq!(
+        text.contains(&sample.marker),
+        matches!(seen, Seen::Body | Seen::Both),
+        "Body: {stage:?} {view:?} {}",
+        sample.id,
+    );
+    if let Some(ballot) = &sample.ballot {
+        let score = matches!(seen, Seen::Score | Seen::Both);
+        for (label, value) in ['A', 'B', 'C'].into_iter().zip(ballot.scores) {
+            let prefix = format!("{label}={value}");
+            let present = text.match_indices(&prefix).any(|(i, _)| {
+                !text
+                    .as_bytes()
+                    .get(i + prefix.len())
+                    .is_some_and(u8::is_ascii_digit)
+            });
+            assert_eq!(present, score, "Score: {stage:?} {view:?} {}", sample.id);
+        }
+        assert_eq!(
+            has_citations(text, &ballot.citations),
+            score,
+            "Citations: {stage:?} {view:?} {}",
+            sample.id
+        );
+    }
+}
+
+fn examine_counts(out: &Output, stage: Stage, kind: ViewKind, samples: &[Sample]) {
+    // These are the only results in the fixture. Stop releases history, not an unclosed tally.
+    let expected = match stage {
+        Stage::Ruling => [Some((First, [6, 24, 18])), Some((Last, [15, 15, 18]))],
+        Stage::Ruled => [None, Some((NewLast, [24, 6, 9]))],
+        _ => [None, None],
+    };
+    let summary = matches!(
+        kind,
+        ViewKind::Result | ViewKind::ResultJson | ViewKind::Why
+    );
+    for (title, tally) in ["First vote:", "Last vote:"].into_iter().zip(expected) {
+        assert_eq!(
+            out.text.contains(title),
+            summary && tally.is_some(),
+            "Tally: {stage:?} {kind:?}"
+        );
+    }
+    let point_lines = out
+        .text
+        .lines()
+        .filter(|line| {
+            ["A: ", "B: ", "C: "]
+                .iter()
+                .any(|label| line.starts_with(label))
+        })
+        .count();
+    assert_eq!(
+        point_lines,
+        if summary {
+            3 * expected.iter().flatten().count()
+        } else {
+            0
+        }
+    );
+
+    // There is no JSON serializer in the lock file. Check all fields that can hold vote data.
+    match (kind, &out.data) {
+        (ViewKind::ResultJson, Some(Data::Result(data))) => {
+            assert_eq!(
+                data.ready,
+                matches!(
+                    stage,
+                    Stage::Ruling | Stage::Ruled | Stage::StoppedFact | Stage::StoppedVote
+                )
+            );
+            for (tally, want) in [&data.first, &data.last].into_iter().zip(expected) {
+                if let Some((batch, sums)) = want {
+                    let tally = tally.as_ref().unwrap();
+                    let ids: Vec<_> = samples
+                        .iter()
+                        .filter(|s| s.batch == batch)
+                        .map(|s| s.id)
+                        .collect();
+                    assert_eq!(tally.counted, ids);
+                    assert_eq!(tally.points.iter().map(|p| p.sum).collect::<Vec<_>>(), sums);
+                    let top = if batch == First {
+                        b'B'
+                    } else if batch == Last {
+                        b'C'
+                    } else {
+                        b'A'
+                    };
+                    assert_eq!(tally.top, [OptionId::new(top).unwrap()]);
+                    if batch == Last {
+                        let against = tally.against.as_ref().unwrap();
+                        assert_eq!(against.ballots, [ids[2]]);
+                        assert_eq!(against.option, OptionId::new(b'A').unwrap());
+                        assert_eq!(against.fact, Some(samples[1].id));
+                    } else {
+                        assert!(tally.against.is_none());
+                    }
+                } else {
+                    assert!(tally.is_none(), "Sealed tally: {stage:?}");
+                }
+            }
+            let minority = data.against_text.as_deref().unwrap_or("");
+            let reason = data.ruling_reason.as_deref().unwrap_or("");
+            for (i, sample) in samples.iter().enumerate() {
+                let seen = if matches!(stage, Stage::Ruling) && i == 1 {
+                    Seen::Body
+                } else {
+                    Seen::None
+                };
+                examine(minority, sample, seen, stage, kind);
+                examine(reason, sample, Seen::None, stage, kind);
+            }
+            assert_eq!(data.against_text.is_some(), matches!(stage, Stage::Ruling));
+            assert_eq!(data.ruling_reason.is_some(), matches!(stage, Stage::Ruled));
+            assert_eq!(data.ruling.is_some(), matches!(stage, Stage::Ruled));
+            for sample in samples {
+                assert!(!data.open_objections.contains(&sample.id));
+                examine(&data.next, sample, Seen::None, stage, kind);
+                examine(&data.talk, sample, Seen::None, stage, kind);
+            }
+        }
+        (ViewKind::DueJson, Some(Data::Due(data))) => {
+            for sample in samples {
+                examine(&data.talk, sample, Seen::None, stage, kind);
+                examine(&data.next, sample, Seen::None, stage, kind);
+            }
+        }
+        (_, None) => assert!(!matches!(kind, ViewKind::DueJson | ViewKind::ResultJson)),
+        _ => panic!("Unexpected data: {stage:?} {kind:?}"),
+    }
+}
+
+fn check(talk: &Talk, stage: Stage, samples: &[Sample], refusal: Reply) {
+    let viewers = [
+        Viewer::Seat(seat(1)),
+        Viewer::Seat(seat(2)),
+        Viewer::Seat(seat(3)),
+        Viewer::Person,
+        Viewer::Lead,
+    ];
+    for viewer in viewers {
+        let seat = match viewer {
+            Viewer::Seat(s) => s,
+            Viewer::Person | Viewer::Lead => seat(1),
+        };
+        let seat_card = || SeatCard {
+            seat,
+            key: &KEY,
+            wait: false,
+            elapsed: Duration::ZERO,
+        };
+        let cli = |page| CliCard {
+            seat: seat_card(),
+            word: WORD,
+            end: "endword",
+            page,
+        };
+        let receipt = |reply, submitted_pass| {
+            Request::Receipt(Receipt {
+                reply,
+                submitted_pass,
+                word: Some(WORD),
+            })
+        };
+        for &kind in ViewKind::ALL {
+            let reqs: Vec<_> = match kind {
+                ViewKind::CliCard => vec![(Request::CliCard(cli(1)), None)],
+                ViewKind::RelayCard => vec![(Request::RelayCard(seat_card()), None)],
+                ViewKind::ReadPage => vec![
+                    (Request::ReadPage(cli(1)), None),
+                    (Request::ReadPage(cli(2)), None),
+                ],
+                ViewKind::ReadEntry => samples
+                    .iter()
+                    .map(|s| {
+                        (
+                            Request::ReadEntry(ReadEntry {
+                                id: s.id,
+                                word: WORD,
+                            }),
+                            Some(s.id),
+                        )
+                    })
+                    .collect(),
+                ViewKind::Receipt => samples
+                    .iter()
+                    .flat_map(|s| {
+                        [
+                            (receipt(Reply::Saved(s.id), false), Some(s.id)),
+                            (receipt(Reply::Saved(s.id), true), None),
+                        ]
+                    })
+                    .chain([(receipt(refusal, false), None)])
+                    .collect(),
+                ViewKind::Due => vec![(Request::Due(()), None)],
+                ViewKind::DueJson => vec![(Request::DueJson(()), None)],
+                ViewKind::Watch => vec![(Request::Watch(Duration::ZERO), None)],
+                ViewKind::Result => vec![(Request::Result(()), None)],
+                ViewKind::ResultJson => vec![(Request::ResultJson(()), None)],
+                ViewKind::Why => std::iter::once((Request::Why(None), None))
+                    .chain(
+                        samples
+                            .iter()
+                            .map(|s| (Request::Why(Some(s.id)), Some(s.id))),
+                    )
+                    .collect(),
+            };
+            for (request, target) in reqs {
+                let is_card = matches!(
+                    kind,
+                    ViewKind::CliCard | ViewKind::ReadPage | ViewKind::RelayCard
+                );
+                let missing_page = matches!(&request, Request::ReadPage(card) if card.page == 2);
+                let not_a_seat = !matches!(viewer, Viewer::Seat(_));
+                let result = render(talk, MAIN, viewer, request);
+                if is_card && not_a_seat {
+                    assert!(matches!(result, Err(ViewError::Row)));
+                    continue;
+                }
+                let out = result.unwrap();
+                if missing_page {
+                    assert_eq!(out.exit, 2);
+                }
+                let whole_why = kind == ViewKind::Why && target.is_none();
+                if kind != ViewKind::Why || whole_why {
+                    examine_counts(&out, stage, kind, samples);
+                }
+                for (i, sample) in samples.iter().enumerate() {
+                    let this = target == Some(sample.id);
+                    let allowed = stage.allows(sample, viewer);
+                    let superseded = matches!(stage, Stage::Restart | Stage::Ruled)
+                        && matches!(sample.batch, First | Last);
+                    let seen = match kind {
+                        ViewKind::Why if allowed && (this || whole_why) => Seen::Both,
+                        ViewKind::ReadEntry if this && allowed && !not_a_seat && !superseded => {
+                            Seen::Both
+                        }
+                        ViewKind::Receipt if this && allowed => Seen::Score,
+                        ViewKind::CliCard | ViewKind::ReadPage | ViewKind::RelayCard
+                            if !missing_page =>
+                        {
+                            stage.on_card(sample, viewer)
+                        }
+                        ViewKind::Result | ViewKind::ResultJson
+                            if i == 1 && matches!(stage, Stage::Ruling) =>
+                        {
+                            Seen::Body
+                        }
+                        _ => Seen::None,
+                    };
+                    examine(&out.text, sample, seen, stage, kind);
+                    if let Some(page) = &out.page {
+                        assert!(
+                            !page.shown.ids.contains(&sample.id)
+                                || matches!(seen, Seen::Body | Seen::Both),
+                            "Page ID: {stage:?} {kind:?} {}",
+                            sample.id,
+                        );
+                    }
+                }
+            }
+        }
+    }
+    replay(talk);
+}
+
+fn collect(play: &mut Play, samples: &mut Vec<Sample>, n: u16, batch: Batch, kind: &str) {
+    let marker = format!("Quartz{kind}Seat{n}End");
+    let id = play.cast(n, &format!("{kind}\n{marker}"));
+    samples.push(Sample {
+        batch,
+        author: seat(n),
+        id,
+        marker,
+        ballot: None,
+    });
+}
+
+fn shown(play: &mut Play, n: u16, ids: Vec<EntryNo>) {
+    let reply = play.send(Input::Shown {
+        place: play.talk.current(MAIN).unwrap().0,
+        order: play.talk.newest_order(),
+        seat: seat(n),
+        shown: Shown {
+            ids,
+            page: 1,
+            act_card: true,
+            version: RULES,
+        },
+        door: Door::Relay,
+    });
+    assert_eq!(reply.exit(), 0);
+}
+
+fn vote(play: &mut Play, samples: &mut Vec<Sample>, n: u16, index: u8, batch: Batch) {
+    const CITES: [&[usize]; 9] = [
+        &[0, 1],
+        &[0, 2],
+        &[1, 0],
+        &[1, 2],
+        &[2, 0],
+        &[2, 1],
+        &[0, 1, 2],
+        &[1, 2, 0],
+        &[2, 0, 1],
+    ];
+    let ids: Vec<_> = CITES[usize::from(index)]
+        .iter()
+        .map(|&i| samples[i].id)
+        .collect();
+    let cites = ids.iter().map(ToString::to_string).collect::<Vec<_>>();
+    shown(play, n, ids);
+    let scores = [1 + index, 9 - index, (index + 4) % 9 + 1];
+    let [a, b, c] = scores;
+    let marker = format!("QuartzReason{index}End");
+    let id = play.cast(
+        n,
+        &format!(
+            "score A={a} B={b} C={c} --because {}\n{marker}",
+            cites.join(",")
+        ),
+    );
+    samples.push(Sample {
+        batch,
+        author: seat(n),
+        id,
+        marker,
+        ballot: Some(Ballot {
+            scores,
+            citations: cites.join(", "),
+        }),
+    });
+}
+
+fn stop(play: &mut Play) {
+    assert_eq!(
+        play.send(Input::Stop(Stop {
+            id: rid("stop"),
+            track: MAIN,
+            actor: Control::Terminal,
+            reason: None
+        }))
+        .exit(),
+        0
+    );
+}
+
+const BAD_CODE: Reply = Reply::Refused(Refusal::Code);
+
+#[test]
+fn every_view_keeps_each_batch_sealed_until_its_release() {
+    let mut play = Play::open(3, true, 27);
+    let mut samples = Vec::new();
+    collect(&mut play, &mut samples, 1, Facts, "fact");
+    check(&play.talk, Stage::Fact, &samples, BAD_CODE);
+    collect(&mut play, &mut samples, 2, Facts, "fact");
+    collect(&mut play, &mut samples, 3, Facts, "fact");
+    collect(&mut play, &mut samples, 1, Options, "option");
+    check(&play.talk, Stage::Option, &samples, BAD_CODE);
+    play.pass_due();
+    vote(&mut play, &mut samples, 1, 0, First);
+    let refusal = play.say(&play.code(2), "score A=4 B=5\nQuartzReason0End");
+    assert_eq!(refusal.exit(), 2);
+    check(&play.talk, Stage::First, &samples, refusal);
+    vote(&mut play, &mut samples, 2, 1, First);
+    vote(&mut play, &mut samples, 3, 2, First);
+    play.cast(2, "objection --to C\nThe slope is steep.");
+    check(&play.talk, Stage::Object, &samples, BAD_CODE);
+    play.pass_due();
+    check(&play.talk, Stage::Answer, &samples, BAD_CODE);
+    play.pass_due();
+    vote(&mut play, &mut samples, 1, 3, Last);
+    check(&play.talk, Stage::Last, &samples, BAD_CODE);
+    let old_revision = play.code(1);
+    vote(&mut play, &mut samples, 2, 4, Last);
+    vote(&mut play, &mut samples, 3, 5, Last);
+    check(&play.talk, Stage::Ruling, &samples, BAD_CODE);
+
+    // An unused revision from the old vote must yield only the new order.
+    assert_eq!(play.order(None).exit(), 0);
+    let refusal = play.say(&old_revision, "score A=4 B=6 C=8\nQuartzReason3End");
+    assert_eq!(
+        refusal,
+        Reply::Refused(Refusal::NewOrder { card: 0, newest: 1 })
+    );
+    vote(&mut play, &mut samples, 1, 6, NewLast);
+    check(&play.talk, Stage::Restart, &samples, refusal);
+    vote(&mut play, &mut samples, 2, 7, NewLast);
+    vote(&mut play, &mut samples, 3, 8, NewLast);
+    assert_eq!(
+        play.send(Input::Rule(Rule {
+            id: rid("rule"),
+            track: MAIN,
+            actor: Control::Terminal,
+            run: 1,
+            choice: OptionId::new(b'A'),
+            reason: "Rule for the path."
+        }))
+        .exit(),
+        0
+    );
+    check(&play.talk, Stage::Ruled, &samples, BAD_CODE);
+}
+
+#[test]
+fn stop_releases_vote_history_but_not_an_unfinished_collect() {
+    let mut play = Play::open(3, false, 3);
+    let mut samples = Vec::new();
+    collect(&mut play, &mut samples, 1, Facts, "fact");
+    collect(&mut play, &mut samples, 2, Facts, "fact");
+    let mut stopped = Play::open(3, false, 3);
+    stopped.talk = play.talk.clone();
+    stop(&mut stopped);
+    check(&stopped.talk, Stage::StoppedFact, &samples, BAD_CODE);
+    collect(&mut play, &mut samples, 3, Facts, "fact");
+    collect(&mut play, &mut samples, 1, Options, "option");
+    play.pass_due();
+    vote(&mut play, &mut samples, 1, 0, First);
+    stop(&mut play);
+    check(&play.talk, Stage::StoppedVote, &samples, BAD_CODE);
+}
