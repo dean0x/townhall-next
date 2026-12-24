@@ -2,7 +2,9 @@
 
 mod support;
 
-use hall_core::talk::MAIN;
+use hall_core::engine::{Input, Planned};
+use hall_core::entry::{Action, Arrival, Door, Draft, Entry, EntryNo, PartKey, TrackId};
+use hall_core::talk::{Act, ApplyError, MAIN, Outcome, Payload, Talk, apply};
 use hall_core::view::{Request, Viewer, render};
 use support::{Play, replay};
 
@@ -63,4 +65,114 @@ fn why_reports_no_changes_only_if_both_votes_count() {
         assert!(!text.contains("changed top options:"));
         replay(&play.talk);
     }
+}
+
+#[test]
+fn saved_tracks_and_slots_keep_distinct_acts_and_closes() {
+    const OTHER: TrackId = TrackId { panel: 1, grp: 2 };
+    let mut play = Play::open(3, false, 2);
+    let mut start = play.talk.entries().last().unwrap().row.clone();
+    assert!(matches!(start.data.value, Payload::Start(_)));
+    start.place.track = OTHER;
+    let start_id = EntryNo::new(5).unwrap();
+    let before = play.talk.clone();
+    let mut wrong_start = start.clone();
+    wrong_start.place.step = 2;
+    let wrong = Planned {
+        n: start_id,
+        draft: Draft {
+            row: wrong_start,
+            body: None,
+        },
+    };
+    assert_eq!(wrong.apply(&mut play.talk), Err(ApplyError::Row));
+    assert!(play.talk == before, "A noninitial start created a track");
+    let start = Planned {
+        n: start_id,
+        draft: Draft {
+            row: start,
+            body: None,
+        },
+    };
+    assert_eq!(
+        start.apply(&mut play.talk),
+        Ok(()),
+        "The second track could not start"
+    );
+    let fact = play.cast(1, "fact\nA north map.");
+    let mut row = play.talk.entry(fact).unwrap().row.clone();
+    row.place.track = OTHER;
+    let mut acts = Vec::new();
+    for (n, slot) in [(1, ""), (1, "south"), (2, "")] {
+        row.action = Action::Say {
+            key: PartKey {
+                seat: support::seat(n),
+                slot: slot.into(),
+                rev: 0,
+                part: 0,
+            },
+            kind: "fact".into(),
+            arrival: Arrival::OnTime,
+        };
+        row.data.value = Payload::Say(Act::Text {
+            target: None,
+            because: vec![],
+        });
+        row.door = Door::Relay;
+        let id = EntryNo::new(u64::try_from(play.talk.entries().count()).unwrap() + 1).unwrap();
+        let draft = Draft {
+            row: row.clone(),
+            body: Some(format!("Source {id} has its map.")),
+        };
+        Planned { n: id, draft }.apply(&mut play.talk).unwrap();
+        acts.push(id);
+    }
+    let main = play.talk.current(MAIN).unwrap().0;
+    let other = play.talk.current(OTHER).unwrap().0;
+    assert_ne!(main, other);
+    let main_key = play.talk.entry(fact).unwrap().row.act_key();
+    assert!(main_key != play.talk.entry(acts[0]).unwrap().row.act_key());
+    assert!(
+        play.talk.entry(acts[0]).unwrap().row.act_key()
+            != play.talk.entry(acts[1]).unwrap().row.act_key()
+    );
+    play.send_at(Input::Limit(OTHER), 900);
+    assert_eq!(play.talk.close_for(other).unwrap().counted, acts);
+    assert!(play.talk.close_for(main).is_none());
+    play.send_at(Input::Limit(MAIN), 900);
+    assert_eq!(play.talk.close_for(main).unwrap().counted, [fact]);
+    assert_eq!(
+        play.talk.result(MAIN).unwrap().outcome,
+        Some(Outcome::TooFew)
+    );
+    assert_eq!(play.talk.current(OTHER).unwrap().0.step, 2);
+    play.send_at(Input::Limit(OTHER), 900);
+    play.send_at(Input::Limit(OTHER), 600);
+    assert_eq!(
+        play.talk.result(OTHER).unwrap().outcome,
+        Some(Outcome::TooFew)
+    );
+    replay(&play.talk);
+}
+
+#[test]
+fn replay_refuses_an_unknown_rules_number_without_a_change() {
+    let play = Play::open(3, false, 3);
+    let mut target = Talk::new(play.talk.id().clone(), play.talk.format().clone());
+    let before = target.clone();
+    let open = play.talk.entries().next().unwrap();
+    let mut row = open.row.clone();
+    row.data.rules = 0;
+    let entry = Entry {
+        row,
+        n: open.n,
+        hash: Some([1; 32]),
+        sum: [2; 32],
+    };
+    assert_eq!(
+        apply(&mut target, entry, open.body.clone()),
+        Err(ApplyError::Rules)
+    );
+    assert!(target == before, "An old rules number changed the state");
+    replay(&play.talk);
 }

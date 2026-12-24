@@ -434,8 +434,16 @@ pub(crate) fn apply_saved(talk: &mut Talk, entry: Saved) -> Result<(), ApplyErro
             log.rows += 1;
         }
         (A::Record { .. }, P::Start(_)) => {
-            let track = talk.tracks.get_mut(&id).ok_or(ApplyError::Row)?;
+            use std::collections::btree_map::Entry;
+
             let key = (row.place.step, row.place.lap);
+            let track = match talk.tracks.entry(id) {
+                Entry::Occupied(track) => track.into_mut(),
+                Entry::Vacant(track) if key == (1, 1) && row.place.run == 0 => {
+                    track.insert(Track::default())
+                }
+                Entry::Vacant(_) => return Err(ApplyError::Row),
+            };
             if track.laps.contains_key(&key) || row.place.run != track.run {
                 return Err(ApplyError::Row);
             }
