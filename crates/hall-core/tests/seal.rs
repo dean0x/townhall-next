@@ -5,8 +5,8 @@ mod support;
 use std::time::Duration;
 
 use hall_core::engine::{Control, Input, Refusal, Reply, Rule, Stop};
-use hall_core::entry::{Door, EntryNo, SeatId};
-use hall_core::talk::{MAIN, RULES, Shown, Talk};
+use hall_core::entry::{EntryNo, SeatId};
+use hall_core::talk::{MAIN, Outcome, Talk};
 use hall_core::text::OptionId;
 use hall_core::view::{
     CliCard, Data, Output, ReadEntry, Receipt, Request, SeatCard, ViewError, ViewKind, Viewer,
@@ -206,6 +206,14 @@ fn examine_counts(out: &Output, stage: Stage, kind: ViewKind, samples: &[Sample]
                     stage,
                     Stage::Ruling | Stage::Ruled | Stage::StoppedFact | Stage::StoppedVote
                 )
+            );
+            assert_eq!(
+                data.outcome,
+                match stage {
+                    Stage::StoppedFact | Stage::StoppedVote => Some(Outcome::Stopped),
+                    Stage::Ruled => Some(Outcome::Ruled),
+                    _ => None,
+                }
             );
             for (tally, want) in [&data.first, &data.last].into_iter().zip(expected) {
                 if let Some((batch, sums)) = want {
@@ -414,22 +422,6 @@ fn collect(play: &mut Play, samples: &mut Vec<Sample>, n: u16, batch: Batch, kin
     });
 }
 
-fn shown(play: &mut Play, n: u16, ids: Vec<EntryNo>) {
-    let reply = play.send(Input::Shown {
-        place: play.talk.current(MAIN).unwrap().0,
-        order: play.talk.newest_order(),
-        seat: seat(n),
-        shown: Shown {
-            ids,
-            page: 1,
-            act_card: true,
-            version: RULES,
-        },
-        door: Door::Relay,
-    });
-    assert_eq!(reply.exit(), 0);
-}
-
 fn vote(play: &mut Play, samples: &mut Vec<Sample>, n: u16, index: u8, batch: Batch) {
     const CITES: [&[usize]; 9] = [
         &[0, 1],
@@ -447,7 +439,7 @@ fn vote(play: &mut Play, samples: &mut Vec<Sample>, n: u16, index: u8, batch: Ba
         .map(|&i| samples[i].id)
         .collect();
     let cites = ids.iter().map(ToString::to_string).collect::<Vec<_>>();
-    shown(play, n, ids);
+    play.show(n, ids);
     let scores = [1 + index, 9 - index, (index + 4) % 9 + 1];
     let [a, b, c] = scores;
     let marker = format!("QuartzReason{index}End");

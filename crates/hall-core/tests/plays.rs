@@ -2,11 +2,17 @@
 
 mod support;
 
-use hall_core::engine::{Input, Planned};
-use hall_core::entry::{Action, Arrival, Door, Draft, Entry, EntryNo, PartKey, TrackId};
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
+
+use hall_core::engine::{Control, Input, Planned, Refusal, Reply, Rule, Say};
+use hall_core::entry::{
+    Action, Arrival, Door, Draft, Entry, EntryNo, PartKey, Place, SeatId, TrackId,
+};
 use hall_core::talk::{Act, ApplyError, MAIN, Outcome, Payload, Talk, apply};
-use hall_core::view::{Request, Viewer, render};
-use support::{Play, replay};
+use hall_core::text::{AnswerInput, OptionId};
+use hall_core::view::{Data, Output, Request, SeatCard, Viewer, render};
+use support::{KEY, Play, replay, rid, seat};
 
 fn first(seats: u16, ruling: bool) -> Play {
     let mut play = Play::open(seats, ruling, 1);
@@ -175,4 +181,552 @@ fn replay_refuses_an_unknown_rules_number_without_a_change() {
     );
     assert!(target == before, "An old rules number changed the state");
     replay(&play.talk);
+}
+
+const NORTH: &str = "score A=8 B=3\nNorth is level.";
+
+fn place(play: &Play) -> Place {
+    play.talk.current(MAIN).unwrap().0
+}
+
+fn lapse(play: &mut Play, step: u16) {
+    let (place, plan) = play.talk.current(MAIN).unwrap();
+    if place.step == step && play.talk.result(MAIN).is_none_or(|r| r.outcome.is_none()) {
+        play.send_at(Input::Limit(MAIN), plan.limit.as_secs());
+    }
+}
+
+fn ballots(play: &mut Play, voters: u16, answer: &str) -> Vec<EntryNo> {
+    let holding = play.talk.due(MAIN).unwrap().holding;
+    let mut seats: Vec<_> = (1..=voters).collect();
+    // Let seats that do not hold the step act before it can close.
+    seats.sort_by_key(|&n| holding.contains(&seat(n)));
+    seats.into_iter().map(|s| play.cast(s, answer)).collect()
+}
+
+fn end(play: &Play, outcome: Outcome) {
+    assert_eq!(play.talk.result(MAIN).unwrap().outcome, Some(outcome));
+    replay(&play.talk);
+}
+
+fn rule(play: &mut Play, run: u32, choice: u8) -> Reply {
+    play.send(Input::Rule(Rule {
+        id: rid("pick"),
+        track: MAIN,
+        actor: Control::Terminal,
+        run,
+        choice: OptionId::new(choice),
+        reason: "Use the route on public land.",
+    }))
+}
+
+#[test]
+fn late_rulings_and_orders_for_the_wrong_step_do_not_change_the_talk() {
+    let mut play = first(3, true);
+    assert_eq!(play.order(Some("last")), Refusal::OrderStep.into());
+    ballots(&mut play, 3, NORTH);
+    play.pass_due();
+    let used = play.code(1);
+    let receipt = play.say(&used, NORTH);
+    let unused = play.code(1);
+    play.cast(2, NORTH);
+    play.cast(3, NORTH);
+    assert_eq!(play.order(Some("ruling")), Refusal::OrderStep.into());
+    assert!(matches!(
+        play.order(None),
+        Reply::Ordered {
+            restart: Some(5),
+            voided: 3,
+            ..
+        }
+    ));
+    let before = play.talk.clone();
+    assert_eq!(
+        rule(&mut play, 0, b'A'),
+        Refusal::WrongRun { current: 1 }.into()
+    );
+    assert_eq!(play.say(&unused, NORTH).exit(), 4);
+    assert_eq!(play.say(&used, "pass"), receipt);
+    assert!(play.talk == before, "A stale request changed the talk");
+    assert_eq!(play.talk.due(MAIN).unwrap().seats.len(), 3);
+    let current = ballots(&mut play, 3, NORTH);
+    assert_eq!(rule(&mut play, 1, b'B').exit(), 0);
+    assert_eq!(
+        play.talk
+            .result(MAIN)
+            .unwrap()
+            .last
+            .as_ref()
+            .unwrap()
+            .counted,
+        current
+    );
+    assert_eq!(play.order(None), Refusal::Ended(Outcome::Ruled).into());
+    end(&play, Outcome::Ruled);
+}
+
+#[test]
+fn silence_and_pass_end_without_a_winner_at_every_size() {
+    for n in 3..=50 {
+        let mut silent = Play::open(n, false, 1);
+        lapse(&mut silent, 1);
+        end(&silent, Outcome::TooFew);
+
+        let mut pass = Play::open(n, false, 1);
+        for step in 1..=3 {
+            assert_eq!(place(&pass).step, step);
+            pass.pass_due();
+        }
+        assert!(
+            pass.talk
+                .result(MAIN)
+                .unwrap()
+                .first
+                .as_ref()
+                .unwrap()
+                .counted
+                .is_empty()
+        );
+        end(&pass, Outcome::TooFew);
+    }
+}
+
+#[test]
+fn minimum_half_and_full_attendance_count_only_the_ballots_cast() {
+    for n in 3_u16..=50 {
+        let half = n.div_ceil(2);
+        for (facts, first_voters, last_voters) in [(2, 2, half), (n, half, half), (n, n, n)] {
+            let mut play = Play::open(n, false, 1);
+            for s in 1..=facts {
+                play.cast(s, &format!("fact\nSource {s} has a map."));
+            }
+            lapse(&mut play, 1);
+            lapse(&mut play, 2);
+            let first = ballots(&mut play, first_voters, NORTH);
+            lapse(&mut play, 3);
+            lapse(&mut play, 4);
+            assert_eq!(place(&play).step, 5);
+            let last = ballots(&mut play, last_voters, NORTH);
+            lapse(&mut play, 5);
+            let result = play.talk.result(MAIN).unwrap();
+            assert_eq!(
+                result.first.as_ref().unwrap().counted,
+                first,
+                "First vote at {n} seats"
+            );
+            assert_eq!(
+                result.last.as_ref().unwrap().counted,
+                last,
+                "Last vote at {n} seats"
+            );
+            end(&play, Outcome::Answered);
+        }
+    }
+}
+
+fn advance(play: &mut Play, step: u16, lap: u16) {
+    match (step, lap) {
+        (1, 1) => {
+            for n in 1..=3 {
+                play.cast(n, &format!("fact\nMap from station {n}."));
+            }
+        }
+        (4, 1) => {
+            play.cast(1, "objection --to A\nThe bridge is narrow.");
+            play.pass_due();
+        }
+        (2, 1) | (4, 2) => play.pass_due(),
+        (3 | 5, 1) => {
+            ballots(play, 3, NORTH);
+        }
+        (6, 1) => lapse(play, 6),
+        _ => panic!("Unexpected step {step}.{lap}"),
+    }
+}
+
+#[test]
+fn an_order_in_each_step_starts_only_the_expected_vote_again() {
+    let mut baseline = Play::open(3, true, 1);
+    for (step, lap, restart) in [
+        (1, 1, None),
+        (2, 1, None),
+        (3, 1, Some(3)),
+        (4, 1, Some(3)),
+        (4, 2, Some(3)),
+        (5, 1, Some(5)),
+        (6, 1, Some(5)),
+    ] {
+        assert_eq!((place(&baseline).step, place(&baseline).lap), (step, lap));
+        let mut play = baseline.clone();
+        let Reply::Ordered {
+            restart: actual, ..
+        } = play.order(None)
+        else {
+            panic!("Order not saved")
+        };
+        assert_eq!(actual, restart);
+        assert_eq!(place(&play).step, restart.unwrap_or(step));
+        for _ in 0..7 {
+            if play.talk.result(MAIN).is_some_and(|r| r.outcome.is_some()) {
+                break;
+            }
+            let p = place(&play);
+            advance(&mut play, p.step, p.lap);
+        }
+        end(&play, Outcome::NoRuling);
+        advance(&mut baseline, step, lap);
+    }
+    end(&baseline, Outcome::NoRuling);
+}
+
+fn relay(play: &Play, viewer: SeatId, elapsed: Duration) -> Output {
+    render(
+        &play.talk,
+        MAIN,
+        Viewer::Seat(viewer),
+        Request::RelayCard(SeatCard {
+            seat: viewer,
+            key: &KEY,
+            wait: false,
+            elapsed,
+        }),
+    )
+    .unwrap()
+}
+
+#[test]
+fn sleep_uses_no_time_and_a_restart_restores_logged_awake_time() {
+    let mut play = Play::open(3, false, 1);
+    let code = play.code(1);
+    play.wall += 300;
+    assert_eq!(
+        play.send_at(
+            Input::Say(Say {
+                code: &code,
+                answer: AnswerInput::Relay("fact\nA map is on the wall."),
+                door: Door::Relay,
+            }),
+            300
+        )
+        .exit(),
+        0
+    );
+    play.wall += 8 * 60 * 60;
+    play.send(Input::Limit(MAIN));
+    assert!(
+        relay(&play, seat(2), Duration::ZERO)
+            .text
+            .contains("ends in 10 min")
+    );
+    assert!(
+        relay(&play, seat(2), Duration::from_secs(120))
+            .text
+            .contains("ends in 8 min")
+    );
+    play.wall += 120;
+    play.talk = replay(&play.talk);
+    assert!(
+        relay(&play, seat(2), Duration::ZERO)
+            .text
+            .contains("ends in 10 min")
+    );
+    play.send_at(Input::Limit(MAIN), 599);
+    assert!(play.talk.result(MAIN).is_none());
+    play.send_at(Input::Limit(MAIN), 600);
+    end(&play, Outcome::TooFew);
+}
+
+fn check_offers(
+    play: &Play,
+    facts: &BTreeMap<EntryNo, SeatId>,
+    seats: u16,
+    named: &[EntryNo],
+    seed: u16,
+) {
+    for s in play.talk.due(MAIN).unwrap().seats {
+        let card = play.talk.card(MAIN, s, &KEY, false).unwrap();
+        let ids: BTreeSet<_> = card.facts.iter().copied().collect();
+        let allowed =
+            |&id: &EntryNo, &owner: &SeatId| seats <= 12 || owner != s || named.contains(&id);
+        let available = facts
+            .iter()
+            .filter(|&(id, owner)| allowed(id, owner))
+            .count();
+        assert_eq!(ids.len(), card.facts.len(), "Repeated fact at seed {seed}");
+        assert_eq!(ids.len(), available.min(36), "Offer size at seed {seed}");
+        assert!(
+            ids.iter()
+                .all(|id| facts.get(id).is_some_and(|owner| allowed(id, owner))),
+            "Wrong fact at seed {seed}"
+        );
+        assert!(
+            named.iter().all(|id| ids.contains(id)),
+            "Named fact missing at seed {seed}"
+        );
+    }
+}
+
+fn deal_play(seed: u16) {
+    let seats = 3 + seed % 48;
+    let mut play = Play::open(seats, false, seed);
+    let mut facts = BTreeMap::new();
+    for n in 1..=seats {
+        let count = if (seed / 48).is_multiple_of(2) {
+            3
+        } else {
+            1 + (seed + n) % 3
+        };
+        let text = (1..=count)
+            .map(|i| format!("fact\nMap {n} sheet {i} has a footpath."))
+            .collect::<Vec<_>>()
+            .join("\n---\n");
+        let id = play.cast(n, &text);
+        for i in 0..count {
+            facts.insert(EntryNo::new(id.get() + u64::from(i)).unwrap(), seat(n));
+        }
+    }
+    check_offers(&play, &facts, seats, &[], seed);
+    play.pass_due();
+    check_offers(&play, &facts, seats, &[], seed);
+    ballots(&mut play, seats, NORTH);
+    check_offers(&play, &facts, seats, &[], seed);
+    let group = play.talk.due(MAIN).unwrap().seats;
+    assert_eq!(group.len(), usize::from(if seats <= 7 { seats } else { 5 }));
+    let writer = group[0];
+    let writer_card = relay(&play, writer, Duration::ZERO).page.unwrap();
+    let cited = *writer_card
+        .shown
+        .ids
+        .iter()
+        .find(|id| facts.contains_key(id))
+        .unwrap();
+    let all_open = seats == 50 || seed / 48 % 3 != 1;
+    let mut shown = BTreeSet::new();
+    for &s in &group {
+        if all_open || s == writer {
+            let page = relay(&play, s, Duration::ZERO).page.unwrap();
+            shown.extend(
+                page.shown
+                    .ids
+                    .iter()
+                    .filter(|id| facts.contains_key(id))
+                    .copied(),
+            );
+            play.show(s.get(), page.shown.ids);
+        }
+    }
+    if seats == 50 {
+        assert_eq!(
+            shown.len(),
+            facts.len(),
+            "Incomplete group deal at seed {seed}"
+        );
+    }
+    let objection = play.cast(
+        writer.get(),
+        &format!("objection --to A --because {cited}\nThe path is too narrow."),
+    );
+    play.pass_due();
+    let seats_due = play.talk.due(MAIN).unwrap().seats;
+    assert_eq!(seats_due.len(), 1);
+    let debtor = seats_due[0];
+    assert_ne!(debtor, writer);
+    let page = relay(&play, debtor, Duration::ZERO).page.unwrap();
+    let answer_fact = *page
+        .shown
+        .ids
+        .iter()
+        .find(|&&id| id != cited && facts.contains_key(&id))
+        .unwrap();
+    shown.extend(
+        page.shown
+            .ids
+            .iter()
+            .filter(|id| facts.contains_key(id))
+            .copied(),
+    );
+    play.show(debtor.get(), page.shown.ids);
+    play.cast(
+        debtor.get(),
+        &format!(
+            "answer --to {objection} --because {answer_fact}\nThe path widens at the next gate."
+        ),
+    );
+    check_offers(&play, &facts, seats, &[cited, answer_fact], seed);
+    ballots(&mut play, seats, NORTH);
+    let result = play.talk.result(MAIN).unwrap();
+    assert_eq!(
+        result.facts_not_shown,
+        facts.len() - shown.len(),
+        "Missing fact count at seed {seed}"
+    );
+    assert!(result.open_objections.is_empty());
+    end(&play, Outcome::Answered);
+}
+
+#[test]
+fn fact_deals_cover_even_seeds() {
+    for seed in (0..1_008).step_by(2) {
+        deal_play(seed);
+    }
+}
+
+#[test]
+fn fact_deals_cover_odd_seeds() {
+    for seed in (1..1_008).step_by(2) {
+        deal_play(seed);
+    }
+}
+
+fn scores(play: &mut Play, numbers: &[(u8, u8)]) -> Vec<EntryNo> {
+    assert!(numbers.len() <= 50);
+    (1..=50)
+        .zip(numbers)
+        .map(|(seat, &(a, b))| play.cast(seat, &format!("score A={a} B={b}\nThe grade is clear.")))
+        .collect()
+}
+
+fn result(play: &Play) -> Output {
+    render(&play.talk, MAIN, Viewer::Person, Request::ResultJson(())).unwrap()
+}
+
+fn count_by_hand(
+    play: &Play,
+    first: &[EntryNo],
+    last: &[EntryNo],
+    sums: [[i64; 2]; 2],
+    means: [&str; 2],
+) {
+    let out = result(play);
+    let Some(Data::Result(data)) = out.data else {
+        panic!("Missing result data")
+    };
+    for ((tally, ids), sum) in [data.first, data.last]
+        .into_iter()
+        .zip([first, last])
+        .zip(sums)
+    {
+        let tally = tally.unwrap();
+        assert_eq!(tally.counted, ids);
+        assert_eq!(tally.points.iter().map(|p| p.sum).collect::<Vec<_>>(), sum);
+    }
+    let history = why(play);
+    for mean in means {
+        assert!(
+            out.text.contains(mean) && history.contains(mean),
+            "Mean differs from hand count"
+        );
+    }
+}
+
+#[test]
+fn tied_count_and_three_changed_seats_match_a_hand_count() {
+    let mut play = first(3, false);
+    let first = scores(&mut play, &[(8, 3), (4, 8), (6, 4)]);
+    play.pass_due();
+    let last = scores(&mut play, &[(2, 8), (8, 2), (6, 6)]);
+    // First: (8+4+6, 3+8+4). Last: (2+8+6, 8+2+6). Divide each sum by three.
+    count_by_hand(
+        &play,
+        &first,
+        &last,
+        [[18, 15], [16, 16]],
+        [
+            "First vote: 3 ballots.\nA: 6.00\nB: 5.00",
+            "Last vote: 3 ballots.\nA: 5.33\nB: 5.33\nTop: A, B.",
+        ],
+    );
+    // Seat tops: A to B, B to A, A to the tied pair A, B.
+    let history = why(&play);
+    for (i, before, after) in [(0, "A", "B"), (1, "B", "A"), (2, "A", "A, B")] {
+        assert!(history.contains(&format!(
+            "s{} changed top options: {before} ({}) to {after} ({}).",
+            i + 1,
+            first[i],
+            last[i]
+        )));
+    }
+    assert_eq!(history.matches("changed top options:").count(), 3);
+    end(&play, Outcome::Tied);
+}
+
+#[test]
+fn a_ruling_can_differ_without_altering_either_count() {
+    let mut play = first(3, true);
+    let first = scores(&mut play, &[(8, 3), (7, 4), (6, 5)]);
+    play.pass_due();
+    let last = scores(&mut play, &[(10, 2), (8, 4), (9, 3)]);
+    assert!(result(&play).text.contains("no ruling yet"));
+    assert_eq!(rule(&mut play, 0, b'B').exit(), 0);
+    // First: (8+7+6, 3+4+5). Last: (10+8+9, 2+4+3). Divide each sum by three.
+    count_by_hand(
+        &play,
+        &first,
+        &last,
+        [[21, 12], [27, 9]],
+        [
+            "First vote: 3 ballots.\nA: 7.00\nB: 4.00",
+            "Last vote: 3 ballots.\nA: 9.00\nB: 3.00\nTop: A.",
+        ],
+    );
+    assert!(why(&play).contains("No seat changed its top options."));
+    let text = result(&play).text;
+    for line in [
+        "Ruling: B.",
+        "Use the route on public land.",
+        "The ruling differs from the count.",
+    ] {
+        assert!(text.contains(line));
+    }
+    end(&play, Outcome::Ruled);
+}
+
+#[test]
+fn the_minority_keeps_its_fact_and_the_unanswered_objection() {
+    let mut play = first(5, false);
+    let fact = play.talk.current(MAIN).unwrap().1.facts.by_seat[&seat(1)][0];
+    let first = scores(&mut play, &[(8, 2), (8, 2), (8, 2), (2, 8), (2, 8)]);
+    let debt = play.cast(1, "objection --to A\nThe gate has no ramp.");
+    play.pass_due();
+    play.pass_due();
+    let mut last = scores(&mut play, &[(10, 2), (10, 2), (9, 3)]);
+    for (n, b) in [(4, 9), (5, 8)] {
+        play.show(n, vec![fact]);
+        last.push(play.cast(
+            n,
+            &format!("score A=3 B={b} --because {fact}\nSouth has a ramp."),
+        ));
+    }
+    // First: (8+8+8+2+2, 2+2+2+8+8). Last: (10+10+9+3+3, 2+2+3+9+8). Divide by five.
+    count_by_hand(
+        &play,
+        &first,
+        &last,
+        [[28, 22], [35, 24]],
+        [
+            "First vote: 5 ballots.\nA: 5.60\nB: 4.40",
+            "Last vote: 5 ballots.\nA: 7.00\nB: 4.80\nTop: A.",
+        ],
+    );
+    let out = result(&play);
+    let Some(Data::Result(data)) = out.data else {
+        panic!("Missing result data")
+    };
+    let minority = data.last.as_ref().unwrap().against.as_ref().unwrap();
+    assert_eq!(minority.ballots, last[3..]);
+    assert_eq!(minority.option, OptionId::new(b'B').unwrap());
+    assert_eq!(minority.fact, Some(fact));
+    assert_eq!(data.open_objections, [debt]);
+    // Five facts; the group saw one of them.
+    assert_eq!(data.facts_not_shown, 4);
+    assert!(out.text.contains("View against: 2 prefer B."));
+    assert!(out.text.contains(&format!("Open objections: {debt}.")));
+    assert!(
+        out.text
+            .contains("Facts the hall showed to no member of the group: 4.")
+    );
+    let history = why(&play);
+    assert!(history.contains("The gate has no ramp."));
+    assert!(history.contains("No seat changed its top options."));
+    end(&play, Outcome::Answered);
 }

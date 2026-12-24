@@ -3,7 +3,7 @@ use std::time::Duration;
 use hall_core::engine::{Control, Env, GiveOrder, Input, Open, Reply, Say, decide};
 use hall_core::entry::{Door, Entry, EntryNo, RequestId, SeatId, TalkId};
 use hall_core::format::Format;
-use hall_core::talk::{MAIN, Talk};
+use hall_core::talk::{MAIN, RULES, Shown, Talk};
 use hall_core::text::AnswerInput;
 
 pub const KEY: [u8; 32] = [7; 32];
@@ -31,8 +31,10 @@ pub fn replay(talk: &Talk) -> Talk {
     state
 }
 
+#[derive(Clone)]
 pub struct Play {
     pub talk: Talk,
+    pub wall: i64,
     seed: [u8; 32],
 }
 
@@ -43,6 +45,7 @@ impl Play {
                 TalkId::parse("t9m1").unwrap(),
                 Format::builtin("decision").unwrap(),
             ),
+            wall: 21,
             seed: [0; 32],
         };
         play.seed[..2].copy_from_slice(&seed.to_le_bytes());
@@ -67,7 +70,7 @@ impl Play {
 
     pub fn send_at(&mut self, input: Input<'_>, seconds: u64) -> Reply {
         let env = Env {
-            at: 21,
+            at: self.wall,
             since_last: Duration::from_secs(seconds),
             key: &KEY,
             seed: &self.seed,
@@ -100,6 +103,22 @@ impl Play {
             panic!("Answer was not saved for s{n}");
         };
         id
+    }
+
+    pub fn show(&mut self, n: u16, ids: Vec<EntryNo>) {
+        let reply = self.send(Input::Shown {
+            place: self.talk.current(MAIN).unwrap().0,
+            order: self.talk.newest_order(),
+            seat: seat(n),
+            shown: Shown {
+                ids,
+                page: 1,
+                act_card: true,
+                version: RULES,
+            },
+            door: Door::Relay,
+        });
+        assert_eq!(reply.exit(), 0);
     }
 
     pub fn pass_due(&mut self) {
