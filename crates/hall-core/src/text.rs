@@ -190,3 +190,583 @@ fn join_script(c: char) -> Option<u8> {
         _ => return None,
     })
 }
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+};
+
+use crate::entry::{Author, EntryNo};
+
+pub fn print(entry: EntryNo, author: Author, text: &str) -> String {
+    let mark = format!("{entry} {author} | ");
+    let mut printed = String::new();
+    for (n, line) in text.split('\n').enumerate() {
+        if n != 0 {
+            printed.push('\n');
+        }
+        printed.push_str(&mark);
+        printed.push_str(&escape(line));
+    }
+    printed
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub struct Text<'a>(&'a str);
+
+impl fmt::Debug for Text<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Text(..)")
+    }
+}
+
+impl<'a> Text<'a> {
+    pub fn parse(text: &'a str, max: usize) -> Result<Self, AnswerError> {
+        check_secrets([(Field::Answer, text)])?;
+        let text = Self::from_checked(text)?;
+        text.check_limit(max)?;
+        Ok(text)
+    }
+
+    fn from_checked(text: &'a str) -> Result<Self, AnswerError> {
+        if text.trim().is_empty() {
+            return Err(AnswerError::Form);
+        }
+        if text.split('\n').take(9).count() > 8 {
+            return Err(AnswerError::TooManyLines);
+        }
+        Ok(Self(text))
+    }
+
+    pub fn check_limit(self, max: usize) -> Result<(), AnswerError> {
+        let mut left = max;
+        for (n, line) in self.0.split('\n').enumerate() {
+            let new_line = usize::from(n != 0);
+            left = left.checked_sub(new_line).ok_or(AnswerError::TooLong)?;
+            if line.chars().take(left.saturating_add(1)).count() > left {
+                return Err(AnswerError::TooLong);
+            }
+            left = left
+                .checked_sub(escape(line).chars().count())
+                .ok_or(AnswerError::TooLong)?;
+        }
+        Ok(())
+    }
+
+    pub fn as_str(self) -> &'a str {
+        self.0
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct OptionId(u8);
+
+impl OptionId {
+    pub fn new(letter: u8) -> Option<Self> {
+        letter.is_ascii_uppercase().then_some(Self(letter))
+    }
+
+    fn parse(token: &str) -> Result<Self, AnswerError> {
+        match token.as_bytes() {
+            &[letter] => Self::new(letter).ok_or(AnswerError::Form),
+            _ => Err(AnswerError::Form),
+        }
+    }
+}
+
+impl fmt::Display for OptionId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", char::from(self.0))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Target {
+    Option(OptionId),
+    Entry(EntryNo),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Part<'a> {
+    pub to: Option<Target>,
+    pub because: Vec<EntryNo>,
+    pub text: Text<'a>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Answer<'a> {
+    Pass,
+    Texts {
+        kind: &'a str,
+        parts: Vec<Part<'a>>,
+    },
+    Score {
+        kind: &'a str,
+        scores: BTreeMap<OptionId, i16>,
+        because: Vec<EntryNo>,
+        reason: Text<'a>,
+    },
+    Pick {
+        kind: &'a str,
+        option: Option<OptionId>,
+        because: Vec<EntryNo>,
+        reason: Text<'a>,
+    },
+}
+
+pub enum AnswerInput<'a> {
+    Cli { head: &'a [&'a str], body: &'a str },
+    Relay(&'a str),
+}
+
+pub struct CheckedAnswer<'a>(AnswerInput<'a>);
+
+impl<'a> AnswerInput<'a> {
+    // Refuse secret forms before any check of the code or of the answer.
+    pub fn check(self) -> Result<CheckedAnswer<'a>, AnswerError> {
+        match self {
+            Self::Cli { head, body } => {
+                check_secrets(head.iter().map(|&word| (Field::AnswerHead, word)))?;
+                check_secrets([(Field::Answer, body)])?;
+            }
+            Self::Relay(text) => check_secrets([(Field::Answer, text)])?,
+        }
+        Ok(CheckedAnswer(self))
+    }
+}
+
+impl<'a> CheckedAnswer<'a> {
+    pub fn parse(self) -> Result<Answer<'a>, AnswerError> {
+        const MAX_BYTES: usize = 1024 * 1024;
+        match self.0 {
+            AnswerInput::Cli { head, body } => {
+                let mut left = MAX_BYTES
+                    .checked_sub(body.len())
+                    .ok_or(AnswerError::TooLong)?;
+                for arg in head {
+                    left = left
+                        .checked_sub(arg.len().saturating_add(1))
+                        .ok_or(AnswerError::TooLong)?;
+                }
+                parse_answer(head.iter().copied(), body, true)
+            }
+            AnswerInput::Relay(source) => {
+                if source.len() > MAX_BYTES {
+                    return Err(AnswerError::TooLong);
+                }
+                let (head, body) = first_line(source);
+                parse_answer(head.split_ascii_whitespace(), body, false)
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct Head<'a> {
+    to: Option<Target>,
+    because: Vec<EntryNo>,
+    words: Vec<&'a str>,
+}
+
+fn read_head<'a>(mut tokens: impl Iterator<Item = &'a str>) -> Result<Head<'a>, AnswerError> {
+    let mut head = Head::default();
+    while let Some(token) = tokens.next() {
+        if template_token(token) {
+            return Err(AnswerError::Template);
+        }
+        if token.starts_with("--") {
+            set_flag(&mut head, token, tokens.next().ok_or(AnswerError::Form)?)?;
+        } else {
+            head.words.push(token);
+        }
+    }
+    Ok(head)
+}
+
+fn set_flag(head: &mut Head<'_>, flag: &str, value: &str) -> Result<(), AnswerError> {
+    if value.split(',').any(template_token) {
+        return Err(AnswerError::Template);
+    }
+    match flag {
+        "--to" if head.to.is_none() => {
+            let target = if value.starts_with('e') {
+                Target::Entry(entry_no(value)?)
+            } else {
+                Target::Option(OptionId::parse(value)?)
+            };
+            head.to = Some(target);
+        }
+        "--because" if head.because.is_empty() => {
+            let mut seen = BTreeSet::new();
+
+            for id in value.split(',') {
+                let id = entry_no(id)?;
+                if !seen.insert(id) {
+                    return Err(AnswerError::Form);
+                }
+                head.because.push(id);
+            }
+        }
+        _ => return Err(AnswerError::Form),
+    }
+    Ok(())
+}
+
+fn entry_no(value: &str) -> Result<EntryNo, AnswerError> {
+    let digits = value.strip_prefix('e').ok_or(AnswerError::Form)?;
+    if !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(AnswerError::Form);
+    }
+    digits
+        .parse()
+        .ok()
+        .and_then(EntryNo::new)
+        .ok_or(AnswerError::Form)
+}
+
+fn parse_answer<'a>(
+    mut tokens: impl Iterator<Item = &'a str>,
+    body: &'a str,
+    cli: bool,
+) -> Result<Answer<'a>, AnswerError> {
+    let kind = tokens.next().ok_or(AnswerError::Form)?;
+    let mut chars = kind.bytes();
+    if !chars.next().is_some_and(|b| b.is_ascii_lowercase())
+        || !chars.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    {
+        return Err(AnswerError::Form);
+    }
+    let head = read_head(tokens)?;
+    match kind {
+        "pass"
+            if head.words.is_empty()
+                && head.to.is_none()
+                && head.because.is_empty()
+                && body.trim().is_empty() =>
+        {
+            Ok(Answer::Pass)
+        }
+        "pass" => Err(AnswerError::Form),
+        _ if head.words.is_empty() => parse_texts(kind, head, body, cli),
+        _ if head.to.is_none() => parse_ballot(kind, head, body),
+        _ => Err(AnswerError::Form),
+    }
+}
+
+fn parse_ballot<'a>(
+    kind: &'a str,
+    head: Head<'a>,
+    body: &'a str,
+) -> Result<Answer<'a>, AnswerError> {
+    if body.lines().any(|line| line == "---") {
+        return Err(AnswerError::Form);
+    }
+    let reason = read_body(strip_eol(body))?;
+    let because = head.because;
+    if let [choice] = head.words.as_slice()
+        && !choice.contains('=')
+    {
+        let option = if *choice == "none" {
+            None
+        } else {
+            Some(OptionId::parse(choice)?)
+        };
+        return Ok(Answer::Pick {
+            kind,
+            option,
+            because,
+            reason,
+        });
+    }
+    let mut scores = BTreeMap::new();
+    for word in head.words {
+        let (option, score) = word.split_once('=').ok_or(AnswerError::Form)?;
+        let score = score.parse().map_err(|_| AnswerError::Form)?;
+        if scores.insert(OptionId::parse(option)?, score).is_some() {
+            return Err(AnswerError::Form);
+        }
+    }
+    Ok(Answer::Score {
+        kind,
+        scores,
+        because,
+        reason,
+    })
+}
+
+fn parse_texts<'a>(
+    kind: &'a str,
+    head: Head<'a>,
+    body: &'a str,
+    cli: bool,
+) -> Result<Answer<'a>, AnswerError> {
+    let mut parts = parts(body);
+    let first = parts.next().ok_or(AnswerError::Form)?;
+    let first = if cli && head.to.is_none() && head.because.is_empty() && has_head(kind, first) {
+        text_part(kind, first, true)?
+    } else {
+        Part {
+            to: head.to,
+            because: head.because,
+            text: read_body(first)?,
+        }
+    };
+    let targeted = first.to.is_some();
+    let mut out = vec![first];
+    for section in parts {
+        let part = text_part(kind, section, targeted || has_head(kind, section))?;
+        if part.to.is_some() != targeted {
+            return Err(AnswerError::Form);
+        }
+        out.push(part);
+    }
+    Ok(Answer::Texts { kind, parts: out })
+}
+
+fn text_part<'a>(kind: &str, section: &'a str, headed: bool) -> Result<Part<'a>, AnswerError> {
+    if !headed {
+        return Ok(Part {
+            to: None,
+            because: Vec::new(),
+            text: read_body(section)?,
+        });
+    }
+    let (line, body) = first_line(section);
+    let mut tokens = line.split_ascii_whitespace();
+    if tokens.next() != Some(kind) {
+        return Err(AnswerError::Form);
+    }
+    let head = read_head(tokens)?;
+    if !head.words.is_empty() {
+        return Err(AnswerError::Form);
+    }
+    Ok(Part {
+        to: head.to,
+        because: head.because,
+        text: read_body(body)?,
+    })
+}
+
+fn has_head(kind: &str, body: &str) -> bool {
+    let mut tokens = first_line(body).0.split_ascii_whitespace();
+    tokens.next() == Some(kind) && tokens.next().is_some_and(|word| word.starts_with("--"))
+}
+
+fn first_line(text: &str) -> (&str, &str) {
+    text.split_once('\n').map_or((text, ""), |(head, body)| {
+        (head.trim_end_matches('\r'), body)
+    })
+}
+
+fn parts(body: &str) -> impl Iterator<Item = &str> {
+    let mut rest = Some(body);
+    std::iter::from_fn(move || {
+        let body = rest.take()?;
+        let mut offset = 0;
+        for line in body.split_inclusive('\n') {
+            if strip_eol(line) == "---" {
+                rest = Some(&body[offset + line.len()..]);
+                return Some(strip_eol(&body[..offset]));
+            }
+            offset += line.len();
+        }
+        Some(strip_eol(body))
+    })
+}
+
+fn strip_eol(text: &str) -> &str {
+    text.strip_suffix("\r\n")
+        .or_else(|| text.strip_suffix('\n'))
+        .unwrap_or(text)
+}
+
+fn template_token(word: &str) -> bool {
+    matches!(word, "ID" | "NUMBER")
+        || word
+            .rsplit_once('=')
+            .is_some_and(|(_, value)| value == "NUMBER")
+}
+
+fn read_body(body: &str) -> Result<Text<'_>, AnswerError> {
+    for line in body.lines() {
+        let line = line.trim();
+        let (start, rest) = line
+            .split_once(',')
+            .map_or((line, None), |(start, rest)| (start, Some(rest)));
+        if (start.eq_ignore_ascii_case("your text") || start.eq_ignore_ascii_case("your reason"))
+            && rest.is_none_or(|rest| {
+                rest.trim_start().starts_with("at most ") && rest.ends_with(" characters")
+            })
+        {
+            return Err(AnswerError::Template);
+        }
+    }
+    Text::from_checked(body)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AnswerError {
+    Secret(SecretRefusal),
+    Template,
+    Form,
+    TooManyLines,
+    TooLong,
+}
+
+impl From<SecretRefusal> for AnswerError {
+    fn from(value: SecretRefusal) -> Self {
+        Self::Secret(value)
+    }
+}
+
+impl fmt::Display for AnswerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Secret(refusal) => refusal.fmt(f),
+            Self::Template => f.write_str("Replace the template words. Send the answer again."),
+            Self::Form => {
+                f.write_str("Invalid answer form. Read the card and send the answer again.")
+            }
+            Self::TooManyLines => {
+                f.write_str("Use at most 8 lines for each text. Send the answer again.")
+            }
+            Self::TooLong => {
+                f.write_str("This text is too long after escapes. Shorten it and send it again.")
+            }
+        }
+    }
+}
+
+impl std::error::Error for AnswerError {}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Field {
+    Question,
+    Option(usize),
+    Order,
+    Reason,
+    Answer,
+    AnswerHead,
+    Family,
+}
+
+impl fmt::Display for Field {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Question => f.write_str("question"),
+            Self::Option(n) => write!(f, "option {n}"),
+            Self::Order => f.write_str("order"),
+            Self::Reason => f.write_str("reason"),
+            Self::Answer => f.write_str("answer"),
+            Self::AnswerHead => f.write_str("answer head"),
+            Self::Family => f.write_str("family"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FormOfSecret {
+    PrivateKey,
+    GitHub,
+    Aws,
+    ApiKey,
+    Slack,
+}
+
+impl fmt::Display for FormOfSecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::PrivateKey => "private key",
+            Self::GitHub => "GitHub token",
+            Self::Aws => "AWS access key",
+            Self::ApiKey => "API key",
+            Self::Slack => "Slack token",
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SecretRefusal {
+    pub field: Field,
+    pub form: FormOfSecret,
+}
+
+impl fmt::Display for SecretRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "Not saved: {} looks like a {}. Remove the key and send the request again.",
+            self.field, self.form
+        )
+    }
+}
+
+impl std::error::Error for SecretRefusal {}
+
+pub fn check_secrets<'a>(
+    fields: impl IntoIterator<Item = (Field, &'a str)>,
+) -> Result<(), SecretRefusal> {
+    for (field, text) in fields {
+        if let Some(form) = secret_form(text) {
+            return Err(SecretRefusal { field, form });
+        }
+    }
+    Ok(())
+}
+
+fn secret_form(text: &str) -> Option<FormOfSecret> {
+    for (_, tail) in text
+        .match_indices("-----BEGIN ")
+        .map(|(i, matched)| (i, &text[i + matched.len()..]))
+    {
+        if [
+            "PRIVATE KEY-----",
+            "OPENSSH PRIVATE KEY-----",
+            "RSA PRIVATE KEY-----",
+            "EC PRIVATE KEY-----",
+            "DSA PRIVATE KEY-----",
+            "ENCRYPTED PRIVATE KEY-----",
+            "PGP PRIVATE KEY BLOCK-----",
+        ]
+        .iter()
+        .any(|head| tail.starts_with(head))
+        {
+            return Some(FormOfSecret::PrivateKey);
+        }
+    }
+    for word in text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-')) {
+        if ["AKIA", "ASIA"].iter().any(|prefix| {
+            word.strip_prefix(prefix).is_some_and(|key| {
+                key.len() == 16
+                    && key
+                        .bytes()
+                        .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+            })
+        }) {
+            return Some(FormOfSecret::Aws);
+        }
+        if ["ghp_", "gho_", "ghu_", "ghs_", "ghr_"]
+            .iter()
+            .any(|prefix| {
+                word.strip_prefix(prefix).is_some_and(|key| {
+                    key.len() >= 36 && key.bytes().all(|c| c.is_ascii_alphanumeric())
+                })
+            })
+            || word
+                .strip_prefix("github_pat_")
+                .is_some_and(|key| key.len() >= 82)
+        {
+            return Some(FormOfSecret::GitHub);
+        }
+        if word.strip_prefix("sk-").is_some_and(|key| key.len() >= 20) {
+            return Some(FormOfSecret::ApiKey);
+        }
+        if ["xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxs-"]
+            .iter()
+            .any(|prefix| word.strip_prefix(prefix).is_some_and(|key| key.len() >= 20))
+        {
+            return Some(FormOfSecret::Slack);
+        }
+    }
+    None
+}
