@@ -1,0 +1,175 @@
+//! A private home for one test, and children that never outlive it.
+#![allow(dead_code, clippy::unwrap_used, clippy::expect_used)]
+
+use std::io::{self, BufRead, BufReader, Read, Seek};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use rustix::process::{Pid, Signal, getsid, kill_process};
+
+pub const WAIT: Duration = Duration::from_secs(15);
+const STEP: Duration = Duration::from_millis(10);
+const OUTPUT_CAP: u64 = 32 * 1024 * 1024;
+
+pub struct Home {
+    temp: tempfile::TempDir,
+    pub path: PathBuf,
+}
+
+impl Home {
+    pub fn new() -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("state");
+        Self { temp, path }
+    }
+
+    pub fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_hall"));
+        command
+            .env_clear()
+            .env("HALL_HOME", &self.path)
+            .env("HOME", self.temp.path())
+            .env("PATH", "/usr/bin:/bin")
+            .args(args);
+        command
+    }
+
+    pub fn run(&self, args: &[&str]) -> Output {
+        output(&mut self.command(args))
+    }
+
+    /// Start the process as a child of the test, and wait until it answers.
+    pub fn serve(&self) -> Process {
+        let process = Process(
+            self.command(&["serve", "--detached"])
+                .stdin(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        assert!(
+            self.wait_for_answer(),
+            "the process did not open its socket"
+        );
+        process
+    }
+
+    pub fn wait_for_answer(&self) -> bool {
+        wait_until(|| self.greeting().is_some())
+    }
+
+    pub fn greeting(&self) -> Option<String> {
+        let socket = UnixStream::connect(self.path.join("hall.sock")).ok()?;
+        socket.set_read_timeout(Some(WAIT)).unwrap();
+        let mut line = String::new();
+        BufReader::new(socket.take(256)).read_line(&mut line).ok()?;
+        (!line.is_empty()).then_some(line)
+    }
+
+    /// The process that holds the socket now, as the kernel names it.
+    pub fn server_pid(&self) -> Option<Pid> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let socket = tokio::net::UnixStream::connect(self.path.join("hall.sock"))
+                .await
+                .ok()?;
+            Pid::from_raw(socket.peer_cred().ok()?.pid()?)
+        })
+    }
+
+    pub fn stop_on_drop(&self) -> Detached<'_> {
+        Detached(self)
+    }
+}
+
+/// Ends the process that left the test, because it is no child of the test.
+pub struct Detached<'a>(&'a Home);
+
+impl Drop for Detached<'_> {
+    fn drop(&mut self) {
+        // The process leads its own session, so this can never name a program of someone else.
+        if let Some(pid) = self.0.server_pid()
+            && getsid(Some(pid)).ok() == Some(pid)
+        {
+            kill_process(pid, Signal::KILL).unwrap();
+        }
+    }
+}
+
+pub struct Process(pub Child);
+
+impl Process {
+    pub fn wait(&mut self) -> ExitStatus {
+        let mut status = None;
+        wait_until(|| {
+            status = self.0.try_wait().unwrap();
+            status.is_some()
+        });
+        status.expect("the child did not end in time")
+    }
+
+    pub fn kill(&mut self) {
+        self.0.kill().unwrap();
+        self.wait();
+    }
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        if let Ok(None) = self.0.try_wait() {
+            drop(self.0.kill());
+            drop(self.0.wait());
+        }
+    }
+}
+
+pub fn wait_until(mut done: impl FnMut() -> bool) -> bool {
+    let end = Instant::now() + WAIT;
+    while Instant::now() < end {
+        if done() {
+            return true;
+        }
+        thread::sleep(STEP);
+    }
+    false
+}
+
+/// Files keep the wait independent of a grandchild that inherits an output.
+pub fn output(command: &mut Command) -> Output {
+    let (stdout, stderr) = (tempfile::tempfile().unwrap(), tempfile::tempfile().unwrap());
+    let mut process = Process(
+        command
+            .stdin(Stdio::null())
+            .stdout(stdout.try_clone().unwrap())
+            .stderr(stderr.try_clone().unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    Output {
+        status: process.wait(),
+        stdout: read(stdout).unwrap(),
+        stderr: read(stderr).unwrap(),
+    }
+}
+
+fn read(mut file: std::fs::File) -> io::Result<Vec<u8>> {
+    file.rewind()?;
+    let mut bytes = Vec::new();
+    file.take(OUTPUT_CAP).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+pub fn text(bytes: &[u8]) -> &str {
+    std::str::from_utf8(bytes).unwrap()
+}
+
+pub fn make_dir(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir(path).unwrap();
+    std::fs::set_permissions(path, PermissionsExt::from_mode(mode)).unwrap();
+}

@@ -1,0 +1,18 @@
+[package]
+name = "hall"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+hall-core = { path = "../hall-core" }
+rustix = { version = "1.1.7", features = ["fs", "process"] }
+thiserror = "2.0.24"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"
