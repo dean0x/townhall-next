@@ -37,6 +37,7 @@ pub enum Error {
         what: &'static str,
         mode: u32,
     },
+    #[cfg(target_os = "macos")]
     #[error("Not safe: an access list lets others use {}", shown(.0))]
     AccessList(PathBuf),
     #[error("The sandbox of this session blocks the hall. Nothing was saved.")]

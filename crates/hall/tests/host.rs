@@ -8,7 +8,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::Path;
 use std::process::Stdio;
 
-use support::{Home, Process, make_dir, output, text, wait_until};
+use support::{Home, Process, make_dir, output, text};
 
 fn mode(path: &Path) -> u32 {
     fs::symlink_metadata(path).unwrap().mode() & 0o7777
@@ -170,6 +170,8 @@ fn another_command_gets_one_right_command() {
 #[cfg(target_os = "macos")]
 mod mac {
     use std::process::Command;
+
+    use super::support::wait_until;
 
     use super::*;
 
