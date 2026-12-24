@@ -1,6 +1,6 @@
 //! Views of a talk. The adapter authenticates the viewer before it calls render.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write};
 use std::time::Duration;
 
@@ -238,6 +238,22 @@ mod seal {
         pub(super) fn id(self) -> EntryNo {
             self.0.n
         }
+        pub(super) fn seat(self) -> Option<crate::entry::SeatId> {
+            match self.0.author() {
+                Author::Seat(seat) => Some(seat),
+                Author::Person | Author::Lead => None,
+            }
+        }
+        pub(super) fn top(self) -> Option<Vec<OptionId>> {
+            let (scores, _) = self.score()?;
+            let best = scores.values().max()?;
+            Some(
+                scores
+                    .iter()
+                    .filter_map(|(&option, score)| (score == best).then_some(option))
+                    .collect(),
+            )
+        }
         pub(super) fn printed(self) -> Option<String> {
             Some(text::print(
                 self.id(),
@@ -438,6 +454,9 @@ impl<'a> View<'a> {
                 let [first, last] = self.counts(result);
                 print_tally(&mut text, "First vote", first)?;
                 print_tally(&mut text, "Last vote", last)?;
+                if let (Some(first), Some(last)) = (first, last) {
+                    self.print_changes(&mut text, first, last)?;
+                }
             }
             for entry in self
                 .talk
@@ -450,6 +469,48 @@ impl<'a> View<'a> {
         }
         writeln!(text, "Run hall result {}.", self.name())?;
         Ok(output(0, text))
+    }
+
+    fn print_changes(
+        &self,
+        text: &mut String,
+        first: &Tally,
+        last: &Tally,
+    ) -> Result<(), ViewError> {
+        let first = self.counted_votes(first)?;
+        let mut changed = false;
+        for (seat, vote) in self.counted_votes(last)? {
+            if let Some(old) = first.get(&seat) {
+                let before = old.top().ok_or(ViewError::Row)?;
+                let after = vote.top().ok_or(ViewError::Row)?;
+                if before != after {
+                    writeln!(
+                        text,
+                        "{seat} changed top options: {} ({}) to {} ({}).",
+                        list(before, ", "),
+                        old.id(),
+                        list(after, ", "),
+                        vote.id(),
+                    )?;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            writeln!(text, "No seat changed its top options.")?;
+        }
+        Ok(())
+    }
+
+    fn counted_votes(&self, tally: &Tally) -> Result<BTreeMap<SeatId, Visible<'a>>, ViewError> {
+        tally
+            .counted
+            .iter()
+            .map(|&id| {
+                let entry = self.entry(id).ok_or(ViewError::Row)?;
+                Ok((entry.seat().ok_or(ViewError::Row)?, entry))
+            })
+            .collect()
     }
 
     fn read(&self, request: ReadEntry<'_>) -> Result<Output, ViewError> {
