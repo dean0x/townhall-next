@@ -51,7 +51,7 @@ pub struct TrackId {
     pub grp: u16,
 }
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Place {
     pub run: u32,
     pub step: u16,
@@ -91,7 +91,7 @@ impl TalkId {
     }
 }
 
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct RequestId(String);
 
 impl RequestId {
@@ -136,6 +136,7 @@ pub enum Arrival {
 }
 
 // A row only carries the unique key for its action.
+#[derive(Clone, Eq, PartialEq)]
 pub enum Action {
     Open(RequestId),
     Join(SeatId),
@@ -169,6 +170,7 @@ pub struct Data<T> {
     pub value: T,
 }
 
+#[derive(Clone, Eq, PartialEq)]
 pub struct Row<T> {
     pub talk: TalkId,
     pub place: Place,

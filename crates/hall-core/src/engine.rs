@@ -1,0 +1,1893 @@
+//! Decisions make drafts. Only a row changes the talk.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
+
+use crate::count::{self, Ballot, Tally};
+use crate::entry::{
+    Action, Arrival, Data, Door, Draft, EntryNo, PartKey, Place, RequestId, Row, SeatId, TrackId,
+};
+use crate::format::{Effect, Form, Maximum, Say as SayRule, Scope, Short, Step, StepKind};
+use crate::pick::{self, Fact};
+use crate::talk::{
+    self, Act, ApplyError, Close, Deal, Debt, Lap, MAIN, OptionLine, Order, Outcome, Payload,
+    RULES, ResultData, Roster, SLOT, Saved, Shown, Start, Talk, record,
+};
+use crate::text::{
+    self, Answer, AnswerError, AnswerInput, CheckedAnswer, Field, OptionId, Target, Text,
+};
+
+pub struct Env<'a> {
+    pub at: i64,
+    pub since_last: Duration,
+    pub key: &'a [u8; 32],
+    pub seed: &'a [u8; 32],
+}
+
+pub struct Open<'a> {
+    pub id: RequestId,
+    pub question: &'a str,
+    pub options: &'a [&'a str],
+    pub seats: u16,
+    pub width: u16,
+    pub ruling: bool,
+    pub stay: bool,
+    pub again: bool,
+    pub door: Door,
+}
+
+pub struct Say<'a> {
+    pub code: &'a str,
+    pub answer: AnswerInput<'a>,
+    pub door: Door,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Control {
+    Terminal,
+    Lead(Door),
+}
+
+impl Control {
+    fn door(self) -> Door {
+        match self {
+            Self::Terminal => Door::Terminal,
+            Self::Lead(door) => door,
+        }
+    }
+    fn lead(self) -> bool {
+        matches!(self, Self::Lead(_))
+    }
+}
+
+pub struct GiveOrder<'a> {
+    pub id: RequestId,
+    pub track: TrackId,
+    pub actor: Control,
+    pub text: &'a str,
+    pub from: Option<&'a str>,
+    pub retire: Option<u32>,
+}
+
+pub struct Rule<'a> {
+    pub id: RequestId,
+    pub track: TrackId,
+    pub actor: Control,
+    pub run: u32,
+    pub choice: Option<OptionId>,
+    pub reason: &'a str,
+}
+
+pub struct Stop<'a> {
+    pub id: RequestId,
+    pub track: TrackId,
+    pub actor: Control,
+    pub reason: Option<&'a str>,
+}
+
+pub enum Input<'a> {
+    Open(Open<'a>),
+    Join {
+        track: TrackId,
+        seat: SeatId,
+        family: Option<&'a str>,
+        door: Door,
+    },
+    Say(Say<'a>),
+    Shown {
+        place: Place,
+        order: u32,
+        seat: SeatId,
+        shown: Shown,
+        door: Door,
+    },
+    Order(GiveOrder<'a>),
+    Rule(Rule<'a>),
+    Stop(Stop<'a>),
+    Limit(TrackId),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Refusal {
+    Answer(AnswerError),
+    Code,
+    Form,
+    NoTalk,
+    NoSeat,
+    Closed,
+    Ended(Outcome),
+    NewOrder { card: u32, newest: u32 },
+    OrderStep,
+    OrdersFull,
+    Retire,
+    LeadRestart,
+    WrongRun { current: u32 },
+    NoRuling,
+    Full,
+    Open,
+}
+
+impl Refusal {
+    pub fn exit(self) -> u8 {
+        match self {
+            Self::Answer(_) | Self::Code | Self::Form | Self::NoSeat | Self::NoTalk => 2,
+            Self::NewOrder { .. } => 4,
+            Self::Full => 5,
+            Self::Ended(Outcome::Stopped) => 6,
+            _ => 3,
+        }
+    }
+}
+
+impl From<AnswerError> for Refusal {
+    fn from(value: AnswerError) -> Self {
+        Self::Answer(value)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Reply {
+    Saved(EntryNo),
+    Late(EntryNo),
+    Joined(EntryNo),
+    Ordered {
+        entry: EntryNo,
+        order: u32,
+        restart: Option<u16>,
+        voided: usize,
+        after_release: bool,
+    },
+    InForce {
+        entry: EntryNo,
+        order: u32,
+    },
+    Shown(EntryNo),
+    Unchanged,
+    Refused(Refusal),
+}
+
+impl Reply {
+    pub fn exit(self) -> u8 {
+        match self {
+            Self::Refused(error) => error.exit(),
+            Self::Late(_) => 3,
+            _ => 0,
+        }
+    }
+}
+
+impl From<Refusal> for Reply {
+    fn from(value: Refusal) -> Self {
+        Self::Refused(value)
+    }
+}
+
+pub struct Planned {
+    pub n: EntryNo,
+    pub draft: Draft<Payload>,
+}
+
+impl Planned {
+    pub fn apply(&self, talk: &mut Talk) -> Result<(), ApplyError> {
+        talk::apply_saved(
+            talk,
+            Saved {
+                n: self.n,
+                row: self.draft.row.clone(),
+                body: self.draft.body.clone(),
+            },
+        )
+    }
+}
+
+pub struct Decision {
+    pub drafts: Vec<Planned>,
+    pub reply: Reply,
+}
+
+pub fn decide(state: &Talk, request: Input<'_>, env: &Env<'_>) -> Result<Decision, ApplyError> {
+    let mut tx = Tx {
+        talk: state.clone(),
+        drafts: Vec::new(),
+        env,
+        delta: env.since_last,
+    };
+    let reply = match request {
+        Input::Open(open) => tx.open(open)?,
+        Input::Say(say) => tx.say(say)?,
+        Input::Join {
+            track,
+            seat,
+            family,
+            door,
+        } => tx.join(track, seat, family, door)?,
+        Input::Shown {
+            place,
+            order,
+            seat,
+            shown,
+            door,
+        } => tx.shown(place, order, seat, shown, door)?,
+        Input::Order(order) => tx.order(order)?,
+        Input::Rule(rule) => tx.rule(rule)?,
+        Input::Stop(stop) => tx.stop(stop)?,
+        Input::Limit(track) => {
+            tx.settle(track)?;
+            Reply::Unchanged
+        }
+    };
+    Ok(Decision {
+        drafts: tx.drafts,
+        reply,
+    })
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Card<'a> {
+    pub place: Place,
+    pub order: u32,
+    pub plan: &'a Start,
+    pub facts: &'a [EntryNo],
+    pub debts: Vec<&'a Debt>,
+    pub code: Option<String>,
+    pub due: bool,
+    pub voted: bool,
+    pub own_first: Option<EntryNo>,
+    pub first_superseded: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Due {
+    pub place: Place,
+    pub seats: Vec<SeatId>,
+    pub holding: Vec<SeatId>,
+    pub answered: usize,
+    pub ruling: bool,
+}
+
+impl Talk {
+    pub fn card(
+        &self,
+        track: TrackId,
+        seat: SeatId,
+        key: &[u8; 32],
+        wait: bool,
+    ) -> Option<Card<'_>> {
+        let log = self.seats.get(&seat)?;
+        let lap = self.lap(track)?;
+        let plan = self.start(lap)?;
+        let step = step(self, lap.place.step)?;
+        let current = lap.latest.get(&(seat, SLOT.into()));
+        let previous = current.and_then(|act| self.entry(act.first));
+        let voted = previous
+            .is_some_and(|entry| matches!(entry.row.data.value, Payload::Say(Act::Score { .. })));
+        let passed =
+            previous.is_some_and(|entry| matches!(entry.row.data.value, Payload::Say(Act::Pass)));
+        let eligible =
+            lap.close.is_none() && self.result(track).is_none() && plan.eligible.contains(&seat);
+        let due = eligible && current.is_none();
+        let code = if due || (eligible && passed) || (eligible && voted && !wait) {
+            let rev = match current {
+                Some(act) => act.rev.checked_add(1)?,
+                None => 0,
+            };
+            Some(
+                Code {
+                    place: lap.place,
+                    order: self.order,
+                    seat,
+                    rev,
+                }
+                .print(self, key),
+            )
+        } else {
+            None
+        };
+        let first_step = vote_steps(self).ok()?[0];
+        let first = self.tracks.get(&track)?.laps.get(&(first_step, 1));
+        let prior = first
+            .and_then(|l| l.latest.get(&(seat, SLOT.into())))
+            .and_then(|act| self.entry(act.first));
+        let own_first = prior
+            .filter(|row| {
+                row.row.place.run == lap.place.run
+                    && matches!(row.row.data.value, Payload::Say(Act::Score { .. }))
+            })
+            .map(|row| row.n);
+        let first_superseded = own_first.is_none()
+            && log.receipts.iter().any(|((place, _, _), &id)| {
+                place.track == track
+                    && place.step == first_step
+                    && place.run != lap.place.run
+                    && self.entry(id).is_some_and(|row| {
+                        matches!(row.row.data.value, Payload::Say(Act::Score { .. }))
+                    })
+            });
+        Some(Card {
+            place: lap.place,
+            order: self.order,
+            plan,
+            facts: plan.facts.by_seat.get(&seat).map_or(&[], Vec::as_slice),
+            debts: plan.debts.iter().filter(|debt| debt.seat == seat).collect(),
+            code: if step.who.role == "decider" {
+                None
+            } else {
+                code
+            },
+            due,
+            voted,
+            own_first,
+            first_superseded,
+        })
+    }
+
+    pub fn due(&self, track: TrackId) -> Option<Due> {
+        let lap = self.lap(track)?;
+        let plan = self.start(lap)?;
+        let result = self.result(track);
+        let active = lap.close.is_none() && result.is_none();
+        let due = |seat: &&SeatId| active && !lap.latest.contains_key(&(**seat, SLOT.into()));
+        Some(Due {
+            place: lap.place,
+            seats: plan.eligible.iter().filter(due).copied().collect(),
+            holding: plan.holds.iter().filter(due).copied().collect(),
+            answered: lap.latest.len(),
+            ruling: result.is_some_and(|r| r.outcome.is_none()),
+        })
+    }
+
+    pub fn close_for(&self, place: Place) -> Option<&Close> {
+        self.entries().rev().find_map(|entry| {
+            if entry.row.place == place
+                && let Payload::Close(close) = &entry.row.data.value
+            {
+                Some(close)
+            } else {
+                None
+            }
+        })
+    }
+
+    pub fn in_force(&self, place: Place) -> bool {
+        self.tracks
+            .get(&place.track)
+            .and_then(|t| t.laps.get(&(place.step, place.lap)))
+            .is_some_and(|l| l.place == place)
+    }
+
+    pub fn ballots_released(&self, track: TrackId) -> bool {
+        self.result(track).is_some()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Code {
+    place: Place,
+    order: u32,
+    seat: SeatId,
+    rev: u32,
+}
+
+impl Code {
+    fn print(self, talk: &Talk, key: &[u8; 32]) -> String {
+        let p = self.place;
+        let head = format!(
+            "{}-{}-{}.{}-o{}.{}",
+            talk.id().as_str(),
+            self.seat,
+            p.step,
+            p.lap,
+            self.order,
+            self.rev
+        );
+        let mut hasher = blake3::Hasher::new_keyed(key);
+        hasher.update(b"act\0");
+        hasher.update(head.as_bytes());
+        hasher.update(&p.run.to_le_bytes());
+        hasher.update(&p.track.panel.to_le_bytes());
+        hasher.update(&p.track.grp.to_le_bytes());
+        hasher.update(SLOT.as_bytes());
+        let bytes = hasher.finalize();
+        let mut number = 0u64;
+        for &b in &bytes.as_bytes()[..5] {
+            number = (number << 8) | u64::from(b);
+        }
+        let alphabet = b"0123456789abcdefghjkmnpqrstvwxyz";
+        let tag: String = (0..8)
+            .rev()
+            .map(|i| char::from(alphabet[((number >> (i * 5)) & 31) as usize]))
+            .collect();
+        format!("{head}-{tag}")
+    }
+
+    fn parse(talk: &Talk, raw: &str, key: &[u8; 32]) -> Option<Self> {
+        if raw.len() > 160 {
+            return None;
+        }
+        let mut parts = raw.split('-');
+        if parts.next()? != talk.id().as_str() {
+            return None;
+        }
+        let seat = SeatId::new(parts.next()?.strip_prefix('s')?.parse().ok()?)?;
+        let (step, lap) = parts.next()?.split_once('.')?;
+        let (order, rev) = parts.next()?.strip_prefix('o')?.split_once('.')?;
+        let order = order.parse().ok()?;
+        if order > talk.order {
+            return None;
+        }
+        let run = talk
+            .orders
+            .range(..=order)
+            .rev()
+            .find_map(|(&ord, &id)| match &talk.entry(id)?.row.data.value {
+                Payload::Order(Order {
+                    restart: Some(_), ..
+                }) => Some(ord),
+                _ => None,
+            })
+            .unwrap_or(0);
+        let place = Place {
+            track: MAIN,
+            run,
+            step: step.parse().ok()?,
+            lap: lap.parse().ok()?,
+        };
+        let code = Self {
+            place,
+            order,
+            seat,
+            rev: rev.parse().ok()?,
+        };
+        let expected = code.print(talk, key);
+        (expected.len() == raw.len()
+            && expected
+                .bytes()
+                .zip(raw.bytes())
+                .fold(0u8, |diff, (a, b)| diff | (a ^ b))
+                == 0)
+            .then_some(code)
+    }
+}
+
+struct Tx<'a> {
+    talk: Talk,
+    drafts: Vec<Planned>,
+    env: &'a Env<'a>,
+    delta: Duration,
+}
+
+impl Tx<'_> {
+    fn push(
+        &mut self,
+        place: Place,
+        ord: u32,
+        door: Door,
+        action: Action,
+        value: Payload,
+        body: Option<String>,
+    ) -> Result<EntryNo, ApplyError> {
+        let n = self.talk.next_no()?;
+        let late = matches!(
+            action,
+            Action::Say {
+                arrival: Arrival::Late,
+                ..
+            }
+        );
+        let starts = matches!(value, Payload::Start(_) | Payload::Open(_));
+        let used = if starts {
+            Duration::ZERO
+        } else if late {
+            self.talk
+                .entries()
+                .rev()
+                .find(|row| row.row.place == place && matches!(row.row.action, Action::Close))
+                .ok_or(ApplyError::Row)?
+                .row
+                .used
+        } else {
+            self.talk
+                .time_used(place.track)
+                .ok_or(ApplyError::Row)?
+                .0
+                .checked_add(self.delta)
+                .ok_or(ApplyError::Time)?
+        };
+        let p = Planned {
+            n,
+            draft: Draft {
+                row: Row {
+                    talk: self.talk.id().clone(),
+                    place,
+                    ord,
+                    at: self.env.at,
+                    used,
+                    door,
+                    action,
+                    data: Data {
+                        rules: RULES,
+                        value,
+                    },
+                },
+                body,
+            },
+        };
+        p.apply(&mut self.talk)?;
+        self.drafts.push(p);
+        if !late {
+            self.delta = Duration::ZERO;
+        }
+        Ok(n)
+    }
+
+    fn record(
+        &mut self,
+        place: Place,
+        kind: &str,
+        payload: Payload,
+    ) -> Result<EntryNo, ApplyError> {
+        self.push(
+            place,
+            self.talk.order,
+            Door::Engine,
+            record(kind),
+            payload,
+            None,
+        )
+    }
+
+    fn open(&mut self, open: Open<'_>) -> Result<Reply, ApplyError> {
+        let fields = [(Field::Question, open.question)].into_iter().chain(
+            open.options
+                .iter()
+                .enumerate()
+                .map(|(i, &text)| (Field::Option(i + 1), text)),
+        );
+        if let Err(error) = text::check_secrets(fields) {
+            return Ok(Refusal::Answer(error.into()).into());
+        }
+        if let Some(&n) = self.talk.calls.get(&open.id) {
+            return Ok(Reply::Saved(n));
+        }
+        if self.talk.open.is_some() {
+            return Ok(Refusal::Open.into());
+        }
+        let f = self.talk.format();
+        let role = f.roles().get("member").ok_or(ApplyError::Rules)?;
+        if !(role.seats.0..=role.seats.1).contains(&open.seats)
+            || open.width == 0
+            || open.width > role.seats.1
+            || open.options.len() > 12
+        {
+            return Ok(Refusal::Form.into());
+        }
+        let question = match Text::parse(open.question, 800) {
+            Ok(text) => text,
+            Err(e) => return Ok(Refusal::Answer(e).into()),
+        };
+        let options = match open
+            .options
+            .iter()
+            .map(|body| Text::parse(body, 400))
+            .collect::<Result<Vec<_>, _>>()
+        {
+            Ok(texts) => texts,
+            Err(e) => return Ok(Refusal::Answer(e).into()),
+        };
+        let seats: Vec<_> = (1..=open.seats).filter_map(SeatId::new).collect();
+        let distinct = options
+            .iter()
+            .map(|text| normal_form(text.as_str()))
+            .collect::<BTreeSet<_>>()
+            .len();
+        let distinct = u16::try_from(distinct).map_err(|_| ApplyError::Rules)?;
+        let limits = f.steps().iter().try_fold(Duration::ZERO, |sum, step| {
+            let n = if step.who.role == "decider" {
+                if !open.ruling {
+                    return Ok(sum);
+                }
+                1
+            } else {
+                match step.who.scope {
+                    Scope::All => open.seats,
+                    Scope::Draw(n) => n.saturating_sub(distinct).min(open.seats),
+                    Scope::Panel => role.panel_size(open.seats).ok_or(ApplyError::Rules)?,
+                }
+            };
+            let laps = if step.again.is_some() {
+                u32::from(f.laps())
+            } else {
+                1
+            };
+            sum.checked_add(
+                step_limit(step, n, open.width)
+                    .checked_mul(laps)
+                    .ok_or(ApplyError::Time)?,
+            )
+            .ok_or(ApplyError::Time)
+        })?;
+        let roster = Roster {
+            seats,
+            width: open.width,
+            ruling: open.ruling,
+            stay: open.stay,
+            run_limit: f.limit().max(limits),
+            format_sum: *blake3::hash(f.source().as_bytes()).as_bytes(),
+        };
+        let place = Place {
+            track: MAIN,
+            run: 0,
+            step: 1,
+            lap: 1,
+        };
+        let id = self.push(
+            place,
+            0,
+            open.door,
+            Action::Open(open.id),
+            Payload::Open(roster),
+            Some(question.as_str().into()),
+        )?;
+        for body in options {
+            self.push(
+                place,
+                0,
+                open.door,
+                record("option"),
+                Payload::GivenOption,
+                Some(body.as_str().into()),
+            )?;
+        }
+        self.start(place, false)?;
+        Ok(Reply::Saved(id))
+    }
+
+    fn join(
+        &mut self,
+        track: TrackId,
+        seat: SeatId,
+        family: Option<&str>,
+        door: Door,
+    ) -> Result<Reply, ApplyError> {
+        if let Some(value) = family
+            && let Err(e) = text::check_secrets([(Field::Family, value)])
+        {
+            return Ok(Refusal::Answer(e.into()).into());
+        }
+        let Some(log) = self.talk.seats.get(&seat) else {
+            return Ok(Refusal::NoSeat.into());
+        };
+        if let Some(n) = log.join {
+            return Ok(Reply::Joined(n));
+        }
+        self.settle(track)?;
+        if let Some(outcome) = ended(&self.talk, track) {
+            return Ok(Refusal::Ended(outcome).into());
+        }
+        if family.is_some_and(|f| {
+            f.is_empty()
+                || f.len() > 64
+                || !f
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"-_".contains(&c))
+        }) {
+            return Ok(Refusal::Form.into());
+        }
+        let place = self.present(track)?;
+        let n = self.push(
+            place,
+            self.talk.order,
+            door,
+            Action::Join(seat),
+            Payload::Join(family.map(str::to_owned)),
+            None,
+        )?;
+        Ok(Reply::Joined(n))
+    }
+
+    fn shown(
+        &mut self,
+        place: Place,
+        order: u32,
+        seat: SeatId,
+        shown: Shown,
+        door: Door,
+    ) -> Result<Reply, ApplyError> {
+        self.settle(place.track)?;
+        if self.present(place.track)? != place || self.talk.order != order {
+            return Ok(Refusal::Closed.into());
+        }
+        let Some(log) = self.talk.seats.get(&seat) else {
+            return Ok(Refusal::NoSeat.into());
+        };
+        if let Some(&n) = log.shown.iter().find(|&&n| {
+            self.talk.entry(n).is_some_and(|row| {
+                row.row.place == place
+                    && row.row.ord == order
+                    && row.row.data.value == Payload::Shown(shown.clone())
+            })
+        }) {
+            return Ok(Reply::Shown(n));
+        }
+        if shown.ids.len() > 200 || shown.ids.iter().any(|&id| self.talk.entry(id).is_none()) {
+            return Ok(Refusal::Form.into());
+        }
+        if log.rows >= if shown.act_card { 200 } else { 150 } {
+            return Ok(Refusal::Full.into());
+        }
+        let n = self.push(
+            place,
+            order,
+            door,
+            Action::Shown(seat),
+            Payload::Shown(shown),
+            None,
+        )?;
+        Ok(Reply::Shown(n))
+    }
+
+    fn present(&self, track: TrackId) -> Result<Place, ApplyError> {
+        self.talk
+            .lap(track)
+            .map(|lap| lap.place)
+            .ok_or(ApplyError::Row)
+    }
+}
+
+fn step(talk: &Talk, number: u16) -> Option<&Step> {
+    talk.format()
+        .steps()
+        .get(usize::from(number.checked_sub(1)?))
+}
+
+fn vote_steps(talk: &Talk) -> Result<[u16; 2], ApplyError> {
+    let [a, b] = talk.format().result().shift;
+    let n = |i: usize| {
+        i.checked_add(1)
+            .and_then(|i| u16::try_from(i).ok())
+            .ok_or(ApplyError::Rules)
+    };
+    Ok([n(a)?, n(b)?])
+}
+
+fn ended(talk: &Talk, track: TrackId) -> Option<Outcome> {
+    talk.result(track)?.outcome
+}
+
+fn step_limit(step: &Step, n: u16, width: u16) -> Duration {
+    step.close
+        .limit
+        .max(Duration::from_secs(u64::from(n.div_ceil(width)) * 180))
+}
+
+impl Tx<'_> {
+    fn say(&mut self, input: Say<'_>) -> Result<Reply, ApplyError> {
+        if let Err(e) = text::check_secrets([(Field::AnswerHead, input.code)]) {
+            return Ok(Refusal::Answer(e.into()).into());
+        }
+        let answer = match input.answer.check() {
+            Ok(answer) => answer,
+            Err(e) => return Ok(Refusal::Answer(e).into()),
+        };
+        let Some(code) = Code::parse(&self.talk, input.code, self.env.key) else {
+            return Ok(Refusal::Code.into());
+        };
+        let Some(log) = self.talk.seats.get(&code.seat) else {
+            return Ok(Refusal::Code.into());
+        };
+        let cached = log
+            .receipts
+            .get(&(code.place, SLOT.into(), code.rev))
+            .and_then(|&id| self.talk.entry(id));
+        if let Some(row) = cached.filter(|row| row.row.ord == code.order) {
+            return Ok(Reply::Saved(row.n));
+        }
+        let track = code.place.track;
+        if let Some(outcome) = ended(&self.talk, track) {
+            return Ok(Refusal::Ended(outcome).into());
+        }
+        if code.order != self.talk.order {
+            return Ok(Refusal::NewOrder {
+                card: code.order,
+                newest: self.talk.order,
+            }
+            .into());
+        }
+        self.settle(track)?;
+        if let Some(outcome) = ended(&self.talk, track) {
+            return Ok(Refusal::Ended(outcome).into());
+        }
+        let active = self.present(track)? == code.place;
+        let lap = self
+            .talk
+            .tracks
+            .get(&track)
+            .and_then(|t| t.laps.get(&(code.place.step, code.place.lap)))
+            .filter(|l| l.place == code.place);
+        let Some(lap) = lap else {
+            return Ok(Refusal::Closed.into());
+        };
+        let late = !active || lap.close.is_some();
+        let definition = step(&self.talk, code.place.step).ok_or(ApplyError::Rules)?;
+        if late
+            && (definition.kind == StepKind::Vote
+                || !self.talk.closed(lap).is_some_and(|close| close.timed_out))
+        {
+            return Ok(Refusal::Closed.into());
+        }
+        let plan = self.talk.start(lap).ok_or(ApplyError::Row)?;
+        if !plan.eligible.contains(&code.seat) {
+            return Ok(Refusal::Closed.into());
+        }
+        let last = lap.latest.get(&(code.seat, SLOT.into()));
+        let rev = match last {
+            Some(act) => act.rev.checked_add(1).ok_or(ApplyError::Number)?,
+            None => 0,
+        };
+        if code.rev != rev {
+            return Ok(Refusal::Code.into());
+        }
+        let parts = match checked_act(&self.talk, code, plan, definition, answer) {
+            Ok(parts) => parts,
+            Err(_) if late => return Ok(Refusal::Closed.into()),
+            Err(e) => return Ok(e.into()),
+        };
+        if late
+            && parts
+                .iter()
+                .any(|part| !matches!(part.act, Act::Text { .. }))
+        {
+            return Ok(Refusal::Closed.into());
+        }
+        if let Some(previous) = last {
+            let row = self.talk.entry(previous.first).ok_or(ApplyError::Row)?;
+            let was_pass = matches!(row.row.data.value, Payload::Say(Act::Pass));
+            let pass = parts.iter().any(|part| matches!(part.act, Act::Pass));
+            if pass || (!was_pass && definition.kind != StepKind::Vote) {
+                return Ok(Reply::Saved(previous.first));
+            }
+        }
+        let log = self.talk.seats.get(&code.seat).ok_or(ApplyError::Row)?;
+        let bytes = parts
+            .iter()
+            .map(|part| part.body.map_or(0, str::len))
+            .sum::<usize>();
+        if log.rows + parts.len() > 200 || log.bytes + bytes > 1024 * 1024 {
+            return Ok(Refusal::Full.into());
+        }
+        let first = self.talk.next_no()?;
+        for (n, part) in parts.into_iter().enumerate() {
+            let key = PartKey {
+                seat: code.seat,
+                slot: SLOT.into(),
+                rev,
+                part: u16::try_from(n).map_err(|_| ApplyError::Number)?,
+            };
+            let arrival = if late { Arrival::Late } else { Arrival::OnTime };
+            self.push(
+                code.place,
+                code.order,
+                input.door,
+                Action::Say {
+                    key,
+                    kind: part.kind.into(),
+                    arrival,
+                },
+                Payload::Say(part.act),
+                part.body.map(str::to_owned),
+            )?;
+        }
+        self.settle(track)?;
+        Ok(if late {
+            Reply::Late(first)
+        } else {
+            Reply::Saved(first)
+        })
+    }
+
+    fn order(&mut self, input: GiveOrder<'_>) -> Result<Reply, ApplyError> {
+        let fields = [(Field::Order, input.text)]
+            .into_iter()
+            .chain(input.from.map(|name| (Field::AnswerHead, name)));
+        if let Err(e) = text::check_secrets(fields) {
+            return Ok(Refusal::Answer(e.into()).into());
+        }
+        if let Some(&id) = self.talk.calls.get(&input.id) {
+            if let Some(row) = self.talk.entry(id)
+                && let Payload::Order(order) = &row.row.data.value
+            {
+                return Ok(order_reply(id, row.row.ord, order));
+            }
+            return Ok(Refusal::Form.into());
+        }
+        self.settle(input.track)?;
+        let end = ended(&self.talk, input.track);
+        if let Some(end) = end
+            && !matches!(end, Outcome::TooFew | Outcome::NoRuling)
+        {
+            return Ok(Refusal::Ended(end).into());
+        }
+        let body = match Text::parse(input.text, 1500) {
+            Ok(text) => text.as_str(),
+            Err(e) => return Ok(Refusal::Answer(e).into()),
+        };
+        if let Some((order, entry)) = self.talk.orders().find(|&(_, id)| {
+            self.talk
+                .entry(id)
+                .is_some_and(|row| row.body.as_deref() == Some(body))
+        }) {
+            return Ok(Reply::InForce { entry, order });
+        }
+        let Some(track) = self.talk.tracks.get(&input.track) else {
+            return Ok(Refusal::NoTalk.into());
+        };
+        let last = vote_steps(&self.talk)?[1];
+        let started = |s| track.laps.contains_key(&(s, 1));
+        let restart = if let Some(name) = input.from {
+            let Some(s) = (1..=last)
+                .find(|&s| started(s) && step(&self.talk, s).is_some_and(|def| def.name == name))
+            else {
+                return Ok(Refusal::OrderStep.into());
+            };
+            Some(s)
+        } else {
+            (1..=last).rev().find(|&s| {
+                started(s)
+                    && step(&self.talk, s)
+                        .is_some_and(|def| def.kind == StepKind::Vote && def.who.role != "decider")
+            })
+        };
+        if end.is_some() && restart.is_none() {
+            return Ok(Refusal::OrderStep.into());
+        }
+        if let Some(step) = restart
+            && input.actor.lead()
+            && self.talk.lead_restarts.contains(&(input.track, step))
+        {
+            return Ok(Refusal::LeadRestart.into());
+        }
+        if let Some(ord) = input.retire {
+            let retired = self
+                .talk
+                .in_force
+                .get(&ord)
+                .and_then(|&id| self.talk.entry(id));
+            if !retired.is_some_and(|row| matches!(&row.row.data.value, Payload::Order(order) if !input.actor.lead() || order.lead)) {
+                return Ok(Refusal::Retire.into());
+            }
+        }
+        let (lines, chars) = self
+            .talk
+            .orders()
+            .filter(|(ord, _)| Some(*ord) != input.retire)
+            .fold((0, 0), |(lines, chars), (_, id)| {
+                let size = self
+                    .talk
+                    .entry(id)
+                    .and_then(|r| r.body.as_ref())
+                    .map_or(0, |s| printed_chars(s));
+                (lines + 1, chars + size)
+            });
+        if lines >= 12 || chars + printed_chars(body) > 1500 {
+            return Ok(Refusal::OrdersFull.into());
+        }
+        let voided = restart.map_or(0, |s| {
+            track
+                .laps
+                .iter()
+                .filter(|((n, _), _)| *n >= s)
+                .flat_map(|(_, lap)| lap.latest.values())
+                .filter_map(|act| self.talk.entry(act.first))
+                .filter(|row| matches!(row.row.data.value, Payload::Say(Act::Score { .. })))
+                .count()
+        });
+        let order = Order {
+            restart,
+            retired: input.retire,
+            voided,
+            after_release: self.talk.ballots_released(input.track),
+            lead: input.actor.lead(),
+        };
+        let ord = self.talk.order.checked_add(1).ok_or(ApplyError::Number)?;
+        let place = self.present(input.track)?;
+        let entry = self.push(
+            place,
+            ord,
+            input.actor.door(),
+            Action::Order(input.id),
+            Payload::Order(order.clone()),
+            Some(body.into()),
+        )?;
+        if let Some(step) = restart {
+            self.start(
+                Place {
+                    run: ord,
+                    step,
+                    lap: 1,
+                    track: input.track,
+                },
+                true,
+            )?;
+            self.settle(input.track)?;
+        }
+        Ok(order_reply(entry, ord, &order))
+    }
+
+    fn rule(&mut self, input: Rule<'_>) -> Result<Reply, ApplyError> {
+        if let Err(e) = text::check_secrets([(Field::Reason, input.reason)]) {
+            return Ok(Refusal::Answer(e.into()).into());
+        }
+        if let Some(&n) = self.talk.calls.get(&input.id) {
+            return Ok(Reply::Saved(n));
+        }
+        self.settle(input.track)?;
+        let place = self.present(input.track)?;
+        let run = self.talk.run(input.track).ok_or(ApplyError::Row)?;
+        if input.run != run {
+            return Ok(Refusal::WrongRun { current: run }.into());
+        }
+        if let Some(outcome) = ended(&self.talk, input.track) {
+            return Ok(Refusal::Ended(outcome).into());
+        }
+        if step(&self.talk, place.step).is_none_or(|step| step.who.role != "decider") {
+            return Ok(Refusal::NoRuling.into());
+        }
+        let options = &self
+            .talk
+            .current(input.track)
+            .ok_or(ApplyError::Row)?
+            .1
+            .options;
+        if input
+            .choice
+            .is_some_and(|choice| options.iter().all(|option| option.label != choice))
+        {
+            return Ok(Refusal::Form.into());
+        }
+        let reason = match Text::parse(input.reason, 300) {
+            Ok(text) => text.as_str(),
+            Err(e) => return Ok(Refusal::Answer(e).into()),
+        };
+        let id = self.push(
+            place,
+            self.talk.order,
+            input.actor.door(),
+            Action::Rule(input.id),
+            Payload::Rule(input.choice),
+            Some(reason.into()),
+        )?;
+        let close = Close {
+            enough: true,
+            timed_out: false,
+            counted: vec![id],
+            joined: vec![],
+            tally: None,
+            debts: vec![],
+        };
+        self.close(place, close)?;
+        self.save_result(place, Some(Outcome::Ruled), Some((id, input.choice)))?;
+        Ok(Reply::Saved(id))
+    }
+
+    fn stop(&mut self, input: Stop<'_>) -> Result<Reply, ApplyError> {
+        if let Some(reason) = input.reason
+            && let Err(e) = text::check_secrets([(Field::Reason, reason)])
+        {
+            return Ok(Refusal::Answer(e.into()).into());
+        }
+        if let Some(&n) = self.talk.calls.get(&input.id) {
+            return Ok(Reply::Saved(n));
+        }
+        self.settle(input.track)?;
+        if let Some(outcome) = ended(&self.talk, input.track) {
+            return Ok(Refusal::Ended(outcome).into());
+        }
+        let place = self.present(input.track)?;
+        let body = match input.reason.map(|text| Text::parse(text, 300)).transpose() {
+            Ok(body) => body.map(|t| t.as_str().into()),
+            Err(e) => return Ok(Refusal::Answer(e).into()),
+        };
+        let n = self.push(
+            place,
+            self.talk.order,
+            input.actor.door(),
+            Action::Stop(input.id),
+            Payload::Stop,
+            body,
+        )?;
+        self.save_result(place, Some(Outcome::Stopped), None)?;
+        Ok(Reply::Saved(n))
+    }
+}
+
+fn order_reply(entry: EntryNo, order: u32, value: &Order) -> Reply {
+    Reply::Ordered {
+        entry,
+        order,
+        restart: value.restart,
+        voided: value.voided,
+        after_release: value.after_release,
+    }
+}
+
+fn printed_chars(text: &str) -> usize {
+    text.split('\n')
+        .map(|line| text::escape(line).chars().count() + 1)
+        .sum::<usize>()
+        .saturating_sub(1)
+}
+
+struct Part<'a> {
+    kind: &'a str,
+    act: Act,
+    body: Option<&'a str>,
+}
+
+fn checked_act<'a>(
+    talk: &Talk,
+    code: Code,
+    plan: &Start,
+    step: &Step,
+    input: CheckedAnswer<'a>,
+) -> Result<Vec<Part<'a>>, Refusal> {
+    let answer = input.parse()?;
+    let (kind, form) = match &answer {
+        Answer::Pass => {
+            return Ok(vec![Part {
+                kind: "pass",
+                act: Act::Pass,
+                body: None,
+            }]);
+        }
+        Answer::Texts { kind, .. } => (kind, 0),
+        Answer::Score { kind, .. } => (kind, 1),
+        Answer::Pick { .. } => return Err(Refusal::Form),
+    };
+    let rule = step
+        .say
+        .iter()
+        .find(|s| s.kind == *kind && s.lap.is_none_or(|lap| lap == code.place.lap))
+        .ok_or(Refusal::Form)?;
+    match (&rule.form, answer, form) {
+        (
+            Form::Score { range, reason, .. },
+            Answer::Score {
+                kind,
+                scores,
+                because,
+                reason: body,
+            },
+            1,
+        ) => {
+            if scores.len() != plan.options.len()
+                || plan.options.iter().any(|o| {
+                    !scores
+                        .get(&o.label)
+                        .is_some_and(|v| (range.0..=range.1).contains(v))
+                })
+            {
+                return Err(Refusal::Form);
+            }
+            body.check_limit(usize::from(*reason))?;
+            citations(talk, code, rule, &because)?;
+            Ok(vec![Part {
+                kind,
+                act: Act::Score { scores, because },
+                body: Some(body.as_str()),
+            }])
+        }
+        (Form::Text { chars, to, effect }, Answer::Texts { kind, parts }, 0) => {
+            let max = match rule.max {
+                Maximum::Fixed(n) => usize::from(n),
+                Maximum::Debts => plan.debts.iter().filter(|d| d.seat == code.seat).count(),
+            };
+            if parts.is_empty() || parts.len() > max {
+                return Err(Refusal::Form);
+            }
+            let mut answered = BTreeSet::new();
+            parts
+                .into_iter()
+                .map(|p| {
+                    p.text.check_limit(usize::from(*chars))?;
+                    citations(talk, code, rule, &p.because)?;
+                    let target = match (to.as_deref(), p.to) {
+                        (None, None) => None,
+                        (Some("option"), Some(Target::Option(label))) => Some(
+                            plan.options
+                                .iter()
+                                .find(|o| o.label == label)
+                                .ok_or(Refusal::Form)?
+                                .entry,
+                        ),
+                        (Some("objection"), Some(Target::Entry(id)))
+                            if *effect == Effect::Answer
+                                && plan
+                                    .debts
+                                    .iter()
+                                    .any(|d| d.objection == id && d.seat == code.seat)
+                                && answered.insert(id) =>
+                        {
+                            Some(id)
+                        }
+                        _ => return Err(Refusal::Form),
+                    };
+                    Ok(Part {
+                        kind,
+                        act: Act::Text {
+                            target,
+                            because: p.because,
+                        },
+                        body: Some(p.text.as_str()),
+                    })
+                })
+                .collect()
+        }
+        _ => Err(Refusal::Form),
+    }
+}
+
+fn citations(talk: &Talk, code: Code, rule: &SayRule, because: &[EntryNo]) -> Result<(), Refusal> {
+    if because.is_empty() {
+        return Ok(());
+    }
+    let rule = rule.because.as_ref().ok_or(Refusal::Form)?;
+    let log = talk.seats.get(&code.seat).ok_or(Refusal::NoSeat)?;
+    if because.len() > usize::from(rule.max) || because.iter().any(|&id| {
+        let Some(row) = talk.entry(id) else { return true; };
+        if !matches!(&row.row.action, Action::Say { kind, .. } if kind == &rule.kind) || !talk.in_force(row.row.place) { return true; }
+        !log.shown.iter().any(|&n| talk.entry(n).is_some_and(|row| matches!(&row.row.data.value, Payload::Shown(shown) if shown.ids.contains(&id))))
+    }) { return Err(Refusal::Form); }
+    Ok(())
+}
+
+impl Tx<'_> {
+    fn settle(&mut self, track: TrackId) -> Result<(), ApplyError> {
+        if self.talk.open.is_none() || ended(&self.talk, track).is_some() {
+            return Ok(());
+        }
+        let bounds = self
+            .talk
+            .format()
+            .steps()
+            .len()
+            .checked_mul(usize::from(self.talk.format().laps()))
+            .ok_or(ApplyError::Rules)?;
+        for _ in 0..bounds {
+            let lap = self.talk.lap(track).ok_or(ApplyError::Row)?;
+            let place = lap.place;
+            if lap.close.is_some() {
+                return Err(ApplyError::Row);
+            }
+            let plan = self.talk.start(lap).ok_or(ApplyError::Row)?;
+            let def = step(&self.talk, place.step).ok_or(ApplyError::Rules)?;
+            let roster = self.talk.roster().ok_or(ApplyError::Row)?;
+            let (used, run_used) = self.talk.time_used(track).ok_or(ApplyError::Row)?;
+            let timed_out = used.checked_add(self.delta).ok_or(ApplyError::Time)? >= plan.limit
+                || run_used.checked_add(self.delta).ok_or(ApplyError::Time)? >= roster.run_limit;
+            let decider = def.who.role == "decider";
+            if !timed_out
+                && (decider
+                    || plan
+                        .holds
+                        .iter()
+                        .any(|&seat| !lap.latest.contains_key(&(seat, SLOT.into()))))
+            {
+                return Ok(());
+            }
+            let last = vote_steps(&self.talk)?[1];
+            let short = def.close.short;
+            let again = def.again.as_ref().is_some_and(|name| *name == def.name)
+                && place.lap < self.talk.format().laps();
+            let close = make_close(&self.talk, lap, plan, def, timed_out, self.env.seed)?;
+            let enough = close.enough;
+            let new_debts = !close.debts.is_empty();
+            self.close(place, close)?;
+            if decider {
+                return self.save_result(place, Some(Outcome::NoRuling), None);
+            }
+            if !enough && short == Short::Stop {
+                return self.save_result(place, Some(Outcome::TooFew), None);
+            }
+            if place.step == last {
+                if roster_ruling(&self.talk)? {
+                    self.save_result(place, None, None)?;
+                } else {
+                    let tally = tally_for(&self.talk, track, last).ok_or(ApplyError::Row)?;
+                    let outcome = match tally.top.as_slice() {
+                        [] => Outcome::TooFew,
+                        [_] => Outcome::Answered,
+                        _ => Outcome::Tied,
+                    };
+                    return self.save_result(place, Some(outcome), None);
+                }
+            }
+            let next = if again && new_debts {
+                Place {
+                    lap: place.lap.checked_add(1).ok_or(ApplyError::Rules)?,
+                    ..place
+                }
+            } else {
+                Place {
+                    step: place.step.checked_add(1).ok_or(ApplyError::Rules)?,
+                    lap: 1,
+                    ..place
+                }
+            };
+            self.start(next, false)?;
+        }
+        Err(ApplyError::Rules)
+    }
+
+    fn close(&mut self, place: Place, close: Close) -> Result<EntryNo, ApplyError> {
+        self.push(
+            place,
+            self.talk.order,
+            Door::Engine,
+            Action::Close,
+            Payload::Close(close),
+            None,
+        )
+    }
+
+    fn start(&mut self, place: Place, restarted: bool) -> Result<(), ApplyError> {
+        let plan = make_start(&self.talk, place, restarted, self.env.seed)?;
+        self.record(place, "start", Payload::Start(plan))?;
+        Ok(())
+    }
+
+    fn save_result(
+        &mut self,
+        place: Place,
+        outcome: Option<Outcome>,
+        ruling: Option<(EntryNo, Option<OptionId>)>,
+    ) -> Result<(), ApplyError> {
+        let [first, last] = vote_steps(&self.talk)?;
+        let open_objections = open_objections(&self.talk, place.track);
+        let facts_not_shown = facts_not_shown(&self.talk, place.track);
+        let result = ResultData {
+            first: tally_for(&self.talk, place.track, first).cloned(),
+            last: tally_for(&self.talk, place.track, last).cloned(),
+            outcome,
+            ruling,
+            open_objections,
+            facts_not_shown,
+        };
+        self.record(place, "result", Payload::Result(result))?;
+        Ok(())
+    }
+}
+
+fn roster_ruling(talk: &Talk) -> Result<bool, ApplyError> {
+    Ok(talk.roster().ok_or(ApplyError::Row)?.ruling)
+}
+
+fn domain(kind: &str, place: Place, item: Option<EntryNo>) -> Vec<u8> {
+    format!(
+        "{kind}:{}:{}:{}:{}:{}:{}:",
+        place.run,
+        place.step,
+        place.lap,
+        place.track.panel,
+        place.track.grp,
+        item.map_or(0, EntryNo::get)
+    )
+    .into_bytes()
+}
+
+fn make_start(
+    talk: &Talk,
+    place: Place,
+    restarted: bool,
+    seed: &[u8; 32],
+) -> Result<Start, ApplyError> {
+    let def = step(talk, place.step).ok_or(ApplyError::Rules)?;
+    let roster = talk.roster().ok_or(ApplyError::Row)?;
+    let track = talk.tracks.get(&place.track).ok_or(ApplyError::Row)?;
+    let n = u16::try_from(roster.seats.len()).map_err(|_| ApplyError::Rules)?;
+    let previous_lap = place
+        .lap
+        .checked_sub(1)
+        .and_then(|n| track.laps.get(&(place.step, n)));
+    let debts = previous_lap
+        .and_then(|lap| talk.closed(lap))
+        .map_or_else(Vec::new, |c| c.debts.clone());
+    let options = latest_options(talk, place.track);
+    let (lot, eligible) = if def.who.role == "decider" {
+        (Vec::new(), Vec::new())
+    } else if let Some(prior) = previous_lap {
+        let start = talk.start(prior).ok_or(ApplyError::Row)?;
+        let eligible = start
+            .eligible
+            .iter()
+            .copied()
+            .filter(|&s| debts.iter().any(|d| d.seat == s))
+            .collect();
+        (start.lot.clone(), eligible)
+    } else {
+        let role = talk
+            .format()
+            .roles()
+            .get(&def.who.role)
+            .ok_or(ApplyError::Rules)?;
+        let take = match def.who.scope {
+            Scope::All => n,
+            Scope::Panel => role.panel_size(n).ok_or(ApplyError::Rules)?,
+            Scope::Draw(cap) => cap
+                .saturating_sub(u16::try_from(distinct_given(talk)).map_err(|_| ApplyError::Rules)?)
+                .min(n),
+        };
+        let lot = pick::lot(
+            seed,
+            &domain("seats", place, None),
+            roster.seats.iter().copied(),
+            |s| u64::from(SeatId::get(s)),
+        );
+        let eligible = lot.iter().take(usize::from(take)).copied().collect();
+        (lot, eligible)
+    };
+    let mut holds: Vec<_> = eligible
+        .iter()
+        .copied()
+        .filter(|seat| restarted || !silent(talk, place, *seat))
+        .collect();
+    if holds.is_empty() {
+        holds.clone_from(&eligible);
+    }
+    let voters = if def.who.role == "decider" {
+        u16::from(roster.ruling)
+    } else {
+        u16::try_from(eligible.len()).map_err(|_| ApplyError::Rules)?
+    };
+    let limit = step_limit(def, voters, roster.width);
+    let discussion = material(talk, place.track, &["objection", "answer"]);
+    let facts = make_deal(talk, place, def, &eligible, &discussion, seed)?;
+    Ok(Start {
+        lot,
+        eligible,
+        holds,
+        limit,
+        options,
+        facts,
+        debts,
+        discussion,
+    })
+}
+
+fn silent(talk: &Talk, place: Place, seat: SeatId) -> bool {
+    let Some(track) = talk.tracks.get(&place.track) else {
+        return false;
+    };
+    let prior: Vec<_> = track
+        .laps
+        .range(..(place.step, 0))
+        .rev()
+        .take_while(|((step, _), _)| step.checked_add(1) == Some(place.step))
+        .map(|(_, lap)| lap)
+        .collect();
+    prior
+        .iter()
+        .any(|lap| talk.start(lap).is_some_and(|s| s.eligible.contains(&seat)))
+        && !prior
+            .iter()
+            .any(|lap| lap.latest.contains_key(&(seat, SLOT.into())))
+}
+
+fn make_deal(
+    talk: &Talk,
+    place: Place,
+    def: &Step,
+    eligible: &[SeatId],
+    discussion: &[EntryNo],
+    seed: &[u8; 32],
+) -> Result<Deal, ApplyError> {
+    if def
+        .show
+        .as_ref()
+        .is_none_or(|kinds| !kinds.iter().any(|k| k == "fact"))
+    {
+        return Ok(Deal::default());
+    }
+    let track = talk.tracks.get(&place.track).ok_or(ApplyError::Row)?;
+    let n = talk.roster().ok_or(ApplyError::Row)?.seats.len();
+    let [first, last] = vote_steps(talk)?;
+    let mut facts: Vec<_> = track
+        .laps
+        .values()
+        .filter_map(|lap| talk.closed(lap))
+        .flat_map(|close| &close.joined)
+        .filter_map(|joined| joined.first().map(|&head| (head, joined)))
+        .flat_map(|(head, joined)| joined.iter().map(move |&id| (head, id)))
+        .filter_map(|(head, id)| {
+            let row = talk.entry(id)?;
+            let Action::Say { kind, key, .. } = &row.row.action else {
+                return None;
+            };
+            (kind == "fact").then_some(Fact {
+                id,
+                author: key.seat,
+                joined: head,
+                marks: 0,
+                by_top: [0; 3],
+            })
+        })
+        .collect();
+    let named_set: BTreeSet<_> = if place.step == last {
+        discussion
+            .iter()
+            .filter_map(|&id| talk.entry(id))
+            .filter_map(|row| {
+                if let Payload::Say(Act::Text { because, .. }) = &row.row.data.value {
+                    Some(because.as_slice())
+                } else {
+                    None
+                }
+            })
+            .flatten()
+            .copied()
+            .collect()
+    } else {
+        BTreeSet::new()
+    };
+    let unlisted: Vec<_> = named_set
+        .iter()
+        .filter(|id| facts.iter().all(|f| f.id != **id))
+        .filter_map(|&id| {
+            let Action::Say { key, kind, .. } = &talk.entry(id)?.row.action else {
+                return None;
+            };
+            (kind == "fact").then_some(Fact {
+                id,
+                author: key.seat,
+                joined: id,
+                marks: 0,
+                by_top: [0; 3],
+            })
+        })
+        .collect();
+    facts.extend(unlisted);
+    if def.kind == StepKind::Discuss
+        && let Some(first_count) = tally_for(talk, place.track, first)
+    {
+        let mut top: Vec<_> = first_count.points.iter().collect();
+        top.sort_by_key(|p| (std::cmp::Reverse(p.sum), p.option));
+        let top = top
+            .into_iter()
+            .take(3)
+            .map(|p| p.option)
+            .collect::<Vec<_>>();
+        for ballot in first_count
+            .counted
+            .iter()
+            .filter_map(|&id| ballot(talk, id))
+        {
+            let position = count::preference(ballot).and_then(|o| top.iter().position(|&v| v == o));
+            for fact in facts.iter_mut().filter(|f| ballot.because.contains(&f.id)) {
+                fact.marks += 1;
+                if let Some(i) = position {
+                    fact.by_top[i] += 1;
+                }
+            }
+        }
+    }
+    let lot = pick::lot(
+        seed,
+        &domain("facts", place, None),
+        facts.iter().map(|f| f.id),
+        EntryNo::get,
+    );
+    let named: Vec<_> = lot
+        .iter()
+        .copied()
+        .filter(|id| named_set.contains(id))
+        .collect();
+    let group = def.kind == StepKind::Discuss && n > 12;
+    let common = if group {
+        pick::common(&facts, &lot, eligible)
+    } else {
+        Vec::new()
+    };
+    let by_seat = pick::deal(&facts, &lot, eligible, n, group.then_some(&common), &named);
+    Ok(Deal {
+        lot,
+        common,
+        by_seat,
+        named,
+    })
+}
+
+fn make_close(
+    talk: &Talk,
+    lap: &Lap,
+    plan: &Start,
+    def: &Step,
+    timed_out: bool,
+    seed: &[u8; 32],
+) -> Result<Close, ApplyError> {
+    let place = lap.place;
+    let roster = talk.roster().ok_or(ApplyError::Row)?;
+    let seat_count = u16::try_from(roster.seats.len()).map_err(|_| ApplyError::Rules)?;
+    let required = usize::from(def.close.need.required(seat_count));
+    if def.who.role == "decider" {
+        return Ok(Close {
+            enough: false,
+            timed_out,
+            counted: vec![],
+            joined: vec![],
+            tally: None,
+            debts: vec![],
+        });
+    }
+    if def.kind == StepKind::Vote {
+        let mut ballots = lap
+            .latest
+            .values()
+            .filter_map(|a| ballot(talk, a.first))
+            .collect::<Vec<_>>();
+        ballots.sort_by_key(|b| b.id);
+        let enough = ballots.len() >= required;
+        let tally = count::tally(
+            &plan.options.iter().map(|o| o.label).collect::<Vec<_>>(),
+            &ballots,
+            enough,
+        );
+        return Ok(Close {
+            enough,
+            timed_out,
+            counted: tally.counted.clone(),
+            joined: vec![],
+            tally: Some(tally),
+            debts: vec![],
+        });
+    }
+    let mut ids = lap
+        .latest
+        .values()
+        .flat_map(|&act| talk.act_parts(act))
+        .map(|row| row.n)
+        .collect::<Vec<_>>();
+    ids.sort_unstable();
+    let mut join_ids = if def.close.given {
+        talk.given.clone()
+    } else {
+        Vec::new()
+    };
+    if def.close.given {
+        let ranks: BTreeMap<_, _> = plan
+            .lot
+            .iter()
+            .enumerate()
+            .map(|(i, &seat)| (seat, i))
+            .collect();
+        ids.sort_by_key(|&id| {
+            talk.entry(id)
+                .and_then(row_seat)
+                .and_then(|seat| ranks.get(&seat))
+        });
+    }
+    if def.kind == StepKind::Collect {
+        join_ids.extend(&ids);
+    }
+    let joined = join(talk, &join_ids);
+    let enough = if def.close.given {
+        joined.len() >= required
+    } else {
+        lap.latest.len() >= required
+    };
+    let debts = if def.kind == StepKind::Discuss && place.lap == 1 {
+        assign_debts(talk, place, plan, &ids, seed)?
+    } else {
+        vec![]
+    };
+    if def.close.given {
+        ids = joined.iter().flatten().copied().collect();
+    }
+    Ok(Close {
+        enough,
+        timed_out,
+        counted: ids,
+        joined,
+        tally: None,
+        debts,
+    })
+}
+
+fn join(talk: &Talk, ids: &[EntryNo]) -> Vec<Vec<EntryNo>> {
+    let mut by_form = BTreeMap::<String, usize>::new();
+    let mut groups: Vec<Vec<EntryNo>> = Vec::new();
+    for &id in ids {
+        let Some(text) = talk.entry(id).and_then(|r| r.body.as_deref()) else {
+            continue;
+        };
+        let index = *by_form.entry(normal_form(text)).or_insert(groups.len());
+        if let Some(group) = groups.get_mut(index) {
+            group.push(id);
+        } else {
+            groups.push(vec![id]);
+        }
+    }
+    groups
+}
+
+fn normal_form(text: &str) -> String {
+    let mut form = text
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    form.truncate(
+        form.trim_end_matches(|c: char| ".!?,;:".contains(c) || c.is_whitespace())
+            .len(),
+    );
+    form
+}
+
+fn distinct_given(talk: &Talk) -> usize {
+    join(talk, &talk.given).len()
+}
+
+fn latest_options(talk: &Talk, id: TrackId) -> Vec<OptionLine> {
+    let closed_options = talk
+        .tracks
+        .get(&id)
+        .into_iter()
+        .flat_map(|t| t.laps.values())
+        .filter_map(|lap| talk.closed(lap))
+        .find(|c| {
+            c.joined
+                .first()
+                .and_then(|group| group.first())
+                .and_then(|&id| talk.entry(id))
+                .is_some_and(|entry| {
+                    matches!(entry.row.data.value, Payload::GivenOption)
+                        || matches!(&entry.row.action, Action::Say { kind, .. } if kind == "option")
+                })
+        });
+    let given = join(talk, &talk.given);
+    let groups = closed_options.map_or(given.as_slice(), |c| c.joined.as_slice());
+    groups
+        .iter()
+        .take(12)
+        .zip(b'A'..=b'Z')
+        .filter_map(|(ids, letter)| {
+            Some(OptionLine {
+                entry: *ids.first()?,
+                label: OptionId::new(letter)?,
+            })
+        })
+        .collect()
+}
+
+fn ballot(talk: &Talk, id: EntryNo) -> Option<Ballot<'_>> {
+    let Payload::Say(Act::Score { scores, because }) = &talk.entry(id)?.row.data.value else {
+        return None;
+    };
+    Some(Ballot {
+        id,
+        scores,
+        because,
+    })
+}
+
+fn tally_for(talk: &Talk, track: TrackId, step: u16) -> Option<&Tally> {
+    let lap = talk.tracks.get(&track)?.laps.get(&(step, 1))?;
+    talk.closed(lap)?.tally.as_ref()
+}
+
+fn material(talk: &Talk, track: TrackId, kinds: &[&str]) -> Vec<EntryNo> {
+    talk.tracks.get(&track).into_iter().flat_map(|t| t.laps.values()).filter_map(|l| talk.closed(l)).flat_map(|c| &c.counted)
+        .copied().filter(|&id| talk.entry(id).is_some_and(|row| matches!(&row.row.action, Action::Say { kind, .. } if kinds.contains(&kind.as_str())))).collect()
+}
+
+fn assign_debts(
+    talk: &Talk,
+    place: Place,
+    plan: &Start,
+    ids: &[EntryNo],
+    seed: &[u8; 32],
+) -> Result<Vec<Debt>, ApplyError> {
+    let mut debts = Vec::new();
+    for &id in ids {
+        let row = talk.entry(id).ok_or(ApplyError::Row)?;
+        let (
+            Payload::Say(Act::Text {
+                target: Some(option),
+                ..
+            }),
+            Action::Say { key, .. },
+        ) = (&row.row.data.value, &row.row.action)
+        else {
+            continue;
+        };
+        let option = talk.entry(*option).ok_or(ApplyError::Row)?;
+        let author = row_seat(option).filter(|seat| plan.eligible.contains(seat));
+        let lot = if author.is_none() {
+            pick::lot(
+                seed,
+                &domain("debt", place, Some(id)),
+                plan.eligible.iter().copied().filter(|s| *s != key.seat),
+                |s| u64::from(s.get()),
+            )
+        } else {
+            Vec::new()
+        };
+        let seat = author
+            .or_else(|| lot.first().copied())
+            .ok_or(ApplyError::Row)?;
+        debts.push(Debt {
+            objection: id,
+            seat,
+            lot,
+        });
+    }
+    Ok(debts)
+}
+
+fn row_seat(row: &Saved) -> Option<SeatId> {
+    match &row.row.action {
+        Action::Say { key, .. } => Some(key.seat),
+        _ => None,
+    }
+}
+
+fn open_objections(talk: &Talk, track: TrackId) -> Vec<EntryNo> {
+    let answers: BTreeSet<_> = material(talk, track, &["answer"])
+        .into_iter()
+        .filter_map(|id| match &talk.entry(id)?.row.data.value {
+            Payload::Say(Act::Text { target, .. }) => *target,
+            _ => None,
+        })
+        .collect();
+    material(talk, track, &["objection"])
+        .into_iter()
+        .filter(|id| !answers.contains(id))
+        .collect()
+}
+
+fn facts_not_shown(talk: &Talk, id: TrackId) -> usize {
+    let Some(track) = talk.tracks.get(&id) else {
+        return 0;
+    };
+    let facts: BTreeSet<_> = material(talk, id, &["fact"]).into_iter().collect();
+    let group: BTreeSet<_> = track
+        .laps
+        .values()
+        .filter(|lap| step(talk, lap.place.step).is_some_and(|def| def.kind == StepKind::Discuss))
+        .filter_map(|lap| talk.start(lap))
+        .flat_map(|start| &start.eligible)
+        .copied()
+        .collect();
+    let shown: BTreeSet<_> = group
+        .iter()
+        .filter_map(|s| talk.seats.get(s))
+        .flat_map(|log| &log.shown)
+        .filter_map(|&n| talk.entry(n))
+        .filter(|r| talk.in_force(r.row.place))
+        .filter_map(|row| match &row.row.data.value {
+            Payload::Shown(shown) => Some(&shown.ids),
+            _ => None,
+        })
+        .flatten()
+        .copied()
+        .collect();
+    facts.difference(&shown).count()
+}

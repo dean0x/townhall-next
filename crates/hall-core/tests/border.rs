@@ -181,3 +181,15 @@ fn the_size_limit_does_not_override_a_secret_refusal() {
     let input = format!("{big}\n{private_marker}");
     assert!(matches!(relay(&input), Err(AnswerError::Secret(_))));
 }
+
+#[test]
+fn a_heredoc_terminator_is_not_part_of_the_text_limit() {
+    let plain = format!("{}\nb\nc\nd\ne\nf\ng\nh", "a".repeat(286));
+    let heredoc = format!("{plain}\n");
+    let direct = Text::parse(&heredoc, 300).unwrap();
+    assert_eq!(direct.as_str(), plain);
+    let cli = cli(&["fact"], &heredoc).unwrap();
+    let source = format!("fact\n{plain}");
+    assert_eq!(cli, relay(&source).unwrap());
+    assert!(matches!(cli, Answer::Texts { parts, .. } if parts[0].text == direct));
+}

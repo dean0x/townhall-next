@@ -223,7 +223,7 @@ impl fmt::Debug for Text<'_> {
 impl<'a> Text<'a> {
     pub fn parse(text: &'a str, max: usize) -> Result<Self, AnswerError> {
         check_secrets([(Field::Answer, text)])?;
-        let text = Self::from_checked(text)?;
+        let text = Self::from_checked(strip_eol(text))?;
         text.check_limit(max)?;
         Ok(text)
     }
@@ -260,6 +260,19 @@ impl<'a> Text<'a> {
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct OptionId(u8);
+
+impl serde::Serialize for OptionId {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for OptionId {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = <String as serde::Deserialize>::deserialize(deserializer)?;
+        Self::parse(&value).map_err(serde::de::Error::custom)
+    }
+}
 
 impl OptionId {
     pub fn new(letter: u8) -> Option<Self> {
