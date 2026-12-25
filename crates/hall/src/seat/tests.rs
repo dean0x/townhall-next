@@ -392,7 +392,8 @@ fn an_error_line_is_short_safe_and_has_no_key() {
 
 #[test]
 fn output_above_a_limit_ends_the_program() {
-    let line = "yes 1234567890 | tr -d '\\n' &\nwait\n";
+    // Below the limit of the whole output, but above that of a line.
+    let line = "head -c 2000000 /dev/zero | tr '\\0' x\n";
     let errors = "yes >&2 &\nwait\n";
     let all = "yes '{\"type\":\"turn.started\"}' &\nwait\n";
     for text in [line, errors, all] {
@@ -445,6 +446,7 @@ fn the_end_of_a_program_ends_its_children_and_frees_the_lock() {
         let expected = [Failure::Empty, Failure::Time, Failure::Halted];
         assert_eq!(report.result.as_ref(), Err(&expected[n]));
         assert_eq!(report.time >= Duration::from_secs(1), n == 1, "{n}");
+        assert!(report.time < Duration::from_secs(5), "{n}");
         let end = Instant::now() + TIME;
         while rustix::process::test_kill_process(child).is_ok() && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(10));

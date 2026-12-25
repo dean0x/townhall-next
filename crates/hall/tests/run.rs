@@ -5,7 +5,7 @@ mod support;
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::Duration;
@@ -20,7 +20,7 @@ const SEAT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/seat.sh"
 /// One open talk, a process and a folder with the stand-ins.
 struct Play {
     home: Home,
-    _server: Process,
+    server: Process,
     dir: PathBuf,
     talk: String,
     lead: String,
@@ -64,7 +64,7 @@ impl Play {
                 .map(|seat| string(&seat["word"]))
                 .collect(),
             home,
-            _server: server,
+            server,
             dir,
         };
         play.version("codex-cli 0.178.0");
@@ -195,6 +195,11 @@ impl Runner {
         assert_eq!(exit, Some(1), "{text}");
         text
     }
+}
+
+/// The runner reaps its own agents before it ends, so this needs no wait.
+fn is_reaped(pid: Pid) -> bool {
+    test_kill_process(pid).is_err()
 }
 
 fn is_gone(pid: Pid) -> bool {
@@ -523,13 +528,16 @@ fn an_absent_or_damaged_words_file_names_the_next_command() {
         let out = play.run(&["--claude", "opus=3"]);
         let shown = exit(&out, 5);
         assert!(shown.contains("is absent or damaged. Run hall serve --stop."));
+        assert!(out.stdout.is_empty(), "{out:?}");
         assert!(!shown.contains(&play.words[1]));
     }
     // A count that the hall did not write stops each start.
     fs::write(&file, right).unwrap();
     let count = play.home.path.join(format!("{}.starts", play.talk));
     fs::write(&count, "7").unwrap();
-    assert_eq!(play.run(&["--claude", "opus=3"]).status.code(), Some(5));
+    fs::set_permissions(&count, fs::Permissions::from_mode(0o600)).unwrap();
+    let out = play.run(&["--claude", "opus=3"]);
+    assert!(exit(&out, 5).starts_with("The hall can not read the number of starts in "));
     fs::remove_file(&count).unwrap();
     symlink(play.dir.join("other"), &count).unwrap();
     assert_eq!(play.run(&["--claude", "opus=3"]).status.code(), Some(5));
@@ -737,6 +745,26 @@ fn a_second_runner_starts_no_second_agent_and_the_cap_holds_over_both() {
 }
 
 #[test]
+fn a_lost_process_ends_the_agents_and_is_not_started_again() {
+    let mut play = Play::new(3);
+    play.mode("all", "hold");
+    let runner = play.start(&["--claude", "opus=3", "--width", "2"]);
+    play.ready(2);
+    // One more round must not start the third seat.
+    std::thread::sleep(Duration::from_millis(1200));
+    assert_eq!(play.starts(), 2);
+    play.server.kill();
+    let (code, shown) = runner.end();
+    assert_eq!(code, Some(5), "{shown}");
+    assert!(
+        shown.ends_with("Nothing shown. Run hall serve.\n"),
+        "{shown}"
+    );
+    assert!(is_reaped(play.pid(1, "pid")) && is_reaped(play.pid(2, "pid")));
+    assert!(play.home.greeting().is_none());
+}
+
+#[test]
 fn each_signal_ends_all_agents() {
     for signal in [Signal::INT, Signal::HUP, Signal::TERM] {
         let play = Play::new(4);
@@ -756,7 +784,7 @@ fn each_signal_ends_all_agents() {
             "{shown}"
         );
         for n in 1..=3 {
-            assert!(is_gone(play.pid(n, "pid")) && is_gone(play.pid(n, "child")));
+            assert!(is_reaped(play.pid(n, "pid")) && is_gone(play.pid(n, "child")));
         }
         assert_eq!(play.starts(), 3);
         assert_eq!(fs::read_dir(play.dir.join("tmp")).unwrap().count(), 0);

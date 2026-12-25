@@ -221,7 +221,7 @@ fn offline(error: Error) -> Response {
     Response::text(5, error.to_string())
 }
 
-/// Check all that can refuse the run. No program starts here.
+/// Check all that can refuse the run. No agent program starts here.
 fn prepare<'a>(
     home: &'a Home,
     door: Source,
