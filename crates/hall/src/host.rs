@@ -26,6 +26,8 @@ const LOG: &str = "serve.log";
 
 const START_TIME: Duration = Duration::from_secs(10);
 const START_STEP: Duration = Duration::from_millis(25);
+const START_RETRY: Duration = Duration::from_millis(250);
+const START_POLLS: u128 = 1 + START_TIME.as_millis() / START_STEP.as_millis();
 const START_TEXT: u64 = 4096;
 
 #[derive(Debug, Error)]
@@ -51,6 +53,12 @@ pub enum Error {
     Start(String),
     #[error("The hall did not answer. Read {}", shown(.0))]
     Silent(PathBuf),
+    #[error("{}", crate::wire::INCOMPATIBLE)]
+    Protocol,
+    #[error(
+        "The open request file is not available. Keep the file and check hall watch. Use --again to open a new talk."
+    )]
+    RequestFile,
     #[error("The hall could not use {}: {source}", shown(.path))]
     Io { path: PathBuf, source: io::Error },
 }
@@ -90,12 +98,16 @@ impl Home {
         Self::new(&dir, geteuid().as_raw())
     }
 
-    fn new(dir: &Path, owner: u32) -> Result<Self, Error> {
+    pub(crate) fn new(dir: &Path, owner: u32) -> Result<Self, Error> {
         let dir = std::path::absolute(dir).map_err(at(dir))?;
         if SocketAddr::from_pathname(dir.join(SOCKET)).is_err() {
             return Err(Error::LongPath(dir));
         }
         Ok(Self { dir, owner })
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
     }
 
     pub fn owner(&self) -> u32 {
@@ -219,28 +231,48 @@ impl Home {
     /// Start the process and wait until it answers. The caller must end soon after this,
     /// because the process then gets parent process 1 and outlives the session.
     pub fn start(&self) -> Result<UnixStream, Error> {
+        self.start_until(Instant::now() + START_TIME)
+    }
+
+    pub fn start_until(&self, end: Instant) -> Result<UnixStream, Error> {
         let program = env::current_exe().map_err(at(Path::new("hall")))?;
-        let mut child = Command::new(&program)
+        let mut command = Command::new(&program);
+        command
             .args(["serve", "--detached"])
             .env_clear()
             .env("HALL_HOME", &self.dir)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(at(&program))?;
-        let end = Instant::now() + START_TIME;
-        while Instant::now() < end {
+            .stderr(Stdio::piped());
+        let mut child: Option<Child> = None;
+        let mut next_start = Instant::now();
+        for _ in 0..START_POLLS {
+            if Instant::now() >= end {
+                break;
+            }
+            if let Some(running) = &mut child
+                && let Some(status) = running.try_wait().map_err(at(&program))?
+            {
+                if !status.success() {
+                    return Err(Error::Start(last_words(running)));
+                }
+                // The lock holder can be in its drain, with no listener.
+                child = None;
+                next_start = Instant::now() + START_RETRY;
+                #[cfg(debug_assertions)]
+                start_deferred();
+            }
             if let Some(socket) = self.connect()? {
                 return Ok(socket);
             }
-            // A process that ends well found another one that holds the lock.
-            if let Some(status) = child.try_wait().map_err(at(&program))?
-                && !status.success()
-            {
-                return Err(Error::Start(last_words(&mut child)));
+            let now = Instant::now();
+            if child.is_none() && now >= next_start && now < end {
+                child = Some(command.spawn().map_err(at(&program))?);
             }
-            std::thread::sleep(START_STEP);
+            std::thread::sleep(
+                end.saturating_duration_since(Instant::now())
+                    .min(START_STEP),
+            );
         }
         Err(Error::Silent(self.log_path()))
     }
@@ -260,7 +292,7 @@ impl Home {
     }
 
     fn is_private(&self, metadata: &Metadata, mode: u32) -> bool {
-        metadata.uid() == self.owner && metadata.permissions().mode() & 0o7777 == mode
+        owner_mode(metadata, self.owner, mode)
     }
 
     /// Open or make a private file. The check reads the open file, so nobody can swap it.
@@ -306,6 +338,38 @@ fn metadata(path: &Path) -> Result<Option<Metadata>, Error> {
             io::ErrorKind::PermissionDenied => Err(Error::Sandbox),
             _ => Err(at(path)(error)),
         },
+    }
+}
+
+pub fn check_store_path(path: &Path, directory: bool, owner: u32) -> Result<bool, Error> {
+    let Some(meta) = metadata(path)? else {
+        return Ok(false);
+    };
+    let (valid, what, mode) = if directory {
+        (meta.is_dir(), "a folder", DIR_MODE)
+    } else {
+        (meta.is_file() && meta.nlink() == 1, "a file", FILE_MODE)
+    };
+    if !valid || !owner_mode(&meta, owner, mode) {
+        return Err(not_private(path, what, mode));
+    }
+    check_access_list(path)?;
+    Ok(true)
+}
+
+fn owner_mode(meta: &Metadata, owner: u32, mode: u32) -> bool {
+    meta.uid() == owner && meta.permissions().mode() & 0o7777 == mode
+}
+
+#[cfg(debug_assertions)]
+fn start_deferred() {
+    use std::os::unix::net::UnixDatagram;
+
+    if let Some(sink) = env::var_os("HALL_TEST_START_EVENTS")
+        && let Ok(socket) = UnixDatagram::unbound()
+        && socket.set_nonblocking(true).is_ok()
+    {
+        drop(socket.send_to(b"start deferred", sink));
     }
 }
 

@@ -334,6 +334,14 @@ pub enum AnswerInput<'a> {
 
 pub struct CheckedAnswer<'a>(AnswerInput<'a>);
 
+/// A pass or a pure score needs no text.
+pub fn body_optional(head: &[&str]) -> bool {
+    matches!(
+        parse_answer(head.iter().copied(), "", true),
+        Ok(Answer::Pass | Answer::Score { .. })
+    )
+}
+
 impl<'a> AnswerInput<'a> {
     // Refuse secret forms before any check of the code or of the answer.
     pub fn check(self) -> Result<CheckedAnswer<'a>, AnswerError> {
@@ -474,11 +482,12 @@ fn parse_ballot<'a>(
     if body.lines().any(|line| line == "---") {
         return Err(AnswerError::Form);
     }
-    let reason = read_body(strip_eol(body))?;
+    let body = strip_eol(body);
     let because = head.because;
     if let [choice] = head.words.as_slice()
         && !choice.contains('=')
     {
+        let reason = read_body(body)?;
         let option = if *choice == "none" {
             None
         } else {
@@ -499,6 +508,11 @@ fn parse_ballot<'a>(
             return Err(AnswerError::Form);
         }
     }
+    let reason = if body.is_empty() {
+        Text("")
+    } else {
+        read_body(body)?
+    };
     Ok(Answer::Score {
         kind,
         scores,

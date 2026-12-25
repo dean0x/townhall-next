@@ -141,19 +141,50 @@ pub fn wait_until(mut done: impl FnMut() -> bool) -> bool {
 
 /// Files keep the wait independent of a grandchild that inherits an output.
 pub fn output(command: &mut Command) -> Output {
-    let (stdout, stderr) = (tempfile::tempfile().unwrap(), tempfile::tempfile().unwrap());
-    let mut process = Process(
-        command
-            .stdin(Stdio::null())
-            .stdout(stdout.try_clone().unwrap())
-            .stderr(stderr.try_clone().unwrap())
-            .spawn()
-            .unwrap(),
-    );
-    Output {
-        status: process.wait(),
-        stdout: read(stdout).unwrap(),
-        stderr: read(stderr).unwrap(),
+    output_with_input(command, Stdio::null())
+}
+
+pub fn output_with_input(command: &mut Command, input: Stdio) -> Output {
+    Capture::start(command, input).wait()
+}
+
+pub struct Capture {
+    process: Process,
+    stdout: std::fs::File,
+    stderr: std::fs::File,
+}
+
+impl Capture {
+    pub fn start(command: &mut Command, input: Stdio) -> Self {
+        let (stdout, stderr) = (tempfile::tempfile().unwrap(), tempfile::tempfile().unwrap());
+        let process = Process(
+            command
+                .stdin(input)
+                .stdout(stdout.try_clone().unwrap())
+                .stderr(stderr.try_clone().unwrap())
+                .spawn()
+                .unwrap(),
+        );
+        Self {
+            process,
+            stdout,
+            stderr,
+        }
+    }
+
+    pub fn peek_stdout(&self, access: impl FnOnce(&[u8]) -> bool) -> bool {
+        use std::os::unix::fs::FileExt;
+        let mut bytes = [0; 8192];
+        let n = self.stdout.read_at(&mut bytes, 0).unwrap();
+        access(&bytes[..n])
+    }
+
+    pub fn wait(mut self) -> Output {
+        Output {
+            status: self.process.wait(),
+            stdout: read(self.stdout).unwrap(),
+            stderr: read(self.stderr).unwrap(),
+        }
     }
 }
 

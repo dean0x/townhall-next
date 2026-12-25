@@ -312,6 +312,11 @@ impl Talk {
         self.order
     }
 
+    pub fn last_shown_order(&self, seat: SeatId) -> Option<u32> {
+        let n = *self.seats.get(&seat)?.shown.last()?;
+        Some(self.entry(n)?.row.ord)
+    }
+
     pub fn run(&self, track: TrackId) -> Option<u32> {
         self.tracks.get(&track).map(|t| t.run)
     }
@@ -571,7 +576,8 @@ pub(crate) fn apply_saved(talk: &mut Talk, entry: Saved) -> Result<(), ApplyErro
                 || !(members.seats.0..=members.seats.1).contains(&count)
                 || !(1..=members.seats.1).contains(&roster.width)
                 || roster.seats.iter().collect::<BTreeSet<_>>().len() != usize::from(count)
-                || roster.format_sum != *blake3::hash(talk.format.source().as_bytes()).as_bytes()
+                || roster.format_sum
+                    != crate::integrity::format_sum(talk.format.source().as_bytes())
             {
                 return Err(ApplyError::Row);
             }

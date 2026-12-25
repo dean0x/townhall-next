@@ -1,0 +1,1929 @@
+use rusqlite::params;
+
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use hall_core::engine::Refusal;
+use hall_core::talk::{Outcome, Payload};
+
+use super::start_for_test as start;
+use super::*;
+
+fn home() -> (tempfile::TempDir, PathBuf) {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    fs::DirBuilder::new().mode(0o700).create(&home).unwrap();
+    (root, home)
+}
+
+fn clock() -> (Clock, Arc<AtomicU64>) {
+    let seconds = Arc::new(AtomicU64::new(0));
+    let time = seconds.clone();
+    let now = Instant::now();
+    let clock = Clock {
+        awake: Box::new(move || now + Duration::from_secs(time.load(Ordering::SeqCst))),
+        wall: Box::new(|| UNIX_EPOCH + Duration::from_millis(7)),
+    };
+    (clock, seconds)
+}
+
+fn ample(_: &Path) -> io::Result<u64> {
+    Ok(100 * 1024 * 1024)
+}
+fn below(_: &Path) -> io::Result<u64> {
+    Ok(67_108_863)
+}
+fn at_limit(_: &Path) -> io::Result<u64> {
+    Ok(67_108_864)
+}
+
+fn session(home: PathBuf, clock: Clock) -> Session {
+    let store = Store::open(&home, owner()).unwrap();
+    Session::load(home, owner(), store, clock, ample, Hooks::default()).unwrap()
+}
+
+fn rid(value: &str) -> RequestId {
+    RequestId::new(value.into()).unwrap()
+}
+
+fn opening(request: &str, question: &str) -> Request {
+    Request::Open(NewTalk {
+        id: rid(request),
+        question: question.into(),
+        options: vec!["One road".into(), "Another road".into()],
+        seats: 3,
+        width: 3,
+        ruling: false,
+        stay: false,
+        again: false,
+        door: Door::Cli,
+        families: vec![("oak".into(), 1)],
+    })
+}
+
+fn target(id: &TalkId, call: Call) -> Request {
+    Request::Talk {
+        id: id.clone(),
+        call,
+    }
+}
+
+fn job(request: Request) -> Job {
+    Job {
+        size: request.size().unwrap(),
+        request,
+        reply: None,
+        priority: false,
+    }
+}
+
+fn submit(session: &mut Session, request: Request) -> Response {
+    session.process(&[job(request)]).unwrap().0.pop().unwrap()
+}
+
+fn opened(response: Response) -> Opened {
+    match response.unwrap() {
+        Answered::Opened(opened) => opened,
+        _ => panic!("no open receipt"),
+    }
+}
+
+fn act(response: Response) -> Reply {
+    match response.unwrap() {
+        Answered::Act(reply, _) => reply,
+        _ => panic!("no act receipt"),
+    }
+}
+
+fn stop(id: &TalkId, request: &str) -> Request {
+    target(
+        id,
+        Call::Stop {
+            id: rid(request),
+            actor: Control::Terminal,
+            reason: None,
+        },
+    )
+}
+
+fn order(id: &TalkId, request: &str, text: &str) -> Request {
+    target(
+        id,
+        Call::Order {
+            id: rid(request),
+            actor: Control::Terminal,
+            text: text.into(),
+            from: None,
+            retire: None,
+        },
+    )
+}
+
+fn reopen(id: &TalkId, from: &str) -> Request {
+    target(
+        id,
+        Call::Order {
+            id: rid("reopen"),
+            actor: Control::Terminal,
+            text: "Check the route again.".into(),
+            from: Some(from.into()),
+            retire: None,
+        },
+    )
+}
+
+fn too_few(session: &mut Session, seconds: &AtomicU64) -> TalkId {
+    let id = opened(submit(session, opening("short", "Which road?"))).id;
+    seconds.store(1_000, Ordering::SeqCst);
+    assert_eq!(
+        act(submit(session, target(&id, Call::Limit))),
+        Reply::Unchanged
+    );
+    assert!(!session.state.open.contains_key(&id));
+    id
+}
+
+fn seat(n: u16) -> SeatId {
+    SeatId::new(n).unwrap()
+}
+
+fn code(session: &Session, id: &TalkId, n: u16) -> String {
+    let active = &session.state.open[id];
+    active
+        .saved
+        .talk
+        .card(MAIN, seat(n), &active.saved.key, false)
+        .unwrap()
+        .code
+        .unwrap()
+}
+
+fn say(id: &TalkId, code: String, words: &str) -> Request {
+    target(
+        id,
+        Call::Say {
+            code,
+            door: Door::Relay,
+            answer: Answer::Relay(words.into()),
+        },
+    )
+}
+
+fn saved(n: u64) -> Reply {
+    Reply::Saved(EntryNo::new(n).unwrap())
+}
+
+#[test]
+fn repeats_give_the_first_receipt_even_after_an_end() {
+    let (_root, home) = home();
+    let mut session = session(home, clock().0);
+    let opened_talk = opened(submit(&mut session, opening("open-1", "Which road?")));
+    let id = opened_talk.id;
+    assert_eq!(opened_talk.entry.get(), 1);
+    let code = code(&session, &id, 1);
+    assert_eq!(
+        act(submit(
+            &mut session,
+            say(&id, code.clone(), "fact\nThe south road is dry.")
+        )),
+        saved(5)
+    );
+    let first_order = act(submit(
+        &mut session,
+        order(&id, "control-1", "Use a dry road."),
+    ));
+    assert!(matches!(first_order, Reply::Ordered { entry, .. } if entry.get() == 6));
+    assert_eq!(
+        act(submit(&mut session, stop(&id, "control-1"))),
+        Reply::Refused(Refusal::Form)
+    );
+    assert_eq!(act(submit(&mut session, stop(&id, "control-2"))), saved(7));
+    assert!(!session.state.open.contains_key(&id));
+    assert_eq!(act(submit(&mut session, stop(&id, "control-2"))), saved(7));
+    assert_eq!(
+        act(submit(
+            &mut session,
+            order(&id, "control-1", "Use the coast.")
+        )),
+        first_order
+    );
+    assert_eq!(
+        act(submit(
+            &mut session,
+            say(&id, code, "fact\nThe north road is dry.")
+        )),
+        saved(5)
+    );
+    let repeat = opened(submit(&mut session, opening("open-1", "Which path?")));
+    assert_eq!(repeat.id, id);
+    assert_eq!(repeat.entry.get(), 1);
+    assert_eq!(repeat.lead, opened_talk.lead);
+}
+
+#[test]
+fn a_bad_act_does_not_stop_valid_acts_in_the_batch() {
+    let (_root, home) = home();
+    let mut session = session(home.clone(), clock().0);
+    let id = opened(submit(&mut session, opening("a", "Which road?"))).id;
+    let jobs = [
+        job(say(
+            &id,
+            code(&session, &id, 1),
+            "fact\nOne source saw rain.",
+        )),
+        job(say(&id, "wrong".into(), "fact\nThe road is wet.")),
+        job(say(
+            &id,
+            code(&session, &id, 2),
+            "fact\nAnother source saw ice.",
+        )),
+    ];
+    let (replies, _, _) = session.process(&jobs).unwrap();
+    let replies = replies.into_iter().map(act).collect::<Vec<_>>();
+    assert_eq!(replies, [saved(5), Reply::Refused(Refusal::Code), saved(6)]);
+    let live = &session.state.open[&id].saved.talk;
+    let disk = Store::reader(&home, owner())
+        .unwrap()
+        .replay(&id)
+        .unwrap()
+        .unwrap();
+    assert!(live == &disk.talk);
+}
+
+fn log_rows(home: &Path) -> i64 {
+    Store::reader(home, owner())
+        .unwrap()
+        .db
+        .query_row("SELECT count(*) FROM entry", [], |row| row.get(0))
+        .unwrap()
+}
+
+fn word_files(home: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    fs::read_dir(home)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "words"))
+        .map(|path| {
+            let content = fs::read(&path).unwrap();
+            (path, content)
+        })
+        .collect()
+}
+
+fn next(id: &TalkId, n: u16) -> Request {
+    target(
+        id,
+        Call::Show {
+            seat: seat(n),
+            door: Door::Cli,
+            ask: Ask::Next {
+                wait: false,
+                relay: false,
+            },
+        },
+    )
+}
+
+fn ended_card(session: &mut Session, id: &TalkId, seat: u16) -> String {
+    let Ok(Answered::View(view)) = submit(session, next(id, seat)) else {
+        panic!("No card for the ended talk.");
+    };
+    assert!(view.text.contains("This talk ended: STOPPED."));
+    view.text
+}
+
+fn end(session: &mut Session, request: &str, question: &str) -> TalkId {
+    let id = opened(submit(session, opening(request, question))).id;
+    assert!(matches!(
+        act(submit(session, stop(&id, "stop"))),
+        Reply::Saved(_)
+    ));
+    id
+}
+
+#[test]
+fn many_cards_replay_an_ended_talk_once_after_startup() {
+    let (_root, home) = home();
+    let id = {
+        let mut writer = session(home.clone(), clock().0);
+        end(&mut writer, "first", "Which road?")
+    };
+    let mut writer = session(home, clock().0);
+    for _ in 0..12 {
+        ended_card(&mut writer, &id, 1);
+    }
+    assert_eq!(writer.replays.get(), 1);
+    assert!(writer.state.open.is_empty());
+}
+
+#[test]
+fn the_oldest_ended_talk_leaves_memory_and_replays_the_same_card() {
+    let (_root, home) = home();
+    let mut writer = session(home, clock().0);
+    let oldest = end(&mut writer, "first", "Which road?");
+    let before = ended_card(&mut writer, &oldest, 1);
+    assert_eq!(writer.replays.get(), 0);
+    let saved = end(&mut writer, "second", "Which hill?");
+    for n in 0..31 {
+        end(
+            &mut writer,
+            &format!("road-{n}"),
+            &format!("Which road {n}?"),
+        );
+    }
+    ended_card(&mut writer, &saved, 1);
+    assert_eq!(writer.replays.get(), 0);
+    assert_eq!(ended_card(&mut writer, &oldest, 1), before);
+    assert_eq!(writer.replays.get(), 1);
+}
+
+#[test]
+fn the_row_limit_evicts_the_oldest_ended_talk() {
+    let (_root, home) = home();
+    let mut writer = session(home, clock().0);
+    let ids = [
+        ("a", "Which road?"),
+        ("b", "Which bridge?"),
+        ("c", "Which hill?"),
+    ]
+    .map(|(request, question)| end(&mut writer, request, question));
+    let talks = ids.each_ref().map(|id| writer.ended.get(id).unwrap());
+    let mut ended = Ended::default();
+    ended.insert(&talks[0], 50_000);
+    ended.insert(&talks[1], 50_000);
+    assert!(ended.get(&ids[0]).is_some());
+    ended.insert(&talks[2], 1);
+    assert!(ended.get(&ids[0]).is_none());
+    assert!(ended.get(&ids[1]).is_some());
+    assert!(ended.get(&ids[2]).is_some());
+    assert_eq!(ended.rows, 50_001);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_failed_commit_drops_the_ended_talk_from_memory() {
+    let (_root, home) = home();
+    let mut writer = session(home.clone(), clock().0);
+    let id = end(&mut writer, "first", "Which bridge?");
+    assert_eq!(writer.replays.get(), 0);
+    writer.hooks.commit = Some(Box::new(|stage| stage == CommitStage::AfterCommit));
+    let before = log_rows(&home);
+    let first = ended_card(&mut writer, &id, 2);
+    assert_eq!(log_rows(&home), before + 1);
+    assert_eq!(writer.replays.get(), 0);
+    writer.hooks.commit = None;
+    assert_eq!(ended_card(&mut writer, &id, 2), first);
+    assert_eq!(writer.replays.get(), 1);
+    assert_eq!(log_rows(&home), before + 1);
+}
+
+fn replay_matches(session: &Session) {
+    let reader = Store::reader(&session.home, owner()).unwrap();
+    for (id, active) in &session.state.open {
+        assert!(
+            active.saved.talk == reader.replay(id).unwrap().unwrap().talk,
+            "{id:?}"
+        );
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_mixed_batch_publishes_only_replayed_writes_after_a_commit_error() {
+    for stage in [CommitStage::BeforeCommit, CommitStage::AfterCommit] {
+        let (_root, home) = home();
+        let mut session = session(home.clone(), clock().0);
+        let ids = [
+            ("road", "Which road?"),
+            ("bridge", "Which bridge?"),
+            ("hill", "Which hill?"),
+        ]
+        .map(|(id, question)| opened(submit(&mut session, opening(id, question))).id);
+        let [a, b, c] = &ids;
+        let before = word_files(&home);
+        let count = log_rows(&home);
+        let act_code = code(&session, a, 1);
+        let jobs = [
+            job(opening("new", "Which street?")),
+            job(say(a, act_code.clone(), "fact\nOne road is clear.")),
+            job(order(b, "order", "Check the east bridge.")),
+            job(stop(c, "stop")),
+            job(next(a, 2)),
+        ];
+        session.hooks.commit = Some(Box::new(move |now| now == stage));
+        let (answers, recovered, _) = session.process(&jobs).unwrap();
+        assert!(recovered);
+        let [open_reply, act_reply, order_reply, stop_reply, next_reply]: [Response; 5] = answers
+            .try_into()
+            .unwrap_or_else(|_| panic!("Wrong answer count."));
+        replay_matches(&session);
+        session.hooks.commit = None;
+
+        if stage == CommitStage::BeforeCommit {
+            for reply in [open_reply, act_reply, order_reply, next_reply] {
+                assert!(matches!(reply, Err(Error::NotSaved)));
+            }
+            assert!(matches!(stop_reply, Err(Error::StopNotSaved)));
+            assert_eq!(log_rows(&home), count);
+            assert_eq!(session.state.open.len(), 3);
+            assert_eq!(word_files(&home), before);
+            assert_eq!(
+                act(submit(
+                    &mut session,
+                    say(a, act_code.clone(), "fact\nOne road is clear.")
+                )),
+                saved(5)
+            );
+        } else {
+            let new = opened(open_reply);
+            assert!(new.words_saved);
+            assert!(matches!(act(act_reply), Reply::Saved(_)));
+            assert!(matches!(act(order_reply), Reply::Ordered { .. }));
+            assert!(matches!(act(stop_reply), Reply::Saved(_)));
+            assert!(matches!(next_reply, Ok(Answered::View(_))));
+            assert!(!session.state.open.contains_key(c));
+            let disk = Store::reader(&home, owner()).unwrap();
+            assert!(disk.replay(c).unwrap().unwrap().ended);
+            assert_eq!(word_files(&home).len(), before.len() + 1);
+            assert!(words_path(&home, &new.id).is_file());
+            assert!(log_rows(&home) > count);
+            let second = code_for_second(&session, a);
+            assert!(matches!(act(submit(&mut session, second)), Reply::Saved(_)));
+        }
+        let count = log_rows(&home);
+        assert_eq!(
+            act(submit(
+                &mut session,
+                say(a, act_code, "fact\nOne road is clear.")
+            )),
+            saved(5)
+        );
+        assert_eq!(log_rows(&home), count);
+    }
+}
+
+#[test]
+fn a_refused_open_does_not_stop_a_valid_open_in_the_same_batch() {
+    let (_root, home) = home();
+    let mut session = session(home.clone(), clock().0);
+    let first = opened(submit(&mut session, opening("old", "Which road?")));
+    let jobs = [
+        job(opening("duplicate", "Which road?")),
+        job(opening("new", "Which bridge?")),
+    ];
+    let (mut answers, recovered, _) = session.process(&jobs).unwrap();
+    assert!(!recovered);
+    let second = opened(answers.pop().unwrap());
+    assert!(matches!(answers.pop(), Some(Err(Error::Duplicate(id))) if id == first.id));
+    assert_eq!(word_files(&home).len(), 2);
+    assert_eq!(log_rows(&home), 8);
+    let request = code_for_second(&session, &second.id);
+    assert_eq!(act(submit(&mut session, request)), saved(5));
+    replay_matches(&session);
+}
+
+#[test]
+fn a_full_database_refuses_the_batch_and_keeps_earlier_acts() {
+    let (_root, home) = home();
+    let mut writer = session(home.clone(), clock().0);
+    let id = opened(submit(&mut writer, opening("old", "Which road?"))).id;
+    let earlier = say(&id, code(&writer, &id, 1), "fact\nThe north road is clear.");
+    assert_eq!(act(submit(&mut writer, earlier)), saved(5));
+    let before = log_rows(&home);
+    let words = word_files(&home);
+    let second = code_for_second(&writer, &id);
+    let Request::Open(mut large) = opening("new", "Which ferry?") else {
+        panic!()
+    };
+    large.options = (0..12)
+        .map(|i| format!("Ferry {i}. {}", "Long route. ".repeat(31)))
+        .collect();
+    let large = Request::Open(large);
+    {
+        let mut store = writer.store.take().unwrap();
+        let pages: i64 = store
+            .db
+            .pragma_query_value(None, "page_count", |r| r.get(0))
+            .unwrap();
+        let capped: i64 = store
+            .db
+            .pragma_update_and_check(None, "max_page_count", pages, |r| r.get(0))
+            .unwrap();
+        assert_eq!(capped, pages);
+        let tx = store.db.transaction().unwrap();
+        let mut ended = Ended::default();
+        let small = writer
+            .prepare(&tx, &writer.state, &mut ended, &second, false)
+            .unwrap();
+        append(&tx, &small).unwrap();
+        let oversized = writer
+            .prepare(&tx, &writer.state, &mut ended, &large, false)
+            .unwrap();
+        assert!(
+            matches!(append(&tx, &oversized), Err(store::Error::Sql(error))
+            if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull))
+        );
+        drop(tx);
+        writer.store = Some(store);
+    }
+    let jobs = [job(second), job(large), job(stop(&id, "stop"))];
+    let (answers, recovered, _) = writer.process(&jobs).unwrap();
+    assert!(recovered);
+    for (answer, expected) in
+        answers
+            .into_iter()
+            .zip([Error::NotSaved, Error::NotSaved, Error::StopNotSaved])
+    {
+        assert!(matches!(answer, Err(error) if error == expected && error.exit() == 5));
+    }
+    assert_eq!(log_rows(&home), before);
+    assert_eq!(word_files(&home), words);
+    replay_matches(&writer);
+    drop(writer);
+
+    let mut writer = session(home.clone(), clock().0);
+    let old = writer.state.open[&id]
+        .saved
+        .talk
+        .entry(EntryNo::new(5).unwrap())
+        .unwrap();
+    assert_eq!(old.body.as_deref(), Some("The north road is clear."));
+    let request = code_for_second(&writer, &id);
+    assert_eq!(act(submit(&mut writer, request)), saved(6));
+    assert_eq!(log_rows(&home), before + 1);
+    assert!(matches!(
+        act(submit(&mut writer, stop(&id, "stop"))),
+        Reply::Saved(_)
+    ));
+    assert!(
+        Store::reader(&home, owner())
+            .unwrap()
+            .replay(&id)
+            .unwrap()
+            .unwrap()
+            .ended
+    );
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn failed_commit_restores_the_anchor_and_another_write_works() {
+    let (_root, home) = home();
+    let (clock, seconds) = clock();
+    let mut session = session(home.clone(), clock);
+    let id = opened(submit(&mut session, opening("a", "Which road?"))).id;
+    let before = session.state.open[&id].anchor;
+    let code = code(&session, &id, 1);
+    seconds.store(5, Ordering::SeqCst);
+    session.hooks.commit = Some(Box::new(|stage| stage == CommitStage::BeforeCommit));
+    assert!(matches!(
+        submit(&mut session, say(&id, code.clone(), "fact\nIt rained.")),
+        Err(Error::NotSaved)
+    ));
+    let live = &session.state.open[&id];
+    assert_eq!(live.anchor, before);
+    let disk = Store::reader(&home, owner())
+        .unwrap()
+        .replay(&id)
+        .unwrap()
+        .unwrap();
+    assert!(live.saved.talk == disk.talk);
+    assert_eq!(disk.talk.entries().count(), 4);
+    session.hooks.commit = None;
+    seconds.store(7, Ordering::SeqCst);
+    assert_eq!(
+        act(submit(&mut session, say(&id, code, "fact\nIt rained."))),
+        saved(5)
+    );
+    assert_eq!(
+        session.state.open[&id]
+            .saved
+            .talk
+            .time_used(MAIN)
+            .unwrap()
+            .0,
+        Duration::from_secs(7)
+    );
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_commit_with_a_lost_answer_reports_the_saved_act_and_open() {
+    let (_root, home) = home();
+    let mut session = session(home.clone(), clock().0);
+    session.hooks.commit = Some(Box::new(|stage| stage == CommitStage::AfterCommit));
+    let opened_talk = opened(submit(&mut session, opening("a", "Which road?")));
+    assert!(opened_talk.words_saved);
+    let id = opened_talk.id;
+    let code = code(&session, &id, 1);
+    assert_eq!(
+        act(submit(&mut session, say(&id, code, "fact\nIt rained."))),
+        saved(5)
+    );
+    let disk = Store::reader(&home, owner())
+        .unwrap()
+        .replay(&id)
+        .unwrap()
+        .unwrap();
+    assert!(session.state.open[&id].saved.talk == disk.talk);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn recovery_does_not_confirm_a_saved_row_with_an_incomplete_checkpoint() {
+    let (_root, home) = home();
+    let mut writer = session(home.clone(), clock().0);
+    let id = opened(submit(&mut writer, opening("a", "Which road?"))).id;
+    let reader = Store::reader(&home, owner()).unwrap();
+    let snapshot = reader.db.unchecked_transaction().unwrap();
+    let rows = |db: &Connection| {
+        db.query_row("SELECT count(*) FROM entry", [], |r| r.get::<_, i64>(0))
+            .unwrap()
+    };
+    assert_eq!(rows(&snapshot), 4);
+    assert!(matches!(
+        submit(&mut writer, next(&id, 1)),
+        Ok(Answered::View(_))
+    ));
+    assert_eq!(rows(&snapshot), 4);
+
+    let jobs = [job(opening("a", "Which road?")), job(next(&id, 2))];
+    writer.hooks.commit = Some(Box::new(|stage| stage == CommitStage::BeforeCommit));
+    let (answers, recovered, _) = writer.process(&jobs).unwrap();
+    assert!(recovered);
+    assert!(matches!(
+        answers.as_slice(),
+        [Ok(Answered::Opened(_)), Err(Error::NotSaved)]
+    ));
+    assert_eq!(log_rows(&home), 5);
+
+    writer.hooks.commit = Some(Box::new(|stage| stage == CommitStage::AfterCommit));
+    assert!(matches!(
+        writer.process(&jobs),
+        Err(store::Error::Checkpoint)
+    ));
+    assert_eq!(writer.state.open[&id].saved.talk.entries().count(), 5);
+    assert_eq!(log_rows(&home), 6);
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn a_lost_store_gives_all_waiters_exit_five() {
+    let (_root, home) = home();
+    let (release, wait) = mpsc::sync_channel(1);
+    let (entered, boundary) = oneshot::channel();
+    let mut entered = Some(entered);
+    let file = home.join("hall.db");
+    let hooks = Hooks {
+        commit: Some(Box::new(move |stage| {
+            if stage == CommitStage::BeforeCommit {
+                entered.take().unwrap().send(()).unwrap();
+                wait.recv_timeout(Duration::from_secs(2)).unwrap();
+                fs::set_permissions(&file, fs::Permissions::from_mode(0o640)).unwrap();
+                true
+            } else {
+                false
+            }
+        })),
+    };
+    let (writer, thread) = start(home, owner(), clock().0, ample, hooks).unwrap();
+    let first = writer.try_submit(opening("a", "Which road?")).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), boundary)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(writer.subscribe().borrow().open.is_empty());
+    let waiting = writer.try_submit(opening("b", "Which trail?")).unwrap();
+    release.send(()).unwrap();
+    for receipt in [first, waiting] {
+        let reply = tokio::time::timeout(Duration::from_secs(2), receipt)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(reply, Err(Error::Offline)));
+        assert_eq!(Error::Offline.exit(), 5);
+    }
+    assert!(writer.subscribe().borrow().offline);
+    let reason = thread.join().unwrap().unwrap_err().to_string();
+    assert_eq!(
+        reason,
+        "The writer could not open a private store. Run hall serve."
+    );
+}
+
+#[test]
+fn below_the_disk_limit_only_orders_stops_and_closes_change_the_log() {
+    let (_root, home) = home();
+    let (clock, seconds) = clock();
+    let mut session = session(home, clock);
+    session.disk = at_limit;
+    let first = opened(submit(&mut session, opening("a", "Which road?"))).id;
+    let second = opened(submit(&mut session, opening("b", "Which path?"))).id;
+    let code = code(&session, &first, 1);
+    assert_eq!(
+        act(submit(&mut session, say(&first, code, "fact\nIt rained."))),
+        saved(5)
+    );
+    session.disk = below;
+    assert!(matches!(
+        submit(&mut session, opening("c", "Which route?")),
+        Err(Error::Disk)
+    ));
+    let rejected = code_for_second(&session, &first);
+    assert!(matches!(submit(&mut session, rejected), Err(Error::Disk)));
+    let show = target(
+        &first,
+        Call::Show {
+            seat: seat(1),
+            door: Door::Cli,
+            ask: Ask::Next {
+                wait: false,
+                relay: false,
+            },
+        },
+    );
+    assert!(matches!(submit(&mut session, show), Err(Error::NotShown)));
+    assert!(matches!(
+        act(submit(
+            &mut session,
+            order(&first, "order", "Use a dry road.")
+        )),
+        Reply::Ordered { .. }
+    ));
+    assert_eq!(act(submit(&mut session, stop(&second, "stop"))), saved(5));
+    seconds.store(1000, Ordering::SeqCst);
+    assert_eq!(
+        act(submit(&mut session, target(&first, Call::Limit))),
+        Reply::Unchanged
+    );
+    let disk = session
+        .store
+        .as_ref()
+        .unwrap()
+        .replay(&first)
+        .unwrap()
+        .unwrap();
+    assert_eq!(disk.talk.entries().count(), 8);
+    assert_eq!(
+        disk.talk.result(MAIN).unwrap().outcome,
+        Some(Outcome::TooFew)
+    );
+    assert!(
+        disk.talk
+            .entries()
+            .any(|e| matches!(&e.row.data.value, Payload::Close(c) if c.timed_out))
+    );
+}
+
+#[test]
+fn free_bytes_uses_the_fragment_size() {
+    let (_root, home) = home();
+    let mut stat = rustix::fs::statvfs(&home).unwrap();
+    stat.f_bavail = 17;
+    stat.f_frsize = 512;
+    stat.f_bsize = 4096;
+    assert_eq!(free_bytes(&stat).unwrap(), 8_704);
+}
+
+#[test]
+fn a_disk_check_error_refuses_new_talks() {
+    let (_root, home) = home();
+    let mut writer = session(home, clock().0);
+    writer.disk = |_| Err(io::ErrorKind::PermissionDenied.into());
+    assert!(matches!(
+        submit(&mut writer, opening("a", "Which road?")),
+        Err(Error::Disk)
+    ));
+}
+
+#[test]
+fn low_space_permits_step_starts_but_not_joins_or_rulings() {
+    let (_root, home) = home();
+    let (clock, seconds) = clock();
+    let mut writer = session(home, clock);
+    let Request::Open(mut request) = opening("a", "Which road?") else {
+        panic!()
+    };
+    request.ruling = true;
+    let id = opened(submit(&mut writer, Request::Open(request))).id;
+    let fact = |writer: &Session, n| say(&id, code(writer, &id, n), "fact\nThe road is dry.");
+    for n in 1..=2 {
+        let request = fact(&writer, n);
+        assert!(matches!(act(submit(&mut writer, request)), Reply::Saved(_)));
+    }
+    writer.disk = below;
+    let join = target(
+        &id,
+        Call::Join {
+            seat: seat(3),
+            family: None,
+            door: Door::Relay,
+        },
+    );
+    assert!(matches!(submit(&mut writer, join), Err(Error::Disk)));
+    seconds.store(1_000, Ordering::SeqCst);
+    assert_eq!(
+        act(submit(&mut writer, target(&id, Call::Limit))),
+        Reply::Unchanged
+    );
+    let disk = |writer: &Session| writer.store.as_ref().unwrap().replay(&id).unwrap().unwrap();
+    assert_eq!(disk(&writer).talk.current(MAIN).unwrap().0.step, 2);
+
+    let send = |writer: &mut Session, n, body| {
+        let request = say(&id, code(writer, &id, n), body);
+        assert!(matches!(act(submit(writer, request)), Reply::Saved(_)));
+    };
+    writer.disk = ample;
+    for n in 1..=3 {
+        send(&mut writer, n, "pass");
+    }
+    send(&mut writer, 1, "score A=8 B=3");
+    writer.disk = below;
+    assert!(matches!(
+        act(submit(&mut writer, order(&id, "order", "Check the route."))),
+        Reply::Ordered {
+            restart: Some(3),
+            ..
+        }
+    ));
+    let current = disk(&writer);
+    assert_eq!(current.talk.current(MAIN).unwrap().0.step, 3);
+    assert!(matches!(
+        current.talk.entries().next_back().unwrap().row.data.value,
+        Payload::Start(_)
+    ));
+
+    writer.disk = ample;
+    for answer in ["score A=8 B=3", "pass", "score A=8 B=3"] {
+        for n in 1..=3 {
+            send(&mut writer, n, answer);
+        }
+    }
+    let rule = || {
+        target(
+            &id,
+            Call::Rule {
+                id: rid("rule"),
+                actor: Control::Terminal,
+                run: 1,
+                choice: OptionId::new(b'A'),
+                reason: "Follow the votes.".into(),
+            },
+        )
+    };
+    writer.disk = below;
+    assert!(matches!(submit(&mut writer, rule()), Err(Error::Disk)));
+    writer.disk = ample;
+    assert!(matches!(act(submit(&mut writer, rule())), Reply::Saved(_)));
+}
+
+fn code_for_second(session: &Session, id: &TalkId) -> Request {
+    say(id, code(session, id, 2), "fact\nA second source saw ice.")
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn an_unsaved_stop_freezes_the_talk_without_a_stopped_receipt() {
+    let (_root, home) = home();
+    let mut session = session(home, clock().0);
+    let id = opened(submit(&mut session, opening("a", "Which road?"))).id;
+    let act = code_for_second(&session, &id);
+    session.hooks.commit = Some(Box::new(|stage| stage == CommitStage::BeforeCommit));
+    assert!(matches!(
+        submit(&mut session, stop(&id, "stop")),
+        Err(Error::StopNotSaved)
+    ));
+    assert!(session.state.open[&id].frozen);
+    let disk = session
+        .store
+        .as_ref()
+        .unwrap()
+        .replay(&id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(disk.talk.entries().count(), 4);
+    assert!(disk.talk.result(MAIN).is_none());
+    session.hooks.commit = None;
+    assert!(matches!(submit(&mut session, act), Err(Error::Frozen)));
+    assert!(matches!(
+        submit(&mut session, stop(&id, "stop")),
+        Ok(Answered::Act(Reply::Saved(_), _))
+    ));
+}
+
+#[test]
+fn words_are_private_atomic_and_restorable_and_failure_keeps_the_receipt() {
+    let (_root, home) = home();
+    let mut first = session(home.clone(), clock().0);
+    let opened_talk = opened(submit(&mut first, opening("a", "Which road?")));
+    let path = words_path(&home, &opened_talk.id);
+    assert_eq!(opened_talk.seats[0].2.as_deref(), Some("oak"));
+    let good = fs::read_to_string(&path).unwrap();
+    let inode = File::open(&path).unwrap();
+    assert_eq!(inode.metadata().unwrap().mode() & 0o7777, 0o600);
+    fs::write(&path, "partial").unwrap();
+    let repeat = opened(submit(&mut first, opening("a", "Which road?")));
+    assert!(repeat.words_saved);
+    assert_eq!(fs::read_to_string(&path).unwrap(), good);
+    assert_ne!(
+        fs::metadata(&path).unwrap().ino(),
+        inode.metadata().unwrap().ino()
+    );
+    fs::remove_file(&path).unwrap();
+    drop(first);
+    let mut restart = session(home, clock().0);
+    assert_eq!(fs::read_to_string(&path).unwrap(), good);
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+    let repeat = opened(submit(&mut restart, opening("a", "Which road?")));
+    assert!(!repeat.words_saved);
+    assert_eq!(repeat.id, opened_talk.id);
+    assert_eq!(repeat.entry.get(), 1);
+    assert_eq!(fs::metadata(path).unwrap().mode() & 0o7777, 0o640);
+}
+
+#[test]
+fn a_saved_act_after_restart_does_not_use_offline_time() {
+    let (_root, home) = home();
+    let (first_clock, seconds) = clock();
+    let mut first = session(home.clone(), first_clock);
+    let id = opened(submit(&mut first, opening("a", "Which road?"))).id;
+    seconds.store(7, Ordering::SeqCst);
+    let request = say(&id, code(&first, &id, 1), "fact\nIt rained.");
+    assert_eq!(act(submit(&mut first, request)), saved(5));
+    drop(first);
+
+    let (mut clock, seconds) = clock();
+    seconds.store(100_000, Ordering::SeqCst);
+    clock.wall = Box::new(|| UNIX_EPOCH + Duration::from_millis(100_000_007));
+    let mut second = session(home, clock);
+    let request = code_for_second(&second, &id);
+    assert_eq!(act(submit(&mut second, request)), saved(6));
+    assert_eq!(
+        second.state.open[&id].saved.talk.time_used(MAIN).unwrap().0,
+        Duration::from_secs(7)
+    );
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn a_step_limit_commits_without_a_request() {
+    let (_root, home) = home();
+    let mut first = session(home.clone(), clock().0);
+    let id = opened(submit(&mut first, opening("a", "Which road?"))).id;
+    drop(first);
+    let (clock, seconds) = clock();
+    let hooks = Hooks {
+        commit: Some(Box::new(move |stage| {
+            if stage == CommitStage::BeforeAnswer {
+                seconds.store(1_000, Ordering::SeqCst);
+            }
+            false
+        })),
+    };
+    let (writer, thread) = start(home.clone(), owner(), clock, ample, hooks).unwrap();
+    let mut state = writer.subscribe();
+    let answer = writer.try_submit(opening("a", "Which road?")).unwrap();
+    assert_eq!(
+        opened(
+            tokio::time::timeout(Duration::from_secs(2), answer)
+                .await
+                .unwrap()
+                .unwrap()
+        )
+        .entry
+        .get(),
+        1
+    );
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        state.wait_for(|s| !s.open.contains_key(&id)),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let saved = Store::reader(&home, owner())
+        .unwrap()
+        .replay(&id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        saved.talk.result(MAIN).unwrap().outcome,
+        Some(Outcome::TooFew)
+    );
+    writer.shutdown();
+    thread.join().unwrap().unwrap();
+}
+
+#[test]
+fn request_size_checks_each_limit() {
+    let open = |options: usize, families: usize| {
+        let Request::Open(mut request) = opening("open", "Which road?") else {
+            panic!()
+        };
+        request.options = vec!["A road".into(); options];
+        request.families = vec![("oak".into(), 1); families];
+        Request::Open(request)
+    };
+    let say = |id_bytes: usize, head: usize, body_bytes: usize| {
+        let id = TalkId::parse(&format!("t{}", "a".repeat(id_bytes - 1))).unwrap();
+        target(
+            &id,
+            Call::Say {
+                code: "code".into(),
+                door: Door::Cli,
+                answer: Answer::Cli {
+                    head: vec!["fact".into(); head],
+                    body: "a".repeat(body_bytes),
+                },
+            },
+        )
+    };
+    let mut missed = Vec::new();
+    for (name, accepted, refused) in [
+        ("options", open(12, 0), open(13, 0)),
+        ("families", open(2, 50), open(2, 51)),
+        ("head", say(5, 128, 0), say(5, 129, 0)),
+        ("id", say(160, 0, 0), say(161, 0, 0)),
+        ("bytes", say(5, 0, 1_049_276), say(5, 0, 1_049_277)),
+    ] {
+        assert!(accepted.size().is_ok(), "{name}");
+        if refused.size() != Err(Error::Input) {
+            missed.push(name);
+        }
+    }
+    assert!(missed.is_empty(), "Limits not enforced: {missed:?}");
+}
+
+#[test]
+fn family_counts_must_fit_the_roster() {
+    let (_root, home) = home();
+    let mut writer = session(home, clock().0);
+    for (count, valid) in [(4, false), (3, true)] {
+        let Request::Open(mut request) = opening("a", "Which road?") else {
+            panic!()
+        };
+        request.families = vec![("oak".into(), count)];
+        let answer = submit(&mut writer, Request::Open(request));
+        if valid {
+            assert!(matches!(answer, Ok(Answered::Opened(_))));
+        } else {
+            assert!(matches!(answer, Err(Error::Input)));
+        }
+    }
+}
+
+#[test]
+fn request_batches_end_at_each_hard_limit() {
+    for (count, size, first) in [(1_025, 256, 1_024), (9, 512 * 1024, 8)] {
+        let (send, receive) = mpsc::sync_channel(count);
+        for _ in 0..count {
+            send.send(Job {
+                request: opening("a", "Which road?"),
+                size,
+                reply: None,
+                priority: true,
+            })
+            .unwrap();
+        }
+        let mut batch = Vec::new();
+        let mut carry = None;
+        take_batch(
+            &mut batch,
+            &receive,
+            &Weak::new(),
+            &mut carry,
+            Duration::ZERO,
+        );
+        assert_eq!(batch.len(), first);
+        batch.clear();
+        take_batch(
+            &mut batch,
+            &receive,
+            &Weak::new(),
+            &mut carry,
+            Duration::ZERO,
+        );
+        assert_eq!(batch.len(), 1);
+    }
+}
+
+fn fill_places(session: &mut Session, count: usize) {
+    let jobs = (0..count)
+        .map(|n| job(opening(&format!("place-{n}"), &format!("Path number {n}?"))))
+        .collect::<Vec<_>>();
+    let (answers, recovered, _) = session.process(&jobs).unwrap();
+    assert!(!recovered);
+    assert!(
+        answers
+            .into_iter()
+            .all(|a| matches!(a, Ok(Answered::Opened(_))))
+    );
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn recovery_checks_full_and_duplicate_refusals_against_saved_talks() {
+    let (_root, home) = home();
+    let mut session = session(home, clock().0);
+    let existing = opened(submit(&mut session, opening("old", "Which road?"))).id;
+    fill_places(&mut session, 198);
+    let jobs = [
+        job(opening("new", "Which route?")),
+        job(opening("duplicate-new", " Which ROUTE !!")),
+        job(opening("duplicate-old", "Which road?")),
+        job(opening("over", "Which trail?")),
+    ];
+    session.hooks.commit = Some(Box::new(|stage| stage == CommitStage::BeforeCommit));
+    let (answers, recovered, _) = session.process(&jobs).unwrap();
+    assert!(recovered);
+    assert!(
+        matches!(answers.as_slice(), [Err(Error::NotSaved), Err(Error::NotSaved), Err(Error::Duplicate(id)), Err(Error::NotSaved)] if id == &existing)
+    );
+    assert_eq!(session.state.open.len(), 199);
+
+    session.hooks.commit = Some(Box::new(|stage| stage == CommitStage::AfterCommit));
+    let (answers, recovered, _) = session.process(&jobs).unwrap();
+    assert!(recovered);
+    assert!(
+        matches!(answers.as_slice(), [Ok(Answered::Opened(new)), Err(Error::Duplicate(id)), Err(Error::Duplicate(old)), Err(Error::Full)] if id == &new.id && old == &existing)
+    );
+    assert_eq!(session.state.open.len(), 200);
+}
+
+#[test]
+fn an_order_cannot_reopen_a_talk_when_all_places_are_in_use() {
+    let (_root, home) = home();
+    let (clock, seconds) = clock();
+    let mut session = session(home, clock);
+    let id = too_few(&mut session, &seconds);
+    fill_places(&mut session, 200);
+    let before = log_rows(&session.home);
+    assert!(matches!(
+        submit(&mut session, reopen(&id, "fact")),
+        Err(Error::Full)
+    ));
+    assert_eq!(log_rows(&session.home), before);
+    assert_eq!(session.state.open.len(), 200);
+    assert!(
+        session
+            .store
+            .as_ref()
+            .unwrap()
+            .replay(&id)
+            .unwrap()
+            .unwrap()
+            .ended
+    );
+}
+
+#[test]
+fn the_writer_refuses_a_store_with_two_hundred_and_one_open_rows() {
+    let (_root, home) = home();
+    let (first_clock, seconds) = clock();
+    let mut writer = session(home.clone(), first_clock);
+    let id = too_few(&mut writer, &seconds);
+    fill_places(&mut writer, 200);
+    let store = writer.store.take().unwrap();
+    assert_eq!(
+        store
+            .db
+            .execute("UPDATE talk SET ended=0 WHERE id=?1", [id.as_str()])
+            .unwrap(),
+        1
+    );
+    assert!(matches!(
+        Session::load(home, owner(), store, clock().0, ample, Hooks::default()),
+        Err(store::Error::Damage)
+    ));
+}
+
+#[test]
+fn the_open_limit_and_question_duplicate_check_do_not_create_rows() {
+    let (_root, home) = home();
+    let mut session = session(home, clock().0);
+    let id = opened(submit(&mut session, opening("a", "Which road?"))).id;
+    assert!(
+        matches!(submit(&mut session, opening("b", " Which    ROAD !!")), Err(Error::Duplicate(other)) if other == id)
+    );
+    let jobs = (1..200)
+        .map(|n| job(opening(&format!("req-{n}"), &format!("Path number {n}?"))))
+        .collect::<Vec<_>>();
+    let (answers, _, _) = session.process(&jobs).unwrap();
+    assert!(
+        answers
+            .into_iter()
+            .all(|answer| matches!(answer, Ok(Answered::Opened(_))))
+    );
+    let Request::Open(mut open) = opening("last", "Path number 200?") else {
+        panic!()
+    };
+    open.again = true;
+    assert!(matches!(
+        submit(&mut session, Request::Open(open)),
+        Err(Error::Full)
+    ));
+    assert_eq!(session.state.open.len(), 200);
+}
+
+#[test]
+fn text_cannot_include_a_word_from_an_ended_talk() {
+    let (_root, home) = home();
+    let (clock, seconds) = clock();
+    let mut writer = session(home.clone(), clock);
+    let id = too_few(&mut writer, &seconds);
+    let loaded = writer.store.as_ref().unwrap().replay(&id).unwrap().unwrap();
+    let seat_word = word(&id, Some(seat(1)), &loaded.key).to_ascii_uppercase();
+    let lead_word = word(&id, None, &loaded.key);
+    let other = opened(submit(&mut writer, opening("other", "Which route?"))).id;
+    let before = log_rows(&home);
+    let mut request = reopen(&id, "fact");
+    let Request::Talk {
+        call: Call::Order { text, .. },
+        ..
+    } = &mut request
+    else {
+        panic!()
+    };
+    *text = format!("Check the route ({seat_word}).");
+    assert!(matches!(
+        submit(&mut writer, request),
+        Err(Error::Word(Field::Order))
+    ));
+    let request = say(
+        &other,
+        code(&writer, &other, 1),
+        &format!("fact\nCheck {lead_word}."),
+    );
+    assert!(matches!(
+        submit(&mut writer, request),
+        Err(Error::Word(Field::Answer))
+    ));
+    assert_eq!(log_rows(&home), before);
+}
+
+#[test]
+fn word_search_counts_only_distinct_candidates_not_in_memory() {
+    let (_root, home) = home();
+    let mut writer = session(home, clock().0);
+    let live = opened(submit(&mut writer, opening("live", "Which route?"))).id;
+    let mut text = String::new();
+    for n in 0..32 {
+        text.push_str(&format!("tlabel{n}-s1-0000000q "));
+    }
+    text.push_str(&"tlabel0-s1-0000000q ".repeat(40));
+    let request = |text: &str| order(&live, "order", text);
+    assert!(matches!(
+        submit(&mut writer, request(&text)),
+        Ok(Answered::Act(_, _))
+    ));
+    text.push_str("tlabel32-lead-0000000q");
+    assert!(matches!(
+        submit(&mut writer, request(&text)),
+        Err(Error::Input)
+    ));
+}
+
+#[test]
+fn text_with_a_word_candidate_is_refused_if_the_key_cannot_be_read() {
+    let (_root, home) = home();
+    let (clock, seconds) = clock();
+    let mut writer = session(home.clone(), clock);
+    let id = too_few(&mut writer, &seconds);
+    writer
+        .store
+        .as_ref()
+        .unwrap()
+        .db
+        .execute("UPDATE talk SET key = X'00' WHERE id=?1", [id.as_str()])
+        .unwrap();
+    let other = opened(submit(&mut writer, opening("other", "Which route?"))).id;
+    let before = log_rows(&home);
+    let request = say(
+        &other,
+        code(&writer, &other, 1),
+        &format!("fact\nLook at {}-s1-0000000q.", id.as_str()),
+    );
+    assert!(matches!(submit(&mut writer, request), Err(Error::Damaged)));
+    assert_eq!(log_rows(&home), before);
+}
+
+#[test]
+fn text_with_an_act_code_does_not_use_the_act() {
+    let (_root, home) = home();
+    let mut writer = session(home.clone(), clock().0);
+    let id = opened(submit(&mut writer, opening("open", "Which route?"))).id;
+    let code = code(&writer, &id, 1);
+    let before = log_rows(&home);
+    let response = submit(
+        &mut writer,
+        say(
+            &id,
+            code.clone(),
+            &format!("fact\nCheck {}.", code.to_ascii_uppercase()),
+        ),
+    );
+    let Err(error) = response else {
+        panic!("The text must be refused.")
+    };
+    assert_eq!(error.exit(), 2);
+    assert!(error.to_string().contains("answer contains an act code"));
+    assert!(!error.to_string().contains(&code));
+    assert_eq!(log_rows(&home), before);
+    assert_eq!(
+        act(submit(
+            &mut writer,
+            say(&id, code, "fact\nThe path is clear.")
+        )),
+        saved(5)
+    );
+}
+
+#[test]
+fn words_in_text_are_refused_before_other_checks_and_not_echoed() {
+    let (_root, home) = home();
+    let mut session = session(home, clock().0);
+    let first = opened(submit(&mut session, opening("a", "Which road?")));
+    let id = opened(submit(&mut session, opening("b", "Which path?"))).id;
+    let access = first.seats[0].1.to_ascii_uppercase();
+    let text = format!("Found {access}.");
+    let Request::Open(mut option) = opening("c", "Which trail?") else {
+        panic!()
+    };
+    option.options.push(text.clone());
+    let Request::Open(mut family) = opening("d", "Which trail?") else {
+        panic!()
+    };
+    family.families = vec![(first.lead.clone(), 1)];
+    for (request, field) in [
+        (opening("e", &text), Field::Question),
+        (Request::Open(option), Field::Option(3)),
+        (Request::Open(family), Field::Family),
+        (say(&id, "bad code".into(), &text), Field::Answer),
+        (order(&id, "order", &text), Field::Order),
+        (
+            target(
+                &id,
+                Call::Join {
+                    seat: seat(2),
+                    family: Some(first.lead.clone()),
+                    door: Door::Cli,
+                },
+            ),
+            Field::Family,
+        ),
+        (
+            target(
+                &id,
+                Call::Stop {
+                    id: rid("stop"),
+                    actor: Control::Terminal,
+                    reason: Some(text.clone()),
+                },
+            ),
+            Field::Reason,
+        ),
+        (
+            target(
+                &id,
+                Call::Rule {
+                    id: rid("rule"),
+                    actor: Control::Terminal,
+                    run: 0,
+                    choice: None,
+                    reason: text.clone(),
+                },
+            ),
+            Field::Reason,
+        ),
+        (
+            target(
+                &id,
+                Call::Say {
+                    code: "bad code".into(),
+                    answer: Answer::Cli {
+                        head: vec![text],
+                        body: String::new(),
+                    },
+                    door: Door::Cli,
+                },
+            ),
+            Field::AnswerHead,
+        ),
+    ] {
+        let Err(error) = submit(&mut session, request) else {
+            panic!("word allowed")
+        };
+        assert_eq!(error, Error::Word(field));
+        assert!(!error.to_string().contains(&access));
+        assert!(!error.to_string().contains(&first.lead));
+    }
+    assert_eq!(session.state.open[&id].saved.talk.entries().count(), 4);
+}
+
+#[test]
+fn replays_a_ruled_play_with_all_view_and_act_rows() {
+    let (_root, home) = home();
+    let mut session = session(home.clone(), clock().0);
+    let Request::Open(mut open) = opening("a", "Which road?") else {
+        panic!()
+    };
+    open.ruling = true;
+    let id = opened(submit(&mut session, Request::Open(open))).id;
+    assert!(matches!(
+        act(submit(
+            &mut session,
+            target(
+                &id,
+                Call::Join {
+                    seat: seat(1),
+                    family: Some("oak".into()),
+                    door: Door::Relay
+                }
+            )
+        )),
+        Reply::Joined(_)
+    ));
+    let next = target(
+        &id,
+        Call::Show {
+            seat: seat(1),
+            door: Door::Cli,
+            ask: Ask::Next {
+                wait: false,
+                relay: false,
+            },
+        },
+    );
+    let Answered::View(out) = submit(&mut session, next).unwrap() else {
+        panic!()
+    };
+    assert!(out.page.is_some());
+    let read = target(
+        &id,
+        Call::Show {
+            seat: seat(1),
+            door: Door::Cli,
+            ask: Ask::Entry(EntryNo::new(1).unwrap()),
+        },
+    );
+    let Answered::View(out) = submit(&mut session, read).unwrap() else {
+        panic!()
+    };
+    assert!(out.text.contains("Which road?"));
+    let order = order(&id, "order", "Check the old route.");
+    assert!(matches!(
+        act(submit(&mut session, order)),
+        Reply::Ordered { .. }
+    ));
+    let reader = Store::reader(&home, owner()).unwrap();
+    for (step, replies) in [
+        (
+            1,
+            [
+                "fact\nThe south road is dry.\n---\nThe west road is quiet.",
+                "fact\nIce covers the north road.",
+                "pass",
+            ],
+        ),
+        (2, ["pass", "pass", "pass"]),
+        (
+            3,
+            [
+                "score A=8 B=3\nUse the dry road.",
+                "score A=7 B=3\nAvoid the ice.",
+                "score A=6 B=2\nUse the dry road.",
+            ],
+        ),
+        (4, ["pass", "pass", "pass"]),
+        (
+            5,
+            [
+                "score A=8 B=3\nUse the dry road.",
+                "score A=7 B=3\nAvoid the ice.",
+                "score A=6 B=2\nUse the dry road.",
+            ],
+        ),
+    ] {
+        assert_eq!(
+            session.state.open[&id]
+                .saved
+                .talk
+                .current(MAIN)
+                .unwrap()
+                .0
+                .step,
+            step
+        );
+        for (idx, body) in replies.into_iter().enumerate() {
+            let code = code(&session, &id, idx as u16 + 1);
+            assert!(matches!(
+                act(submit(&mut session, say(&id, code, body))),
+                Reply::Saved(_)
+            ));
+        }
+        let disk = reader.replay(&id).unwrap().unwrap();
+        assert!(disk.talk == session.state.open[&id].saved.talk);
+    }
+    let call = || Call::Rule {
+        id: rid("ruling"),
+        actor: Control::Terminal,
+        run: 0,
+        choice: OptionId::new(b'A'),
+        reason: "Follow the votes.".into(),
+    };
+    let work = session
+        .call(session.state.open[&id].clone(), &call())
+        .unwrap();
+    assert!(matches!(
+        act(submit(&mut session, target(&id, call()))),
+        Reply::Saved(_)
+    ));
+    let disk = reader.replay(&id).unwrap().unwrap();
+    assert!(disk.ended);
+    assert_eq!(
+        disk.talk.result(MAIN).unwrap().outcome,
+        Some(Outcome::Ruled)
+    );
+    assert!(disk.talk == work.active.saved.talk);
+}
+
+#[cfg(debug_assertions)]
+fn check_reopen(mut writer: Session, id: TalkId, outcome: Outcome, from: &str, step: u16) {
+    let home = writer.home.clone();
+    let reader = Store::reader(&home, owner()).unwrap();
+    let ended = reader.replay(&id).unwrap().unwrap();
+    assert!(ended.ended);
+    assert_eq!(ended.talk.result(MAIN).unwrap().outcome, Some(outcome));
+    assert!(matches!(
+        act(submit(&mut writer, reopen(&id, from))),
+        Reply::Ordered { restart: Some(n), .. } if n == step
+    ));
+    reader
+        .verify(Some(&id), |_, result| result.unwrap())
+        .unwrap();
+    drop(reader);
+    drop(writer);
+
+    let mut writer = session(home, clock().0);
+    assert!(writer.state.open.contains_key(&id));
+    let before = log_rows(&writer.home);
+    writer.hooks.commit = Some(Box::new(|stage| stage == CommitStage::BeforeCommit));
+    assert!(matches!(
+        submit(&mut writer, next(&id, 1)),
+        Err(Error::NotSaved)
+    ));
+    assert_eq!(log_rows(&writer.home), before);
+    writer.hooks.commit = None;
+    assert!(matches!(
+        submit(&mut writer, next(&id, 1)),
+        Ok(Answered::View(_))
+    ));
+    assert_eq!(log_rows(&writer.home), before + 1);
+    let disk = writer.store.as_ref().unwrap().replay(&id).unwrap().unwrap();
+    assert!(!disk.ended);
+    assert!(matches!(
+        disk.talk.entries().next_back().unwrap().row.action,
+        Action::Shown(_)
+    ));
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn an_order_reopens_a_talk_with_too_few_answers_on_disk() {
+    let (_root, home) = home();
+    let (clock, seconds) = clock();
+    let mut writer = session(home, clock);
+    let id = too_few(&mut writer, &seconds);
+    check_reopen(writer, id, Outcome::TooFew, "fact", 1);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn an_order_reopens_a_talk_without_a_ruling_on_disk() {
+    let (_root, home) = home();
+    let (clock, seconds) = clock();
+    let mut writer = session(home, clock);
+    let Request::Open(mut request) = opening("ruling", "Which road?") else {
+        panic!("Expected an open request.");
+    };
+    request.ruling = true;
+    let id = opened(submit(&mut writer, Request::Open(request))).id;
+    for answer in [
+        "fact\nThe road is dry.",
+        "pass",
+        "score A=8 B=3",
+        "pass",
+        "score A=8 B=3",
+    ] {
+        for n in 1..=3 {
+            let request = say(&id, code(&writer, &id, n), answer);
+            assert!(matches!(act(submit(&mut writer, request)), Reply::Saved(_)));
+        }
+    }
+    seconds.store(72 * 3_600, Ordering::SeqCst);
+    assert_eq!(
+        act(submit(&mut writer, target(&id, Call::Limit))),
+        Reply::Unchanged
+    );
+    check_reopen(writer, id, Outcome::NoRuling, "last", 5);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn recovery_leaves_other_talks_available_when_one_talk_has_damage() {
+    let (_root, home) = home();
+    let mut writer = session(home, clock().0);
+    let bad = opened(submit(&mut writer, opening("bad", "Which road?"))).id;
+    let good = opened(submit(&mut writer, opening("good", "Which route?"))).id;
+    writer
+        .store
+        .as_ref()
+        .unwrap()
+        .db
+        .execute(
+            "UPDATE entry SET at=18 WHERE talk=?1 AND n=3",
+            [bad.as_str()],
+        )
+        .unwrap();
+    writer.hooks.commit = Some(Box::new(|stage| stage == CommitStage::BeforeCommit));
+    let jobs = [
+        job(next(&bad, 1)),
+        job(stop(&bad, "bad-stop")),
+        job(next(&good, 1)),
+    ];
+    let (answers, recovered, changed) = writer.process(&jobs).unwrap();
+    assert!(recovered && changed);
+    assert!(matches!(
+        answers.as_slice(),
+        [
+            Err(Error::Damaged),
+            Err(Error::Damaged),
+            Err(Error::NotSaved)
+        ]
+    ));
+    assert_eq!(Error::Damaged.exit(), 5);
+    assert!(writer.state.damaged.contains(&bad));
+    assert!(!writer.state.open.contains_key(&bad));
+    writer.hooks.commit = None;
+    assert_eq!(act(submit(&mut writer, stop(&good, "good-stop"))), saved(5));
+    assert!(matches!(
+        submit(&mut writer, next(&bad, 1)),
+        Err(Error::Damaged)
+    ));
+}
+
+#[test]
+fn a_damaged_talk_does_not_stop_the_writer_or_another_talk() {
+    let (_root, home) = home();
+    let mut first = session(home.clone(), clock().0);
+    let bad = opened(submit(&mut first, opening("a", "Which road?"))).id;
+    let good = opened(submit(&mut first, opening("b", "Which route?"))).id;
+    first
+        .store
+        .as_ref()
+        .unwrap()
+        .db
+        .execute(
+            "UPDATE entry SET at=18 WHERE talk=?1 AND n=3",
+            [bad.as_str()],
+        )
+        .unwrap();
+    drop(first);
+    let mut restart = session(home, clock().0);
+    let Err(error) = submit(&mut restart, stop(&bad, "bad-stop")) else {
+        panic!()
+    };
+    assert_eq!(error.exit(), 5);
+    assert!(error.to_string().contains("hall verify"));
+    assert_eq!(
+        act(submit(&mut restart, stop(&good, "good-stop"))),
+        saved(5)
+    );
+}
+
+#[test]
+fn an_invalid_id_does_not_stop_startup_and_takes_an_open_place() {
+    let (_root, home) = home();
+    let mut first = session(home.clone(), clock().0);
+    let good = opened(submit(&mut first, opening("a", "Which road?"))).id;
+    let db = &first.store.as_ref().unwrap().db;
+    for n in 1..200 {
+        db.execute("INSERT INTO talk SELECT ?1, format_sum, rules, key, ended, tail_n, tail_sum FROM talk WHERE id=?2", params![format!("bad {n}"), good.as_str()]).unwrap();
+    }
+    drop(first);
+    let mut restart = session(home, clock().0);
+    assert!(restart.state.open.contains_key(&good));
+    assert!(matches!(
+        submit(&mut restart, opening("b", "Which trail?")),
+        Err(Error::Full)
+    ));
+    assert_eq!(act(submit(&mut restart, stop(&good, "stop"))), saved(5));
+    assert!(matches!(
+        submit(&mut restart, opening("b", "Which trail?")),
+        Ok(Answered::Opened(_))
+    ));
+}
+
+#[test]
+fn open_makes_a_four_sign_id_and_eight_sign_words() {
+    let (_root, home) = home();
+    let mut session = session(home, clock().0);
+    let opened_talk = opened(submit(&mut session, opening("a", "Which road?")));
+    let alphabet = b"0123456789abcdefghjkmnpqrstvwxyz";
+    let suffix = opened_talk.id.as_str().strip_prefix('t').unwrap();
+    assert_eq!(suffix.len(), 4);
+    assert!(suffix.bytes().all(|b| alphabet.contains(&b)));
+    let (_, word_tag) = opened_talk.lead.rsplit_once('-').unwrap();
+    assert_eq!(word_tag.len(), 8);
+    let code = code(&session, &opened_talk.id, 1);
+    assert_eq!(code.rsplit_once('-').unwrap().1.len(), 8);
+}
+
+#[test]
+fn startup_removes_only_private_files_with_the_exact_words_stage_name() {
+    let (_root, home) = home();
+    let lost = home.join(".words-012abcdz");
+    let similar = home.join(".words-012abcdz-copy");
+    let bad = home.join(".words-012abcde");
+    let link = home.join(".words-012abcdf");
+    for file in [&lost, &similar, &bad] {
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(file)
+            .unwrap();
+    }
+    fs::set_permissions(&bad, fs::Permissions::from_mode(0o640)).unwrap();
+    std::os::unix::fs::symlink(&similar, &link).unwrap();
+    drop(session(home, clock().0));
+    assert!(!lost.exists());
+    assert!(similar.exists());
+    assert!(bad.exists());
+    assert!(link.is_symlink());
+}
+
+#[test]
+fn ordinary_requests_leave_thirty_two_queue_places_for_controls() {
+    let (send, _receive) = mpsc::sync_channel(4096);
+    let (_, state) = watch::channel(Arc::new(Snapshot::default()));
+    let writer = Writer {
+        queue: Arc::new(Mutex::new(Some(Queue { send, ordinary: 0 }))),
+        state,
+    };
+    for _ in 0..4064 {
+        assert!(writer.try_submit(opening("a", "Which road?")).is_ok());
+    }
+    assert!(matches!(
+        writer.try_submit(opening("b", "Which trail?")),
+        Err(Error::Busy)
+    ));
+    let id = TalkId::parse("troad").unwrap();
+    for _ in 0..16 {
+        assert!(
+            writer
+                .try_submit(order(&id, "order", "Use the quiet room."))
+                .is_ok()
+        );
+        assert!(writer.try_submit(stop(&id, "stop")).is_ok());
+    }
+    assert!(matches!(
+        writer.try_submit(stop(&id, "stop")),
+        Err(Error::Busy)
+    ));
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn no_receipt_or_snapshot_leaves_before_the_commit() {
+    let (_root, home) = home();
+    let (entered, boundary) = oneshot::channel();
+    let mut entered = Some(entered);
+    let (release, wait) = mpsc::sync_channel(1);
+    let hooks = Hooks {
+        commit: Some(Box::new(move |stage| {
+            if stage == CommitStage::BeforeCommit
+                && let Some(entered) = entered.take()
+            {
+                entered.send(()).unwrap();
+                wait.recv_timeout(Duration::from_secs(2)).unwrap();
+            }
+            false
+        })),
+    };
+    let (writer, thread) = start(home.clone(), owner(), clock().0, ample, hooks).unwrap();
+    let mut receipt = writer.try_submit(opening("a", "Which road?")).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), boundary)
+        .await
+        .unwrap()
+        .unwrap();
+    let pending = matches!(receipt.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+    let hidden = writer.subscribe().borrow().open.is_empty();
+    let reader = Store::reader(&home, owner()).unwrap();
+    let absent = store::find_open(&reader.db, &rid("a")).unwrap().is_none();
+    release.send(()).unwrap();
+    assert!(pending, "a receipt left before commit");
+    assert!(hidden, "a snapshot left before commit");
+    assert!(
+        absent,
+        "a row was already committed at the before-commit boundary"
+    );
+    let opened_talk = opened(
+        tokio::time::timeout(Duration::from_secs(2), receipt)
+            .await
+            .unwrap()
+            .unwrap(),
+    );
+    assert!(
+        writer
+            .subscribe()
+            .borrow()
+            .open
+            .contains_key(&opened_talk.id)
+    );
+    assert!(reader.replay(&opened_talk.id).unwrap().is_some());
+    writer.shutdown();
+    thread.join().unwrap().unwrap();
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn an_unsaved_limit_waits_before_its_next_try_without_blocking_another_talk() {
+    let (_root, home) = home();
+    let mut first = session(home.clone(), clock().0);
+    let bad = opened(submit(&mut first, opening("a", "Which road?"))).id;
+    let good = opened(submit(&mut first, opening("b", "Which route?"))).id;
+    drop(first);
+    let (clock, seconds) = clock();
+    let file = home.join("hall.db");
+    let damaged = bad.clone();
+    let (commits, tries) = mpsc::sync_channel(8);
+    let mut armed = false;
+    let hooks = Hooks {
+        commit: Some(Box::new(move |stage| {
+            if stage == CommitStage::BeforeAnswer && !armed {
+                let db = Connection::open(&file).unwrap();
+                db.execute("UPDATE talk SET tail_n=0 WHERE id=?1", [damaged.as_str()])
+                    .unwrap();
+                seconds.store(1_000, Ordering::SeqCst);
+                armed = true;
+            } else if stage == CommitStage::BeforeCommit && armed {
+                assert!(!matches!(
+                    commits.try_send(()),
+                    Err(mpsc::TrySendError::Disconnected(_))
+                ));
+            }
+            false
+        })),
+    };
+    let (writer, thread) = start(home, owner(), clock, ample, hooks).unwrap();
+    let mut state = writer.subscribe();
+    let receipt = writer.try_submit(opening("a", "Which road?")).unwrap();
+    let _opened = opened(
+        tokio::time::timeout(Duration::from_secs(2), receipt)
+            .await
+            .unwrap()
+            .unwrap(),
+    );
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        state.wait_for(|s| !s.open.contains_key(&good)),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    tries.recv_timeout(Duration::from_secs(2)).unwrap();
+    let extra = tries.recv_timeout(Duration::from_millis(50));
+    let receipt = writer.try_submit(opening("c", "Which trail?")).unwrap();
+    let _other = opened(
+        tokio::time::timeout(Duration::from_secs(2), receipt)
+            .await
+            .unwrap()
+            .unwrap(),
+    );
+    writer.shutdown();
+    thread.join().unwrap().unwrap();
+    assert!(
+        matches!(extra, Err(mpsc::RecvTimeoutError::Timeout)),
+        "the due talk tried again in the same fake instant"
+    );
+}
+
+fn owner() -> u32 {
+    rustix::process::geteuid().as_raw()
+}
+
+#[test]
+fn a_words_file_of_the_wrong_expected_owner_is_not_replaced() {
+    let (_root, home) = home();
+    let mut session = session(home.clone(), clock().0);
+    let opened_talk = opened(submit(&mut session, opening("a", "Which road?")));
+    let path = words_path(&home, &opened_talk.id);
+    fs::write(&path, "original").unwrap();
+    let saved = &session.state.open[&opened_talk.id].saved;
+    let error = write_words(&home, owner() ^ 1, saved).unwrap_err();
+    assert!(
+        matches!(error, store::Error::Private(host::Error::NotPrivate { path: rejected, .. }) if rejected == path)
+    );
+    assert_eq!(fs::read_to_string(path).unwrap(), "original");
+}

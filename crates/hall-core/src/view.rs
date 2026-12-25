@@ -131,7 +131,7 @@ pub enum ViewError {
 impl fmt::Display for ViewError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::InvalidToken => "Invalid card word. Run hall next WORD.",
+            Self::InvalidToken => "Invalid card word. Run hall next with your seat word.",
             Self::TooLong => "This answer does not fit on a page. Run hall verify.",
             Self::Row | Self::Write => "This view is not available. Run hall verify.",
         })
@@ -290,6 +290,19 @@ mod seal {
                 _ => None,
             }
         }
+        pub(super) fn control_label(self) -> Option<&'static str> {
+            let lead = match &self.0.row.data.value {
+                Payload::Order(order) => order.lead,
+                Payload::Rule { lead, .. } | Payload::Stop { lead } => *lead,
+                _ => return None,
+            };
+            Some(if lead {
+                "lead, agent"
+            } else {
+                "person, terminal"
+            })
+        }
+
         pub(super) fn result(self) -> Option<&'a ResultData> {
             match &self.0.row.data.value {
                 Payload::Result(result) => Some(result),
@@ -668,12 +681,7 @@ impl View<'_> {
 
     fn order_block(&self, number: u32, id: EntryNo) -> Result<Block, ViewError> {
         let entry = self.entry(id).ok_or(ViewError::Row)?;
-        let order = entry.order().ok_or(ViewError::Row)?;
-        let door = if order.lead {
-            "lead, agent"
-        } else {
-            "person, terminal"
-        };
+        let door = entry.control_label().ok_or(ViewError::Row)?;
         Block::entry(&format!("ORDER {number} ({door})\n"), entry)
     }
 
@@ -1283,7 +1291,9 @@ impl View<'_> {
             Reply::Saved(id) => {
                 let entry = self.entry(id);
                 let message = if let Some(entry) = entry {
-                    if entry.score().is_some() && request.submitted_pass {
+                    if let Some(door) = entry.control_label() {
+                        format!("Saved as {id} ({door}).")
+                    } else if entry.score().is_some() && request.submitted_pass {
                         if self.in_force(id) {
                             format!("The vote stays: {id}. The pass was not saved.")
                         } else {

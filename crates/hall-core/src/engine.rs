@@ -266,6 +266,11 @@ pub struct Due {
 }
 
 impl Talk {
+    /// Check a complete act code before a receipt can use its seat view.
+    pub fn act_seat(&self, code: &str, key: &[u8; 32]) -> Option<SeatId> {
+        Code::parse(self, code, key).map(|code| code.seat)
+    }
+
     pub fn card(
         &self,
         track: TrackId,
@@ -416,16 +421,7 @@ impl Code {
         hasher.update(&p.track.panel.to_le_bytes());
         hasher.update(&p.track.grp.to_le_bytes());
         hasher.update(SLOT.as_bytes());
-        let bytes = hasher.finalize();
-        let mut number = 0u64;
-        for &b in &bytes.as_bytes()[..5] {
-            number = (number << 8) | u64::from(b);
-        }
-        let alphabet = b"0123456789abcdefghjkmnpqrstvwxyz";
-        let tag: String = (0..8)
-            .rev()
-            .map(|i| char::from(alphabet[((number >> (i * 5)) & 31) as usize]))
-            .collect();
+        let tag = crate::integrity::tag(hasher.finalize().as_bytes());
         format!("{head}-{tag}")
     }
 
@@ -652,7 +648,7 @@ impl Tx<'_> {
             ruling: open.ruling,
             stay: open.stay,
             run_limit: f.limit().max(limits),
-            format_sum: *blake3::hash(f.source().as_bytes()).as_bytes(),
+            format_sum: crate::integrity::format_sum(f.source().as_bytes()),
         };
         let place = Place {
             track: MAIN,
@@ -1083,9 +1079,13 @@ impl Tx<'_> {
         {
             return Ok(Refusal::Form.into());
         }
-        let reason = match Text::parse(input.reason, 300) {
-            Ok(text) => text.as_str(),
-            Err(e) => return Ok(Refusal::Answer(e).into()),
+        let reason = if input.reason.is_empty() {
+            ""
+        } else {
+            match Text::parse(input.reason, 300) {
+                Ok(text) => text.as_str(),
+                Err(e) => return Ok(Refusal::Answer(e).into()),
+            }
         };
         let id = self.push(
             place,
@@ -1765,7 +1765,7 @@ fn join(talk: &Talk, ids: &[EntryNo]) -> Vec<Vec<EntryNo>> {
     groups
 }
 
-fn normal_form(text: &str) -> String {
+pub fn normal_form(text: &str) -> String {
     let mut form = text
         .split_whitespace()
         .collect::<Vec<_>>()
