@@ -515,7 +515,7 @@ fn deal_play(seed: u16) {
             play.show(s.get(), page.shown.ids);
         }
     }
-    if seats == 50 {
+    if all_open {
         assert_eq!(
             shown.len(),
             facts.len(),
