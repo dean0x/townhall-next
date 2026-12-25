@@ -175,6 +175,7 @@ fn help() -> String {
                 .to_owned(),
         );
     }
+    lines.push("A pass takes no reason.".into());
     lines.push("Add --json for one JSON answer.".into());
     lines.join("\n")
 }
@@ -594,6 +595,9 @@ fn say(args: &Args<'_>, input: &mut impl Read, terminal: bool) -> Result<Command
 }
 
 fn body(input: &mut impl Read, terminal: bool, head: &[&str]) -> Result<String, String> {
+    if head == ["pass"] {
+        return Ok(String::new());
+    }
     if terminal {
         return if text::body_optional(head) {
             Ok(String::new())

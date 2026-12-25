@@ -45,6 +45,18 @@ fn text_answers_refuse_terminal_input_without_reading() {
 }
 
 #[test]
+fn a_pipe_is_read_for_a_score_but_not_for_a_pass() {
+    let mut input = Cursor::new(b"This option costs less.");
+    assert_eq!(body(&mut input, false, &["pass"]).as_deref(), Ok(""));
+    assert_eq!(input.position(), 0);
+    assert_eq!(
+        body(&mut input, false, &["score", "A=5", "B=8"]).as_deref(),
+        Ok("This option costs less.")
+    );
+    assert_eq!(input.position(), 23);
+}
+
+#[test]
 fn standard_input_accepts_one_mebibyte_but_not_one_more_byte() {
     let exact = vec![b'x'; 1_048_576];
     let longer = vec![b'x'; 1_048_577];

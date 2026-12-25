@@ -75,6 +75,47 @@ fn open(home: &Home) -> Value {
 }
 
 #[test]
+fn a_pass_saves_without_waiting_for_input_or_saving_it() {
+    let home = Home::new();
+    let _stop = home.stop_on_drop();
+    let opened = open(&home);
+    let act = |i: usize| code(&home, opened["seats"][i]["word"].as_str().unwrap());
+
+    let (reader, writer) = std::io::pipe().unwrap();
+    let out =
+        support::output_with_input(&mut home.command(&["say", &act(0), "pass"]), reader.into());
+    assert!(answer(&out, 0).starts_with("Saved as e"));
+    drop(writer);
+
+    let marker = "This pass must not keep the reason.";
+    let saved = say(&home, &act(1), &["pass"], marker, 0);
+    assert!(saved.starts_with("Saved as e"));
+    assert!(!saved.contains(marker));
+    assert!(!saved.contains("reason"));
+    for file in std::fs::read_dir(&home.path).unwrap() {
+        let file = file.unwrap();
+        if file.file_type().unwrap().is_file() {
+            let bytes = std::fs::read(file.path()).unwrap();
+            assert!(
+                !bytes
+                    .windows(marker.len())
+                    .any(|slice| slice == marker.as_bytes())
+            );
+        }
+    }
+    let db = rusqlite::Connection::open(home.path.join("hall.db")).unwrap();
+    let rows: u32 = db
+        .query_row(
+            "SELECT count(*) FROM entry WHERE act = 'say' AND kind = 'pass'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(rows, 2);
+    assert!(run(&home, &["help"], 0).contains("A pass takes no reason."));
+}
+
+#[test]
 fn wrong_arguments_name_the_place_without_repeating_values() {
     let home = Home::new();
     let _stop = home.stop_on_drop();
