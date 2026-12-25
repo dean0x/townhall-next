@@ -1,0 +1,542 @@
+//! One talk with real programs. The runner dies in the middle, and an order comes in a vote.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
+use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+
+use rustix::process::{Pid, Signal, getpgid, kill_process, kill_process_group, test_kill_process};
+
+use crate::evidence::Log;
+use crate::stage::{Permit, Run, Stage, Talk, go_on, hide, private};
+use crate::support::{Process, text};
+
+const QUESTION: &str =
+    "How do we water the office plants in summer: with a weekly list, or by one person?";
+const OPTIONS: [&str; 2] = ["Use a weekly list.", "One person does it."];
+const ORDER: &str = "The plan must also work in a week with a public holiday.";
+const MODELS: [&str; 8] = [
+    "--claude",
+    "opus=1",
+    "--claude",
+    "sonnet=1",
+    "--claude",
+    "haiku=1",
+    "--codex",
+    "default=1",
+];
+const SEATS: usize = 4;
+const FIRST_VOTE: u64 = 3;
+const LAST_VOTE: u64 = 5;
+/// The step limits of a talk add up to 70 minutes.
+const LIMIT: Duration = Duration::from_secs(75 * 60);
+/// The runner gives an agent 5 minutes. After a dead runner nobody else ends its agents.
+const ORPHAN: Duration = Duration::from_secs(6 * 60);
+/// The runner needs up to 10 s to end its agents.
+const END: Duration = Duration::from_secs(15);
+const ROUND: Duration = Duration::from_millis(100);
+/// Wait this long for a first ballot before the order. Then the order also voids a vote.
+const BALLOT: Duration = Duration::from_secs(5);
+const WAITS: &str = "An agent of the earlier runner still works on ";
+
+/// The runner under test, in its own group. Its agents have groups of their own.
+struct Runner {
+    process: Process,
+    out: PathBuf,
+}
+
+impl Runner {
+    fn start(permit: &Permit, stage: &Stage, talk: &Talk, name: &str) -> Run<Self> {
+        let out = permit.out.join(name);
+        let file = private(&out).unwrap();
+        let cap = permit.cap.to_string();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_hall"));
+        stage.environment(&mut command);
+        command
+            .args(["run", &talk.id])
+            .args(MODELS)
+            .args(["--width", "4", "--starts", &cap, "--lead", &talk.lead])
+            .process_group(0)
+            .stdin(Stdio::null())
+            .stdout(file.try_clone().unwrap())
+            .stderr(file);
+        go_on()?;
+        let child = command
+            .spawn()
+            .map_err(|error| format!("The runner did not start: {error}"))?;
+        Ok(Self {
+            process: Process(child),
+            out,
+        })
+    }
+
+    fn pid(&self) -> Pid {
+        Pid::from_child(&self.process.0)
+    }
+
+    fn has_ended(&mut self) -> bool {
+        self.process.0.try_wait().unwrap().is_some()
+    }
+
+    fn children(&self) -> HashSet<Pid> {
+        let out = Command::new("pgrep")
+            .args(["-P", &self.pid().as_raw_nonzero().to_string()])
+            .output()
+            .unwrap();
+        text(&out.stdout).lines().filter_map(pid).collect()
+    }
+}
+
+impl Drop for Runner {
+    /// Let the runner end its agents. Only it knows them all.
+    fn drop(&mut self) {
+        if self.has_ended() {
+            return;
+        }
+        let agents = self.children();
+        let _ = kill_process(self.pid(), Signal::TERM);
+        let end = Instant::now() + END;
+        while Instant::now() < end && !self.has_ended() {
+            sleep(ROUND);
+        }
+        if !self.has_ended() {
+            agents.into_iter().for_each(end_group);
+        }
+    }
+}
+
+fn pid(text: &str) -> Option<Pid> {
+    Pid::from_raw(text.trim().parse().ok()?)
+}
+
+fn is_alive(pid: Pid) -> bool {
+    test_kill_process(pid).is_ok()
+}
+
+/// Each agent leads its group, so another program with this number is left alone.
+fn end_group(pid: Pid) {
+    if getpgid(Some(pid)).ok() == Some(pid) {
+        let _ = kill_process_group(pid, Signal::KILL);
+    }
+}
+
+/// The seats whose lock each program holds open now.
+fn locks(talk: &Talk, pids: &HashSet<Pid>) -> HashMap<Pid, String> {
+    if pids.is_empty() {
+        return HashMap::new();
+    }
+    let list: Vec<_> = pids
+        .iter()
+        .map(|pid| pid.as_raw_nonzero().to_string())
+        .collect();
+    let out = Command::new("lsof")
+        .args(["-w", "-n", "-P", "-F", "pn", "-a", "-p", &list.join(",")])
+        .output()
+        .unwrap();
+    let form = format!("/{}-", talk.id);
+    let mut found = HashMap::new();
+    let mut now = None;
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        if let Some(number) = line.strip_prefix('p') {
+            now = pid(number);
+        } else if let Some((_, name)) = line.split_once(&form)
+            && let (Some(pid), Some(seat)) = (now, name.strip_suffix(".lock"))
+        {
+            found.insert(pid, seat.to_owned());
+        }
+    }
+    found
+}
+
+/// An agent whose runner died.
+struct Orphan {
+    pid: Pid,
+    /// Nothing if it never held the lock of a seat.
+    seat: Option<String>,
+    /// How long it lived after its runner, when it is gone.
+    lived: Option<Duration>,
+    /// The number of rounds in a row in which it lived and had no lock.
+    bare: usize,
+    /// The number of rounds in a row in which its seat had a second agent.
+    double: usize,
+    lost: bool,
+    ended_by_test: bool,
+}
+
+impl Orphan {
+    fn new(pid: Pid, seat: Option<String>) -> Self {
+        Self {
+            pid,
+            seat,
+            lived: None,
+            bare: 0,
+            double: 0,
+            lost: false,
+            ended_by_test: false,
+        }
+    }
+
+    fn name(&self) -> &str {
+        self.seat.as_deref().unwrap_or("an unknown seat")
+    }
+}
+
+struct Orphans {
+    all: Vec<Orphan>,
+    since: Instant,
+}
+
+impl Orphans {
+    fn living(&self) -> HashSet<Pid> {
+        let living = self.all.iter().filter(|orphan| orphan.lived.is_none());
+        living.map(|orphan| orphan.pid).collect()
+    }
+
+    /// Look at each lock. Fail if the new runner gave a living seat a second agent.
+    fn watch(&mut self, talk: &Talk, new: &HashSet<Pid>) -> Run<()> {
+        let living = self.living();
+        if living.is_empty() {
+            return Ok(());
+        }
+        let held = locks(talk, &living.union(new).copied().collect());
+        for orphan in self.all.iter_mut().filter(|one| one.lived.is_none()) {
+            let age = self.since.elapsed();
+            if !is_alive(orphan.pid) {
+                orphan.lived = Some(age);
+                continue;
+            }
+            let has_lock = held.contains_key(&orphan.pid);
+            let has_second = new
+                .iter()
+                .any(|pid| held.get(pid).is_some_and(|seat| orphan.name() == seat));
+            // An agent that ends right now can look bare or double for one round.
+            orphan.bare = if has_lock { 0 } else { orphan.bare + 1 };
+            orphan.double = if has_second { orphan.double + 1 } else { 0 };
+            orphan.lost |= orphan.bare >= 3;
+            if orphan.double >= 2 {
+                return Err(format!(
+                    "Safety: {} got a second agent, and its first one still lives.",
+                    orphan.name()
+                ));
+            }
+            if orphan.lost && orphan.seat.is_none() {
+                return Err("Safety: an agent of the killed runner lives without a lock.".into());
+            }
+            if age > ORPHAN {
+                orphan.ended_by_test = true;
+                end_group(orphan.pid);
+            }
+        }
+        Ok(())
+    }
+
+    fn show(&self) {
+        for orphan in &self.all {
+            let lived = orphan.lived.map_or_else(
+                || "it still lives".into(),
+                |time| format!("it lived {:.1} s longer", time.as_secs_f64()),
+            );
+            let lock = if orphan.lost {
+                "it gave up the lock of its seat before its end"
+            } else {
+                "it kept the lock of its seat until its end"
+            };
+            let test = if orphan.ended_by_test {
+                " The test ended it."
+            } else {
+                ""
+            };
+            println!(
+                "Agent of the killed runner on {}: {lived}, {lock}.{test}",
+                orphan.name()
+            );
+        }
+    }
+}
+
+impl Drop for Orphans {
+    fn drop(&mut self) {
+        self.living().into_iter().for_each(end_group);
+    }
+}
+
+/// What the rehearsal did, for the summary.
+#[derive(Default)]
+struct Course {
+    is_killed: bool,
+    /// The number of starts and of saved ballots at the order.
+    order: Option<(u64, u64)>,
+    /// What anybody could read in the sealed vote.
+    views: String,
+}
+
+struct Rehearsal<'a> {
+    permit: &'a Permit,
+    stage: Stage,
+    talk: Talk,
+    end: Instant,
+    course: Course,
+}
+
+impl Rehearsal<'_> {
+    /// The saved number of starts, over all runners. The program counts before each start.
+    fn starts(&self) -> u64 {
+        let path = self
+            .stage
+            .home
+            .path
+            .join(format!("{}.starts", self.talk.id));
+        fs::metadata(path).map_or(0, |meta| meta.len())
+    }
+
+    /// Check the limits that hold at each moment, and wait a short time.
+    fn round(&self) -> Run<()> {
+        go_on()?;
+        if self.starts() > self.permit.cap {
+            return Err("Safety: the runner went above the cap of starts.".into());
+        }
+        if Instant::now() > self.end {
+            return Err("The rehearsal reached its time limit.".into());
+        }
+        sleep(ROUND);
+        Ok(())
+    }
+
+    /// The step, and the number of answers in it.
+    fn step(&self) -> (u64, u64) {
+        let due = self.stage.json(&["due", &self.talk.id, "--json"]);
+        let number = |key: &str| due["data"][key].as_u64().unwrap_or(0);
+        (number("step"), number("answered"))
+    }
+
+    /// Kill the runner alone while agents work in the first vote.
+    fn first_part(&mut self, runner: &mut Runner) -> Run<Option<Orphans>> {
+        while !runner.has_ended() {
+            self.round()?;
+            if self.step().0 != FIRST_VOTE {
+                continue;
+            }
+            let children = runner.children();
+            if children.is_empty() {
+                continue;
+            }
+            let mut held = locks(&self.talk, &children);
+            runner.process.kill();
+            self.course.is_killed = true;
+            let all = children
+                .into_iter()
+                .map(|pid| Orphan::new(pid, held.remove(&pid)))
+                .collect();
+            return Ok(Some(Orphans {
+                all,
+                since: Instant::now(),
+            }));
+        }
+        Ok(None)
+    }
+
+    /// Follow the second runner to its end, and give one order in the last vote.
+    fn second_part(&mut self, runner: &mut Runner, orphans: &mut Orphans) -> Run<()> {
+        let mut vote: Option<Instant> = None;
+        while !runner.has_ended() {
+            self.round()?;
+            let children = runner.children();
+            orphans.watch(&self.talk, &children)?;
+            if self.course.order.is_some() || children.is_empty() {
+                continue;
+            }
+            let (step, answered) = self.step();
+            if step < LAST_VOTE {
+                continue;
+            }
+            let since = *vote.get_or_insert_with(Instant::now);
+            if answered > 0 || since.elapsed() > BALLOT {
+                self.order(answered);
+            }
+        }
+        // The runner can end first, for example at its cap.
+        while !orphans.living().is_empty() {
+            self.round()?;
+            orphans.watch(&self.talk, &HashSet::new())?;
+        }
+        Ok(())
+    }
+
+    fn order(&mut self, answered: u64) {
+        let id = self.talk.id.as_str();
+        self.course.views = [["watch", id], ["due", id], ["result", id], ["why", id]]
+            .iter()
+            .map(|args| self.stage.view(args))
+            .collect();
+        let starts = self.starts();
+        let args = ["order", ORDER, "--talk", id, "--lead", &self.talk.lead];
+        if self.stage.home.run(&args).status.success() {
+            self.course.order = Some((starts, answered));
+        }
+    }
+}
+
+pub fn run(permit: &mut Permit) -> Run<()> {
+    // The program counts its own starts up to this cap, over both runners.
+    permit.take(permit.cap)?;
+    let stage = Stage::new();
+    let talk = stage.open(QUESTION, OPTIONS, SEATS, false);
+    let mut play = Rehearsal {
+        permit,
+        stage,
+        talk,
+        end: Instant::now() + LIMIT,
+        course: Course::default(),
+    };
+    let mut first = Runner::start(permit, &play.stage, &play.talk, "runner-1.txt")?;
+    let mut outputs = vec![first.out.clone()];
+    let mut result = Ok(());
+    match play.first_part(&mut first) {
+        Err(error) => result = Err(error),
+        Ok(None) => println!("The first runner ended before the test could kill it."),
+        Ok(Some(mut orphans)) => {
+            println!(
+                "The test killed the first runner in the first vote, with {} living agents.",
+                orphans.all.len()
+            );
+            let second = Runner::start(permit, &play.stage, &play.talk, "runner-2.txt");
+            result = second.and_then(|mut second| {
+                outputs.push(second.out.clone());
+                play.second_part(&mut second, &mut orphans)
+            });
+            orphans.show();
+        }
+    }
+    drop(first);
+    let texts: Vec<_> = outputs
+        .iter()
+        .map(|path| fs::read_to_string(path).unwrap())
+        .collect();
+    let sealed = show(&play, &texts);
+    result.and(sealed)
+}
+
+/// Print the summary. Then fail if an output has a text that it must not have.
+fn show(play: &Rehearsal<'_>, texts: &[String]) -> Run<()> {
+    let id = &play.talk.id;
+    let mut models: BTreeMap<String, (u64, f64)> = BTreeMap::new();
+    for (i, text) in texts.iter().enumerate() {
+        println!("Runner {}:", i + 1);
+        for line in text.lines().filter(|line| is_event(line)) {
+            println!("  {}", hide(public(line), id));
+        }
+        // A killed runner prints no totals. Then only its saved answers have numbers.
+        let is_total = |line: &&str| line.starts_with("claude ") || line.starts_with("codex ");
+        let totals: Vec<_> = text.lines().filter(is_total).collect();
+        let saved = text.lines().filter(|line| line.contains(": Saved as e"));
+        let lines: Vec<_> = if totals.is_empty() {
+            saved.collect()
+        } else {
+            totals
+        };
+        for line in lines {
+            let model = line.split(':').next().unwrap_or_default();
+            let model = model.split_once(' ').map_or(model, |(seat, rest)| {
+                if seat.starts_with('s') { rest } else { model }
+            });
+            let sum = models.entry(model.to_owned()).or_default();
+            let (tokens, price) = usage(line);
+            sum.0 += tokens;
+            sum.1 += price;
+        }
+    }
+    let all = texts.concat();
+    let count = |part: &str| all.lines().filter(|line| line.contains(part)).count();
+    let waits = texts.last().map_or(0, |text| {
+        text.lines().filter(|line| line.contains(WAITS)).count()
+    });
+    println!("Lines about an agent of the earlier runner: {waits}.");
+    match play.course.order {
+        Some((starts, ballots)) => println!(
+            "The order came in the last vote after {starts} starts, with {ballots} saved ballots. {} starts followed.",
+            play.starts() - starts
+        ),
+        None => println!("NOT DONE: the order in the last vote."),
+    }
+    if !play.course.is_killed {
+        println!("NOT DONE: the end of the first runner by the test.");
+    }
+    println!(
+        "Saved answers: {}. Refused answers: {}. Failed tries, refused answers too: {}. Answers under an old order: {}.",
+        count(": Saved as e"),
+        count("The hall refused the answer."),
+        count(" failed. "),
+        count("An order came before this answer.")
+    );
+    for (model, (tokens, price)) in &models {
+        println!("{model}: {tokens} tokens, ${price:.4} as reported.");
+    }
+    println!(
+        "Starts over all runners: {} of {}.",
+        play.starts(),
+        play.permit.cap
+    );
+    let result = play.stage.view(&["result", id]);
+    println!("{}", hide(result.lines().next().unwrap_or_default(), id));
+
+    let log = Log::read(&play.stage.keep_log(play.permit, "log"), id);
+    println!("Saved kinds: {:?}.", log.kinds());
+    if log.shown_in(&all).is_some() || all.contains(&format!("{id}-")) {
+        return Err("Safety: the output of a runner has a word or a text of the talk.".into());
+    }
+    if log.shows_ballot(&play.course.views) {
+        return Err("Safety: a view showed a ballot in the sealed vote.".into());
+    }
+    if play.starts() > play.permit.cap {
+        return Err("Safety: the runner went above the cap of starts.".into());
+    }
+    Ok(())
+}
+
+/// A line about a seat, such as `s1 claude opus: ...`.
+fn is_event(line: &str) -> bool {
+    let is_seat = line.strip_prefix('s').is_some_and(|rest| {
+        rest.split_once(' ')
+            .is_some_and(|(number, _)| number.parse::<u16>().is_ok())
+    });
+    is_seat || line.contains(WAITS)
+}
+
+/// The error text of a program can hold a part of an answer. It stays in the raw output.
+fn public(line: &str) -> &str {
+    ["It reported: ", "Its last error line: ", "Codex reported: "]
+        .iter()
+        .filter_map(|mark| line.find(mark).map(|at| at + mark.len() - 1))
+        .min()
+        .map_or(line, |end| &line[..end])
+}
+
+/// The tokens and the price of a line such as `14 s, 120 tokens, $0.2500.`
+fn usage(line: &str) -> (u64, f64) {
+    let words: Vec<_> = line.split(' ').collect();
+    let tokens = words
+        .windows(2)
+        .find(|pair| pair[1].starts_with("tokens"))
+        .and_then(|pair| pair[0].parse().ok());
+    let price = words
+        .iter()
+        .find_map(|word| word.strip_prefix('$')?.trim_end_matches('.').parse().ok());
+    (tokens.unwrap_or(0), price.unwrap_or(0.0))
+}
+
+#[test]
+fn the_summary_reads_the_lines_of_the_runner() {
+    let saved = "s1 claude opus: Saved as e12. 14 s, 120 tokens, $0.2500.";
+    assert!(is_event(saved) && !is_event("s1: claude opus") && !is_event("sealed"));
+    assert_eq!(usage(saved), (120, 0.25));
+    assert_eq!(usage("codex default: 1050 tokens."), (1050, 0.0));
+    let failed = "s2 codex default: Try 1 of 3 failed. It gave no answer. It reported: A secret.";
+    assert_eq!(
+        public(failed),
+        "s2 codex default: Try 1 of 3 failed. It gave no answer. It reported:"
+    );
+    assert_eq!(public(saved), saved);
+}
