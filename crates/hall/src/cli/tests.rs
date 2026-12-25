@@ -89,10 +89,68 @@ fn default_open_width_is_five_and_seats_are_a_format_value() {
     let (result, _) = parse(&args, &mut io::empty(), false);
     assert!(matches!(
         result,
-        Ok(Some(Command::Open {
+        Ok(Action::Send(Command::Open {
             width: 5,
             seats: 2,
             ..
         }))
     ));
+}
+
+#[test]
+fn the_help_names_each_flag_that_the_parser_takes() {
+    for spec in SPECS {
+        let shown: BTreeSet<_> = spec
+            .form
+            .split(['[', ']', ' '])
+            .filter(|word| word.starts_with("--"))
+            .collect();
+        let taken: BTreeSet<_> = spec.flags.iter().map(|(flag, _)| *flag).collect();
+        assert_eq!(shown, taken, "{}", spec.word);
+    }
+}
+
+#[test]
+fn no_codex_keeps_the_seats_and_their_order() {
+    let args = [
+        "run",
+        "tabcd",
+        "--codex",
+        "default=2",
+        "--claude",
+        "opus=1",
+        "--codex",
+        "small=1",
+        "--claude",
+        "haiku=2",
+        "--no-codex",
+    ]
+    .map(OsString::from);
+    let models = |args: &[OsString]| match parse(args, &mut io::empty(), false).0 {
+        Ok(Action::Carry(options)) => options
+            .models
+            .into_iter()
+            .map(|(program, model, n)| format!("{} {model} {n}", program.name()))
+            .collect::<Vec<_>>(),
+        _ => panic!("The line has no models."),
+    };
+    assert_eq!(
+        models(&args[..10]),
+        [
+            "claude opus 1",
+            "claude haiku 2",
+            "codex default 2",
+            "codex small 1"
+        ]
+    );
+    assert_eq!(
+        models(&args),
+        [
+            "claude opus 1",
+            "claude haiku 2",
+            "claude opus 1",
+            "claude haiku 1",
+            "claude opus 1"
+        ]
+    );
 }

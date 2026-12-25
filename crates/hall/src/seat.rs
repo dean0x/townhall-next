@@ -94,6 +94,13 @@ impl Program {
         }
     }
 
+    pub fn vendor(self) -> &'static str {
+        match self {
+            Self::Claude => "Anthropic",
+            Self::Codex => "OpenAI",
+        }
+    }
+
     /// Look only in absolute folders. The folder of the talk becomes the work folder, so a
     /// relative one can name a program of that folder.
     pub fn find(self, path: Option<&OsStr>) -> Option<PathBuf> {
@@ -181,10 +188,16 @@ pub enum Form {
     Text,
 }
 
+/// A program that the hall found, with its environment.
+pub struct Tool {
+    pub program: Program,
+    pub path: PathBuf,
+    pub env: Vec<(&'static str, OsString)>,
+}
+
 pub struct Launch<'a> {
-    pub program: &'a Path,
+    pub tool: &'a Tool,
     pub args: Vec<OsString>,
-    pub env: &'a [(&'static str, OsString)],
     pub dir: &'a Path,
     pub card: String,
     pub time: Duration,
@@ -230,11 +243,11 @@ pub fn start(
     halt: Halt,
     done: impl FnOnce(Report) + Send + 'static,
 ) -> io::Result<()> {
-    let mut command = Command::new(launch.program);
+    let mut command = Command::new(&launch.tool.path);
     command
         .args(&launch.args)
         .env_clear()
-        .envs(launch.env.iter().map(|(name, value)| (name, value)))
+        .envs(launch.tool.env.iter().map(|(name, value)| (name, value)))
         .current_dir(launch.dir)
         .process_group(0)
         .stdin(Stdio::piped())

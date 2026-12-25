@@ -118,7 +118,7 @@ pub struct Opened {
 pub enum Answered {
     Opened(Opened),
     Act(Reply, Arc<Loaded>),
-    View(Output),
+    View(Box<Output>),
 }
 
 #[derive(Clone, Debug, Eq, Error, PartialEq)]
@@ -638,7 +638,7 @@ struct Work {
 
 enum Candidate {
     Act(Reply),
-    View(Output),
+    View(Box<Output>),
     Open {
         entry: EntryNo,
         families: Vec<(String, u16)>,
@@ -1225,7 +1225,7 @@ impl Session {
                 return Ok(work);
             }
         }
-        work.reply = Candidate::View(out);
+        work.reply = Candidate::View(Box::new(out));
         Ok(work)
     }
 }

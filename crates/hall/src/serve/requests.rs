@@ -190,12 +190,13 @@ impl Dispatch {
         #[cfg(debug_assertions)]
         super::probe::event("queued");
         let answer = answer.await.map_err(|_| writer::Error::Offline)?;
-        if matches!(answer, Err(writer::Error::NoTalk)) && matches!(who, Who::Code(..)) {
+        if matches!(answer, Err(writer::Error::NoTalk)) && matches!(who, Who::Code(..) | Who::Relay)
+        {
             return Err(Refused::Code);
         }
         match answer? {
             Answered::Opened(open) => Ok(opened(open)),
-            Answered::View(view) => output(view),
+            Answered::View(view) => output(*view),
             Answered::Act(Reply::Refused(Refusal::Code), _) => Err(Refused::Code),
             Answered::Act(reply, saved) => receipt(&saved, reply, who),
         }
@@ -279,22 +280,13 @@ impl Dispatch {
                     .split_once('-')
                     .and_then(|(id, _)| talk_id(id).ok())
                     .ok_or(Refused::Code)?;
-                let (answer, pass) = if matches!(source, Source::Relay) {
-                    let pass = body.trim() == "pass";
-                    (Answer::Relay(body), pass)
+                let (answer, who) = if matches!(source, Source::Relay) {
+                    (Answer::Relay(body), Who::Relay)
                 } else {
                     let pass = head == ["pass"];
-                    (Answer::Cli { head, body }, pass)
+                    (Answer::Cli { head, body }, Who::Code(code.clone(), pass))
                 };
-                (
-                    id,
-                    Call::Say {
-                        code: code.clone(),
-                        answer,
-                        door,
-                    },
-                    Who::Code(code, pass),
-                )
+                (id, Call::Say { code, answer, door }, who)
             }
             Command::Order {
                 talk,
@@ -361,13 +353,7 @@ impl Dispatch {
             Command::Run { talk, lead } => {
                 let talk = talk_id(&talk)?;
                 self.control(need, &talk, source, lead).await?;
-                return Ok(Response::text(
-                    2,
-                    format!(
-                        "Run is not yet possible in this version. Run hall due {}.",
-                        talk.as_str()
-                    ),
-                ));
+                return can_run(&self.active(talk).await?.saved);
             }
             Command::Due {
                 talk,
@@ -567,7 +553,48 @@ pub enum Who {
     Person,
     Seat(SeatId),
     Code(String, bool),
+    Relay,
     Control(Control),
+}
+
+/// The answer to a runner. It repeats no text and no score, because the runner prints it.
+fn relayed(reply: Reply) -> Response {
+    let (text, entry) = match reply {
+        Reply::Saved(id) => (format!("Saved as {id}."), Some(id)),
+        Reply::Late(id) => (format!("Saved late as {id}. It does not count."), Some(id)),
+        Reply::Refused(refusal) => (
+            refusal
+                .reason()
+                .unwrap_or_else(|| "Not saved. Get a new card.".into()),
+            None,
+        ),
+        _ => ("No new answer.".into(), None),
+    };
+    let mut response = Response::text(reply.exit(), text);
+    response.data = entry.map(|id| json!({"entry":id}));
+    response
+}
+
+/// The answer has data only if a runner has work to do.
+fn can_run(saved: &Loaded) -> Result<Response> {
+    let id = saved.talk.id().as_str();
+    let due = saved.talk.due(MAIN).ok_or(writer::Error::Damaged)?;
+    let roster = saved.talk.roster().ok_or(writer::Error::Damaged)?;
+    if saved.ended {
+        return Ok(Response::text(
+            3,
+            format!("{id} ended. Run hall result {id}."),
+        ));
+    }
+    if due.ruling && due.seats.is_empty() {
+        return Ok(Response::text(
+            0,
+            format!("{id} waits for a ruling. Run hall result {id}."),
+        ));
+    }
+    let mut response = Response::text(0, format!("{id} is open. Run hall due {id}."));
+    response.data = Some(json!({"seats":roster.seats.len()}));
+    Ok(response)
 }
 
 fn receipt(saved: &Loaded, reply: Reply, who: Who) -> Result<Response> {
@@ -579,6 +606,7 @@ fn receipt(saved: &Loaded, reply: Reply, who: Who) -> Result<Response> {
             Some(seat) => (Viewer::Seat(seat), pass),
             None => (Viewer::Person, false),
         },
+        Who::Relay => return Ok(relayed(reply)),
     };
     let word = match viewer {
         Viewer::Seat(seat) => Some(word(saved.talk.id(), Some(seat), &saved.key)),
@@ -638,8 +666,12 @@ fn output(view: view::Output) -> Result<Response> {
     response.data = if let Some(data) = view.data {
         Some(serde_json::to_value(data).map_err(|_| writer::Error::Damaged)?)
     } else {
-        view.page
-            .map(|page| json!({"pages":page.pages,"code":page.act_code}))
+        view.page.map(|page| match page.left {
+            Some(left) => {
+                json!({"pages":page.pages,"code":page.act_code,"left":left.as_secs()})
+            }
+            None => json!({"pages":page.pages,"code":page.act_code}),
+        })
     };
     Ok(response)
 }

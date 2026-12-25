@@ -347,7 +347,7 @@ fn a_talk_runs_from_open_to_the_ruling() {
             ],
             2
         )
-        .contains("not yet possible in this version")
+        .contains("The program claude is in no absolute folder of PATH.")
     );
     for word in words {
         assert!(run(&home, &["join", "--family", "red", word], 0).contains(word));

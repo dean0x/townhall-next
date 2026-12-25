@@ -45,25 +45,31 @@ pub fn greet(home: &Home) -> Result<Greeting, Error> {
     })
 }
 
+/// Send one command, but do not start the process. A person can have stopped it.
+pub fn call_open(home: &Home, request: Request) -> Response {
+    run(home, request, false, &mut |_| Ok(()))
+        .unwrap_or_else(|error| Response::text(5, error.to_string()))
+}
+
 /// Send one command. End the follow if the caller can not show a view.
 pub fn call(
     home: &Home,
     request: Request,
     mut follow: impl FnMut(&Response) -> io::Result<()>,
 ) -> Response {
-    match run(home, request, &mut follow) {
-        Ok(response) => response,
-        Err(error) => Response::text(5, error.to_string()),
-    }
+    let start = request.call.may_start();
+    run(home, request, start, &mut follow)
+        .unwrap_or_else(|error| Response::text(5, error.to_string()))
 }
 
 fn run(
     home: &Home,
     mut request: Request,
+    start: bool,
     follow: &mut impl FnMut(&Response) -> io::Result<()>,
 ) -> Result<Response, Error> {
     let runtime = runtime()?;
-    let Some(socket) = initial(home, request.call.may_start())? else {
+    let Some(socket) = initial(home, start)? else {
         let text = match &request.call {
             Command::ServeStop {} => NO_PROCESS_TO_STOP,
             call if call.is_read() => "Nothing shown. Run hall serve.",
@@ -104,6 +110,7 @@ fn run(
             home,
             bytes: &bytes,
             command: &request.call,
+            start,
         };
         match attempt.send(socket, FIRST, None, follow).await? {
             Some(response) => Ok(response),
@@ -137,6 +144,7 @@ struct Attempt<'a> {
     home: &'a Home,
     bytes: &'a [u8],
     command: &'a Command,
+    start: bool,
 }
 
 impl Attempt<'_> {
@@ -206,7 +214,7 @@ impl Attempt<'_> {
         let mut retry = Retry::new(Instant::now(), jitter(46));
         let end = retry.end;
         sleep(jitter(1001)).await;
-        let mut can_start = self.command.may_start();
+        let mut can_start = self.start;
         for _ in 0..MAX_TRIES {
             if Instant::now() >= end {
                 break;

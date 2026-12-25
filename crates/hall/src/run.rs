@@ -1,0 +1,884 @@
+//! Carry a talk to its end with agents. For each due seat, start a fresh agent, give it the
+//! card and send its last message as the answer.
+
+mod check;
+mod files;
+
+use std::fmt::Write;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::thread::{self, sleep};
+use std::time::{Duration, Instant};
+
+use hall_core::text::{AnswerError, escape};
+use serde::Deserialize;
+use serde_json::json;
+use tokio::signal::unix::{SignalKind, signal};
+
+use crate::cli::label;
+use crate::client;
+use crate::host::{Error, Home};
+use crate::seat::{self, Failure, Form, Halt, Launch, Program, Report, Tool};
+use crate::wire::{Command, Request, Response, Source};
+use files::{Count, Work, seat_lock, words};
+
+const ROUND: Duration = Duration::from_secs(1);
+// Far above the 74 hours of a talk. Most rounds take a second.
+const ROUNDS: usize = 5_000_000;
+const AGENT_TIME: Duration = Duration::from_secs(5 * 60);
+const PAUSES: [Duration; 2] = [Duration::from_secs(5), Duration::from_secs(20)];
+const TRIES: usize = 3;
+const MAX_STARTS: u64 = u16::MAX as u64;
+// An escape makes a sign at most six times longer, so the answer still fits on a line.
+const ANSWER_CAP: usize = 128 * 1024;
+// A program that the hall ended can hold the lock of its seat for a moment.
+const LOCK_MOMENT: Duration = Duration::from_secs(5);
+const END_TIME: Duration = Duration::from_secs(10);
+const LOST: &str = "Not known if saved. Run the same command again.";
+
+pub struct Options {
+    pub talk: String,
+    pub lead: Option<String>,
+    /// The models of the seats s1, s2 and so on. Each one has its number of seats.
+    pub models: Vec<(Program, String, u16)>,
+    pub dir: Option<String>,
+    pub width: u16,
+    pub retries: u16,
+    pub starts: Option<u16>,
+}
+
+/// Give the seats of Codex to the models of Claude Code, in turn from the first one.
+pub fn without_codex(models: Vec<(Program, String, u16)>) -> Option<Vec<(Program, String, u16)>> {
+    let (mut claude, codex): (Vec<_>, Vec<_>) = models
+        .into_iter()
+        .partition(|(program, ..)| *program == Program::Claude);
+    let names: Vec<_> = claude.iter().map(|(_, name, _)| name.clone()).collect();
+    if names.is_empty() {
+        return None;
+    }
+    let moved = codex.iter().map(|(.., n)| usize::from(*n)).sum();
+    let moved = names.into_iter().cycle().take(moved);
+    claude.extend(moved.map(|name| (Program::Claude, name, 1)));
+    Some(claude)
+}
+
+struct Model {
+    tool: Rc<Tool>,
+    name: String,
+}
+
+impl Model {
+    fn label(&self) -> String {
+        format!("{} {}", self.tool.program.name(), self.name)
+    }
+
+    fn family(&self) -> String {
+        let sign = |c: char| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        };
+        let name = format!("{}-{}", self.tool.program.name(), self.name);
+        let name: String = name.chars().take(64).map(sign).collect();
+        name.trim_end_matches('-').to_owned()
+    }
+}
+
+#[derive(Default)]
+struct Total {
+    tokens: Option<u64>,
+    price: Option<f64>,
+}
+
+impl Total {
+    fn add(&mut self, report: &Report) {
+        if let Some(n) = report.tokens {
+            self.tokens = Some(self.tokens.unwrap_or(0).saturating_add(n));
+        }
+        if let Some(price) = report.price {
+            self.price = Some(self.price.unwrap_or(0.0) + price);
+        }
+    }
+
+    fn text(&self) -> String {
+        let mut text = self
+            .tokens
+            .map_or_else(|| "no tokens reported".into(), |n| format!("{n} tokens"));
+        if let Some(price) = self.price {
+            text.push_str(&format!(", ${price:.4}"));
+        }
+        text
+    }
+}
+
+/// The run, the step and the lap that an answer belongs to.
+type Act = (u32, u16, u16);
+
+struct Running {
+    act: Act,
+    code: String,
+    halt: Halt,
+}
+
+#[derive(Default)]
+struct Seat {
+    name: String,
+    word: String,
+    model: usize,
+    act: Act,
+    tries: u16,
+    /// The number of failed programs for this act.
+    failed: usize,
+    after: Option<Instant>,
+    /// The reason of the last refusal, for the next card of this act.
+    reason: Option<String>,
+    /// The seat gets no more start for this act.
+    silent: bool,
+    /// The seat gets no more start from this runner.
+    barred: bool,
+    running: Option<Running>,
+    ended: Option<Instant>,
+    waits: bool,
+}
+
+#[derive(Deserialize)]
+struct Due {
+    run: u32,
+    step: u16,
+    lap: u16,
+    seats: Vec<usize>,
+    holding: Vec<usize>,
+    ruling: bool,
+    next: String,
+}
+
+#[derive(Deserialize)]
+struct Card {
+    code: Option<String>,
+    left: u64,
+}
+
+enum Event {
+    Ended(usize, Report),
+    Stop,
+}
+
+struct Runner<'a> {
+    home: &'a Home,
+    talk: String,
+    models: Vec<Model>,
+    totals: Vec<Total>,
+    seats: Vec<Seat>,
+    work: Work,
+    count: Count,
+    used: u64,
+    cap: u64,
+    /// The number of seats of the talk.
+    all: usize,
+    width: usize,
+    retries: u16,
+    stop: Arc<AtomicBool>,
+    /// The number of test agents that a stop ended.
+    ended: usize,
+    send: Sender<Event>,
+    receive: Receiver<Event>,
+    show: &'a mut dyn FnMut(&str),
+}
+
+/// An error is the last response of the runner.
+type Step<T> = Result<T, Response>;
+
+pub fn run(home: &Home, door: Source, options: Options, show: &mut dyn FnMut(&str)) -> Response {
+    let mut runner = match prepare(home, door, options, show) {
+        Ok(runner) => runner,
+        Err(response) => return response,
+    };
+    let result = runner.carry();
+    // No agent goes on after this, for each reason of the end.
+    let ended = runner.end_agents() + runner.ended;
+    let mut response = match result {
+        _ if runner.is_stopped() => {
+            let agents = if ended == 1 { "agent" } else { "agents" };
+            Response::text(
+                1,
+                format!(
+                    "Stopped. {ended} {agents} ended. Nothing saved is lost. Run the same command again."
+                ),
+            )
+        }
+        Ok(response) | Err(response) => response,
+    };
+    runner.show_totals();
+    response.data = Some(runner.data());
+    response
+}
+
+fn offline(error: Error) -> Response {
+    Response::text(5, error.to_string())
+}
+
+/// Check all that can refuse the run. No program starts here.
+fn prepare<'a>(
+    home: &'a Home,
+    door: Source,
+    options: Options,
+    show: &'a mut dyn FnMut(&str),
+) -> Step<Runner<'a>> {
+    let talk = options.talk;
+    let call = Command::Run {
+        talk: talk.clone(),
+        lead: options.lead,
+    };
+    let permit = client::call(home, Request { door, call }, |_| Ok(()));
+    // An error, an ended talk and a ruling that waits have no data.
+    let all = permit
+        .data
+        .as_ref()
+        .and_then(|data| usize::try_from(data["seats"].as_u64()?).ok());
+    let Some(all) = all.filter(|_| permit.exit == 0) else {
+        return Err(permit);
+    };
+    let asked: usize = options.models.iter().map(|(.., n)| usize::from(*n)).sum();
+    if asked > all {
+        return Err(Response::text(
+            2,
+            format!(
+                "You gave models for {asked} seats, but {talk} has {all} seats. Give models for at most {all} seats."
+            ),
+        ));
+    }
+    let words = words(home, &talk, all)
+        .map_err(offline)?
+        .ok_or_else(|| words_damaged(&talk))?;
+    let work = match &options.dir {
+        Some(dir) => Work::given(home, dir).map_err(|error| {
+            Response::text(2, format!("{error} Run the command with another folder."))
+        })?,
+        None => Work::empty(home).map_err(offline)?,
+    };
+
+    let mut tools: Vec<Rc<Tool>> = Vec::new();
+    let mut models: Vec<Model> = Vec::new();
+    let mut words = words.into_iter().enumerate();
+    let mut seats = Vec::new();
+    for (program, name, n) in options.models {
+        let tool = match tools.iter().find(|tool| tool.program == program) {
+            Some(tool) => tool.clone(),
+            None => {
+                let tool = Rc::new(find(program)?);
+                tools.push(tool.clone());
+                tool
+            }
+        };
+        let known = models
+            .iter()
+            .position(|model| model.tool.program == program && model.name == name);
+        let model = known.unwrap_or(models.len());
+        if known.is_none() {
+            models.push(Model { tool, name });
+        }
+        seats.extend(words.by_ref().take(n.into()).map(|(i, word)| Seat {
+            name: format!("s{}", i + 1),
+            word,
+            model,
+            ..Seat::default()
+        }));
+    }
+    let count = Count::open(home, &talk).map_err(offline)?;
+    let used = count.read().map_err(offline)?;
+    let (send, receive) = mpsc::channel();
+    Ok(Runner {
+        home,
+        talk,
+        totals: models.iter().map(|_| Total::default()).collect(),
+        models,
+        seats,
+        work,
+        count,
+        used,
+        cap: options.starts.map_or(12 * all as u64, u64::from),
+        all,
+        width: options.width.into(),
+        retries: options.retries,
+        stop: Arc::default(),
+        ended: 0,
+        send,
+        receive,
+        show,
+    })
+}
+
+fn find(program: Program) -> Step<Tool> {
+    let get = |name: &str| std::env::var_os(name);
+    let path = program.find(get("PATH").as_deref()).ok_or_else(|| {
+        let name = program.name();
+        Response::text(
+            2,
+            format!(
+                "The program {name} is in no absolute folder of PATH. Install it, or leave out --{name}."
+            ),
+        )
+    })?;
+    Ok(Tool {
+        program,
+        path,
+        env: program.environment(get),
+    })
+}
+
+fn words_damaged(talk: &str) -> Response {
+    Response::text(
+        5,
+        format!(
+            "The words file of {talk} is absent or damaged. Run hall serve --stop. Then run the same command again. The hall then writes the file again."
+        ),
+    )
+}
+
+/// The limit of one agent.
+fn agent_time() -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(time) = test_time("HALL_TEST_AGENT_MS") {
+        return time;
+    }
+    AGENT_TIME
+}
+
+/// The pause after a failed program.
+fn pause(failed: usize) -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(time) = test_time("HALL_TEST_PAUSE_MS") {
+        return time;
+    }
+    PAUSES[failed.min(PAUSES.len() - 1)]
+}
+
+#[cfg(debug_assertions)]
+fn test_time(name: &str) -> Option<Duration> {
+    let time = std::env::var(name).ok()?.parse().ok()?;
+    Some(Duration::from_millis(time))
+}
+
+impl Runner<'_> {
+    fn is_stopped(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
+    }
+
+    /// The text does not go out, because `run` sees the stop too.
+    fn go_on(&self) -> Step<()> {
+        if self.is_stopped() {
+            return Err(Response::text(1, "Stopped."));
+        }
+        Ok(())
+    }
+
+    fn carry(&mut self) -> Step<Response> {
+        watch_signals(self.stop.clone(), self.send.clone()).map_err(|_| {
+            Response::text(5, "The hall could not watch for a stop. No agent started.")
+        })?;
+        self.show_plan();
+        self.check_codex()?;
+        self.join()?;
+        for _ in 0..ROUNDS {
+            self.go_on()?;
+            let due = self.due()?;
+            // A result exists, or a ruling waits. An agent can not add to it.
+            if due.next == format!("hall result {}", self.talk) {
+                let state = if due.ruling {
+                    "waits for a ruling"
+                } else {
+                    "ended"
+                };
+                return Ok(Response::text(
+                    0,
+                    format!("{0} {state}. Run hall result {0}.", self.talk),
+                ));
+            }
+            self.turn((due.run, due.step, due.lap));
+            let at_cap = !self.start_due(&due)?;
+            if at_cap && self.seats.iter().all(|seat| seat.running.is_none()) {
+                return Err(self.at_cap());
+            }
+            self.wait()?;
+        }
+        Err(Response::text(
+            1,
+            "The runner reached its limit of rounds. Run the same command again.",
+        ))
+    }
+
+    fn show_plan(&mut self) {
+        let mut text = format!(
+            "Talk {}, {} seats.\nStarts: at most {}, {} used.\n",
+            self.talk, self.all, self.cap, self.used
+        );
+        for seat in &self.seats {
+            let model = self.models[seat.model].label();
+            text.push_str(&format!("{}: {model}\n", seat.name));
+        }
+        let rest: Vec<_> = (self.seats.len() + 1..=self.all)
+            .map(|n| format!("s{n}"))
+            .collect();
+        if !rest.is_empty() {
+            text.push_str(&format!(
+                "This runner does not carry {}.\n",
+                rest.join(", ")
+            ));
+        }
+        let has = |program| {
+            self.models
+                .iter()
+                .any(|model| model.tool.program == program)
+        };
+        let vendors: Vec<_> = [Program::Claude, Program::Codex]
+            .into_iter()
+            .filter(|&program| has(program))
+            .map(Program::vendor)
+            .collect();
+        text.push_str(&format!(
+            "The text of this talk goes to: {}.\n",
+            vendors.join(", ")
+        ));
+        if self.work.is_given() {
+            let path = escape(&self.work.path.to_string_lossy());
+            text.push_str(&format!("Folder that the agents can read: {path}"));
+        } else {
+            text.push_str("The agents get no folder.");
+        }
+        if has(Program::Codex) {
+            text.push_str(
+                "\nA Codex agent can read files outside this folder. What it reads can go to OpenAI and to the other agents.\nYour private AGENTS.md reaches it.\nTo run without Codex, add --no-codex to the same command.",
+            );
+        }
+        (self.show)(&text);
+    }
+
+    /// Send one call. After lost contact send the same bytes again, but not without end.
+    fn reach(&self, call: impl Fn() -> Command) -> Step<Response> {
+        let mut tries = 1;
+        loop {
+            let request = Request {
+                door: Source::Relay,
+                call: call(),
+            };
+            let reply = client::call_open(self.home, request);
+            if reply.exit != 5 || tries == TRIES {
+                return Ok(reply);
+            }
+            tries += 1;
+            self.go_on()?;
+            sleep(ROUND);
+        }
+    }
+
+    fn join(&mut self) -> Step<()> {
+        for seat in &self.seats {
+            self.go_on()?;
+            let family = self.models[seat.model].family();
+            let reply = self.reach(|| Command::Join {
+                word: seat.word.clone(),
+                family: Some(family.clone()),
+            })?;
+            match reply.exit {
+                // The first round finds a talk that ended.
+                0 | 3 | 6 => (),
+                2 => return Err(words_damaged(&self.talk)),
+                _ => return Err(reply),
+            }
+        }
+        Ok(())
+    }
+
+    fn due(&self) -> Step<Due> {
+        let reply = self.reach(|| Command::Due {
+            talk: self.talk.clone(),
+            json: true,
+            words: false,
+            lead: None,
+        })?;
+        if reply.exit != 0 {
+            return Err(reply);
+        }
+        parse(reply)
+    }
+
+    /// Begin a new act for each seat if the talk went on. An answer for an old one can not count.
+    fn turn(&mut self, act: Act) {
+        for seat in self.seats.iter_mut().filter(|seat| seat.act != act) {
+            if let Some(running) = &seat.running {
+                running.halt.one.store(true, Ordering::Relaxed);
+            }
+            seat.act = act;
+            seat.tries = 0;
+            seat.failed = 0;
+            seat.after = None;
+            seat.reason = None;
+            seat.silent = false;
+        }
+    }
+
+    /// Start agents for due seats. Return false if the cap stopped one of them.
+    fn start_due(&mut self, due: &Due) -> Step<bool> {
+        let mut order: Vec<_> = due
+            .seats
+            .iter()
+            .filter_map(|n| n.checked_sub(1))
+            .filter(|&i| i < self.seats.len())
+            .map(|i| (!due.holding.contains(&(i + 1)), i))
+            .collect();
+        order.sort_unstable();
+        for (_, i) in order {
+            let running = self.seats.iter().filter(|seat| seat.running.is_some());
+            if running.count() >= self.width {
+                break;
+            }
+            let seat = &self.seats[i];
+            let waits = seat.after.is_some_and(|after| Instant::now() < after);
+            if seat.silent || seat.barred || seat.running.is_some() || waits {
+                continue;
+            }
+            self.go_on()?;
+            if !self.start(i)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Start the agent of one seat, if the seat is free and has something to do.
+    fn start(&mut self, i: usize) -> Step<bool> {
+        let name = self.seats[i].name.clone();
+        let Some(lock) = seat_lock(self.home, &self.talk, &name).map_err(offline)? else {
+            let seat = &mut self.seats[i];
+            let own = seat.ended.is_some_and(|end| end.elapsed() < LOCK_MOMENT);
+            if !own && !seat.waits {
+                seat.waits = true;
+                (self.show)(&format!(
+                    "An agent of the earlier runner still works on {name}."
+                ));
+            }
+            return Ok(true);
+        };
+        // The card comes after the lock, so it shows what an earlier agent of the seat did.
+        let word = self.seats[i].word.clone();
+        let reply = self.reach(|| Command::Next {
+            word: word.clone(),
+            wait: false,
+        })?;
+        match reply.exit {
+            0 if reply.data.is_some() => (),
+            0 | 3 | 4 | 6 => return Ok(true),
+            2 => return Err(words_damaged(&self.talk)),
+            _ => return Err(reply),
+        }
+        let mut text = reply.text.clone();
+        let card: Card = parse(reply)?;
+        let (Some(code), 1..) = (card.code, card.left) else {
+            return Ok(true);
+        };
+        if !self.count_start()? {
+            return Ok(false);
+        }
+        let seat = &mut self.seats[i];
+        if let Some(reason) = &seat.reason {
+            write!(
+                text,
+                "\nThe last answer of this seat was refused.\n{reason}\nWrite a new answer in the answer form.\n"
+            )
+            .map_err(|_| Response::text(1, "The hall could not write a card."))?;
+        }
+        let Model { tool, name } = &self.models[seat.model];
+        let launch = Launch {
+            tool,
+            args: tool
+                .program
+                .args(name, &self.work.path, self.work.is_given()),
+            dir: &self.work.path,
+            card: text,
+            time: agent_time().min(Duration::from_secs(card.left)),
+            form: Form::Agent(tool.program),
+        };
+        let halt = Halt {
+            all: self.stop.clone(),
+            ..Halt::default()
+        };
+        let send = self.send.clone();
+        let started = seat::start(launch, Some(lock), halt.clone(), move |report| {
+            // After the end of the runner nobody waits for the report.
+            drop(send.send(Event::Ended(i, report)));
+        });
+        if started.is_ok() {
+            seat.running = Some(Running {
+                act: seat.act,
+                code,
+                halt,
+            });
+        } else {
+            self.fail(i, "The program did not start.", true);
+        }
+        Ok(true)
+    }
+
+    /// Save one more start before it happens. Return false at the cap.
+    fn count_start(&mut self) -> Step<bool> {
+        self.go_on()?;
+        let used = self.count.add(self.cap).map_err(offline)?;
+        self.used = match used {
+            Some(used) => used,
+            None => self.count.read().map_err(offline)?,
+        };
+        Ok(used.is_some())
+    }
+
+    fn at_cap(&self) -> Response {
+        let more = self.cap.max(self.used) + 3 * self.all as u64;
+        Response::text(
+            1,
+            format!(
+                "The runner reached its cap of starts ({}). Run the same command with --starts {}.",
+                self.cap,
+                more.min(MAX_STARTS)
+            ),
+        )
+    }
+
+    /// Start one program and wait for its end. Nothing if it did not start.
+    fn once(&mut self, launch: Launch<'_>) -> Step<Option<Report>> {
+        let limit = launch.time + END_TIME;
+        let is_agent = matches!(launch.form, Form::Agent(_));
+        let halt = Halt {
+            all: self.stop.clone(),
+            ..Halt::default()
+        };
+        let (send, receive) = mpsc::channel();
+        let started = seat::start(launch, None, halt, move |report| {
+            drop(send.send(report));
+        });
+        let report = started.ok().and_then(|()| receive.recv_timeout(limit).ok());
+        if self.is_stopped() && is_agent && report.is_some() {
+            self.ended += 1;
+        }
+        self.go_on()?;
+        Ok(report)
+    }
+
+    fn wait(&mut self) -> Step<()> {
+        match self.receive.recv_timeout(ROUND) {
+            Ok(event) => self.handle(event)?,
+            Err(RecvTimeoutError::Timeout) => return Ok(()),
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err(Response::text(1, "The runner lost its agents."));
+            }
+        }
+        // Each seat has at most one event, and there is one for a stop.
+        for _ in 0..=self.seats.len() {
+            let Ok(event) = self.receive.try_recv() else {
+                break;
+            };
+            self.handle(event)?;
+        }
+        Ok(())
+    }
+
+    fn handle(&mut self, event: Event) -> Step<()> {
+        let Event::Ended(i, report) = event else {
+            self.stop.store(true, Ordering::Relaxed);
+            return self.go_on();
+        };
+        let seat = &mut self.seats[i];
+        let Some(running) = seat.running.take() else {
+            return Ok(());
+        };
+        seat.ended = Some(Instant::now());
+        self.totals[seat.model].add(&report);
+        if running.act != seat.act {
+            return Ok(());
+        }
+        let time = report.time.as_secs();
+        match &report.result {
+            Ok(answer) if answer.len() > ANSWER_CAP => {
+                self.refuse(i, AnswerError::TooLong.to_string());
+            }
+            Ok(answer) => return self.say(i, &running.code, answer, &report),
+            Err(Failure::Halted) => (),
+            Err(Failure::Time) => {
+                self.fail(
+                    i,
+                    &format!("It reached its time limit after {time} s."),
+                    false,
+                );
+            }
+            Err(Failure::Empty) => self.fail(i, "It gave no answer.", false),
+            Err(Failure::Size) => self.fail(i, "Its output was too long.", true),
+            Err(Failure::Program(reason)) => self.fail(i, reason, true),
+            Err(Failure::Event(kind)) => {
+                self.seats[i].barred = true;
+                self.line(
+                    i,
+                    &format!(
+                        "The hall ended this agent, because it reported{}. The hall does not permit that. This seat gets no more start in this run.",
+                        label(kind)
+                    ),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn say(&mut self, i: usize, code: &str, answer: &str, report: &Report) -> Step<()> {
+        let reply = self.reach(|| Command::Say {
+            code: code.to_owned(),
+            head: Vec::new(),
+            body: answer.to_owned(),
+        })?;
+        match reply.exit {
+            0 => {
+                self.seats[i].silent = true;
+                let entry = reply
+                    .data
+                    .and_then(|data| data["entry"].as_u64())
+                    .map(|entry| format!(" as e{entry}"))
+                    .unwrap_or_default();
+                let mut used = Total::default();
+                used.add(report);
+                let time = report.time.as_secs();
+                self.line(i, &format!("Saved{entry}. {time} s, {}.", used.text()));
+            }
+            2 => self.refuse(i, reply.text),
+            3 | 6 => {
+                self.seats[i].silent = true;
+                self.line(i, "The step closed before this answer. It does not count.");
+            }
+            4 => self.line(
+                i,
+                "An order came before this answer. The seat gets a new card.",
+            ),
+            _ => return Err(Response::text(5, LOST)),
+        }
+        Ok(())
+    }
+
+    fn refuse(&mut self, i: usize, reason: String) {
+        self.fail(i, &format!("The hall refused the answer. {reason}"), false);
+        self.seats[i].reason = Some(reason);
+    }
+
+    fn fail(&mut self, i: usize, reason: &str, program: bool) {
+        let most = self.retries + 1;
+        let seat = &mut self.seats[i];
+        seat.tries += 1;
+        if program {
+            seat.after = Some(Instant::now() + pause(seat.failed));
+            seat.failed += 1;
+        }
+        seat.silent = seat.tries >= most;
+        let (tries, silent) = (seat.tries, seat.silent);
+        self.line(i, &format!("Try {tries} of {most} failed. {reason}"));
+        if silent {
+            self.line(i, "This seat gives no answer in this step.");
+        }
+    }
+
+    fn line(&mut self, i: usize, text: &str) {
+        let seat = &self.seats[i];
+        let model = self.models[seat.model].label();
+        (self.show)(&format!("{} {model}: {text}", seat.name));
+    }
+
+    /// End all agents of this runner and wait until they are gone. Return their number.
+    fn end_agents(&mut self) -> usize {
+        let mut running = 0;
+        for seat in &self.seats {
+            if let Some(agent) = &seat.running {
+                agent.halt.one.store(true, Ordering::Relaxed);
+                running += 1;
+            }
+        }
+        let end = Instant::now() + END_TIME;
+        let mut left = running;
+        while left > 0 {
+            let time = end.saturating_duration_since(Instant::now());
+            match self.receive.recv_timeout(time) {
+                Ok(Event::Ended(i, report)) => {
+                    self.totals[self.seats[i].model].add(&report);
+                    self.seats[i].running = None;
+                    left -= 1;
+                }
+                Ok(Event::Stop) => (),
+                Err(_) => break,
+            }
+        }
+        running
+    }
+
+    fn show_totals(&mut self) {
+        let mut text = format!("Starts: {} of {}.", self.used, self.cap);
+        for (model, total) in self.models.iter().zip(&self.totals) {
+            text.push_str(&format!("\n{}: {}.", model.label(), total.text()));
+        }
+        (self.show)(&text);
+    }
+
+    fn data(&self) -> serde_json::Value {
+        let models: Vec<_> = self
+            .models
+            .iter()
+            .zip(&self.totals)
+            .map(|(model, total)| {
+                json!({
+                    "program": model.tool.program.name(),
+                    "model": model.name,
+                    "tokens": total.tokens,
+                    "price": total.price,
+                })
+            })
+            .collect();
+        json!({"talk":self.talk,"starts":self.used,"cap":self.cap,"models":models})
+    }
+}
+
+fn parse<T: serde::de::DeserializeOwned>(reply: Response) -> Step<T> {
+    reply
+        .data
+        .and_then(|data| serde_json::from_value(data).ok())
+        .ok_or_else(|| Response::text(5, crate::wire::INCOMPATIBLE))
+}
+
+/// Watch for Ctrl-C, a closed window and an end from outside.
+fn watch_signals(stop: Arc<AtomicBool>, send: Sender<Event>) -> std::io::Result<()> {
+    let (ready, is_ready) = mpsc::channel();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    thread::Builder::new().spawn(move || {
+        runtime.block_on(async {
+            let signals = (|| {
+                std::io::Result::Ok((
+                    signal(SignalKind::interrupt())?,
+                    signal(SignalKind::hangup())?,
+                    signal(SignalKind::terminate())?,
+                ))
+            })();
+            let (mut interrupt, mut hangup, mut terminate) = match signals {
+                Ok(signals) => signals,
+                Err(error) => return drop(ready.send(Err(error))),
+            };
+            drop(ready.send(Ok(())));
+            tokio::select! {
+                _ = interrupt.recv() => (),
+                _ = hangup.recv() => (),
+                _ = terminate.recv() => (),
+            }
+            // The event comes first, so no ended agent is counted before it.
+            drop(send.send(Event::Stop));
+            stop.store(true, Ordering::Relaxed);
+        });
+    })?;
+    is_ready
+        .recv()
+        .unwrap_or_else(|_| Err(std::io::ErrorKind::Other.into()))
+}

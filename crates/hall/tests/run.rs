@@ -1,0 +1,866 @@
+//! The runner with a stand-in for claude and codex. No real agent program starts here.
+#![cfg(test)]
+
+mod support;
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::os::unix::fs::symlink;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::time::Duration;
+
+use rustix::process::{Pid, Signal, getpgid, kill_process, kill_process_group, test_kill_process};
+use serde_json::{Value, json};
+use support::{Home, Process, text, wait_until};
+
+const QUESTION: &str = "Where is the key? --model evil $(touch marker) `id`";
+const SEAT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/seat.sh");
+
+/// One open talk, a process and a folder with the stand-ins.
+struct Play {
+    home: Home,
+    _server: Process,
+    dir: PathBuf,
+    talk: String,
+    lead: String,
+    words: Vec<String>,
+}
+
+impl Play {
+    fn new(seats: u16) -> Self {
+        let home = Home::new();
+        let server = home.serve();
+        let dir = fs::canonicalize(home.path.parent().unwrap()).unwrap();
+        for folder in ["bin", "stub", "tmp"] {
+            support::make_dir(&dir.join(folder), 0o700);
+        }
+        for name in ["claude", "codex"] {
+            symlink(SEAT, dir.join("bin").join(name)).unwrap();
+        }
+        let seats = seats.to_string();
+        let opened = home.run(&[
+            "open",
+            "decision",
+            QUESTION,
+            "--seats",
+            &seats,
+            "--option",
+            "In the box.",
+            "--option",
+            "On the hook.",
+            "--json",
+        ]);
+        let opened: Value = serde_json::from_slice(&opened.stdout).unwrap();
+        let data = &opened["data"];
+        let string = |value: &Value| value.as_str().unwrap().to_owned();
+        let play = Self {
+            talk: string(&data["talk"]),
+            lead: string(&data["lead"]),
+            words: data["seats"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|seat| string(&seat["word"]))
+                .collect(),
+            home,
+            _server: server,
+            dir,
+        };
+        play.version("codex-cli 0.178.0");
+        play
+    }
+
+    fn version(&self, text: &str) {
+        fs::write(self.stub("version"), format!("{text}\n")).unwrap();
+    }
+
+    fn stub(&self, name: &str) -> PathBuf {
+        self.dir.join("stub").join(name)
+    }
+
+    /// Set how the stand-in works for one start (s1.2), one seat (s1) or all seats (all).
+    fn mode(&self, name: &str, mode: &str) {
+        fs::write(self.stub(name), format!("{mode}\n")).unwrap();
+    }
+
+    fn go(&self) {
+        fs::write(self.stub("go"), "").unwrap();
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let bin = self.dir.join("bin");
+        let mut command = self
+            .home
+            .command(&["run", &self.talk, "--lead", &self.lead]);
+        command
+            .args(args)
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env("TMPDIR", self.dir.join("tmp"))
+            .env("HALL_TEST_PAUSE_MS", "1");
+        command
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        support::output(&mut self.command(args))
+    }
+
+    fn start(&self, args: &[&str]) -> Runner {
+        Runner::new(&mut self.command(args), &self.dir)
+    }
+
+    /// The files of start `n`.
+    fn started(&self, n: usize, file: &str) -> String {
+        let path = self.stub(&format!("start-{n}")).join(file);
+        fs::read_to_string(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
+    }
+
+    fn starts(&self) -> usize {
+        (1..)
+            .take_while(|n| self.stub(&format!("start-{n}")).exists())
+            .count()
+    }
+
+    /// Wait until this many agents hold.
+    fn ready(&self, n: usize) {
+        let ready = || (1..=n).all(|n| self.stub(&format!("start-{n}")).join("ready").exists());
+        assert!(wait_until(ready), "{} of {n} agents hold.", self.starts());
+    }
+
+    fn pid(&self, n: usize, file: &str) -> Pid {
+        Pid::from_raw(self.started(n, file).trim().parse().unwrap()).unwrap()
+    }
+}
+
+impl Drop for Play {
+    fn drop(&mut self) {
+        // A failed test must leave no stand-in. Each one leads its own group.
+        for n in 1..=self.starts() {
+            if let Ok(pid) = fs::read_to_string(self.stub(&format!("start-{n}/pid")))
+                && let Some(pid) = pid.trim().parse().ok().and_then(Pid::from_raw)
+                && getpgid(Some(pid)).ok() == Some(pid)
+            {
+                let _ = kill_process_group(pid, Signal::KILL);
+            }
+        }
+    }
+}
+
+/// A runner in the background. Its output goes to files that the test can read at each time.
+struct Runner {
+    process: Process,
+    out: PathBuf,
+}
+
+impl Runner {
+    fn new(command: &mut Command, dir: &Path) -> Self {
+        let out = (1..)
+            .map(|n| dir.join(format!("out-{n}")))
+            .find(|path| !path.exists())
+            .unwrap();
+        let file = fs::File::create(&out).unwrap();
+        let child: Child = command
+            .stdin(Stdio::null())
+            .stdout(file.try_clone().unwrap())
+            .stderr(file)
+            .spawn()
+            .unwrap();
+        Self {
+            process: Process(child),
+            out,
+        }
+    }
+
+    fn text(&self) -> String {
+        fs::read_to_string(&self.out).unwrap()
+    }
+
+    fn says(&self, line: &str) {
+        let said = wait_until(|| self.text().contains(line));
+        assert!(said, "No line: {line}\n{}", self.text());
+    }
+
+    fn signal(&self, signal: Signal) {
+        kill_process(Pid::from_child(&self.process.0), signal).unwrap();
+    }
+
+    fn end(mut self) -> (Option<i32>, String) {
+        let status = self.process.wait();
+        (status.code(), self.text())
+    }
+
+    fn stop(self) -> String {
+        self.signal(Signal::TERM);
+        let (exit, text) = self.end();
+        assert_eq!(exit, Some(1), "{text}");
+        text
+    }
+}
+
+fn is_gone(pid: Pid) -> bool {
+    wait_until(|| test_kill_process(pid).is_err())
+}
+
+fn exit(out: &Output, exit: i32) -> &str {
+    assert_eq!(out.status.code(), Some(exit), "{out:?}");
+    text(if exit == 0 { &out.stdout } else { &out.stderr })
+}
+
+const CLAUDE: [&str; 13] = [
+    "claude",
+    "-p",
+    "--restricted",
+    "--strict-mcp-config",
+    "--permission-mode",
+    "dontAsk",
+    "--no-session-persistence",
+    "--tools",
+    "Read,Grep,Glob",
+    "--model",
+    "opus",
+    "--output-format",
+    "json",
+];
+const CODEX: [&str; 37] = [
+    "codex",
+    "exec",
+    "-c",
+    "web_search=\"disabled\"",
+    "-c",
+    "agents.enabled=false",
+    "-c",
+    "project_doc_max_bytes=0",
+    "-c",
+    "allow_login_shell=false",
+    "-c",
+    "shell_environment_policy.inherit=\"core\"",
+    "-c",
+    "shell_environment_policy.ignore_default_excludes=false",
+    "--disable",
+    "apps",
+    "--disable",
+    "plugins",
+    "--disable",
+    "multi_agent",
+    "--disable",
+    "image_generation",
+    "--disable",
+    "browser_use",
+    "--disable",
+    "computer_use",
+    "--disable",
+    "hooks",
+    "-s",
+    "read-only",
+    "--ephemeral",
+    "--ignore-user-config",
+    "--skip-git-repo-check",
+    "--json",
+    "-o",
+    "/dev/null",
+    "-C",
+];
+
+#[test]
+fn a_talk_with_both_programs_runs_to_its_result() {
+    let play = Play::new(3);
+    let work = play.dir.join("-a b");
+    support::make_dir(&work, 0o700);
+    // A program of the work folder must never start.
+    for name in ["claude", "codex"] {
+        symlink("/usr/bin/false", work.join(name)).unwrap();
+    }
+    let mut command = play.command(&[
+        "--codex",
+        "default=1",
+        "--claude",
+        "opus=2",
+        "--dir",
+        "-a b",
+    ]);
+    command.current_dir(&play.dir).env(
+        "PATH",
+        format!(":-a b:{}:/usr/bin:/bin", play.dir.join("bin").display()),
+    );
+    let shared = ["USER", "LOGNAME", "SHELL", "LANG", "LC_ALL"];
+    let claude = ["CLAUDE_CONFIG_DIR", "ANTHROPIC_API_KEY"];
+    let codex = ["CODEX_HOME", "OPENAI_API_KEY"];
+    let secret = "Marker of a private value";
+    for name in shared.iter().chain(&claude).chain(&codex).chain(&[
+        "CLAUDECODE",
+        "AI_AGENT",
+        "CODEX_THREAD_ID",
+        "GITHUB_TOKEN",
+        "HALL_MARK",
+        "OTHER_API_KEY",
+    ]) {
+        command.env(name, secret);
+    }
+    let runner = Runner::new(&mut command, &play.dir);
+    let (code, shown) = runner.end();
+    assert_eq!(code, Some(0), "{shown}");
+
+    let talk = &play.talk;
+    let folder = work.to_str().unwrap();
+    let screen = format!(
+        "Talk {talk}, 3 seats.
+Starts: at most 36, 0 used.
+s1: claude opus
+s2: claude opus
+s3: codex default
+The text of this talk goes to: Anthropic, OpenAI.
+Folder that the agents can read: {folder}
+A Codex agent can read files outside this folder. What it reads can go to OpenAI and to the other agents.
+Your private AGENTS.md reaches it.
+To run without Codex, add --no-codex to the same command.
+"
+    );
+    assert!(shown.starts_with(&screen), "{shown}");
+    let starts = play.starts();
+    let per_seat = starts as u64 / 3;
+    assert_eq!(starts % 3, 0, "{shown}");
+    let end = format!(
+        "Starts: {starts} of 36.
+claude opus: {} tokens, ${:.4}.
+codex default: {} tokens.
+{talk} ended. Run hall result {talk}.
+",
+        2 * per_seat * 120,
+        2.0 * per_seat as f64 * 0.25,
+        per_seat * 1050,
+    );
+    assert!(shown.ends_with(&end), "{shown}");
+    let answers: Vec<_> = shown
+        .lines()
+        .filter(|line| line.contains(": Saved as e"))
+        .collect();
+    assert_eq!(answers.len(), starts, "{shown}");
+    assert!(
+        answers
+            .iter()
+            .any(|line| line.starts_with("s1 claude opus: Saved as e")
+                && line.ends_with(" s, 120 tokens, $0.2500."))
+    );
+    assert!(
+        answers
+            .iter()
+            .any(|line| line.starts_with("s3 codex default: Saved as e")
+                && line.ends_with(" s, 1050 tokens."))
+    );
+
+    let mut codex_args = CODEX.map(str::to_owned).to_vec();
+    codex_args.extend([folder.into(), "-".into()]);
+    let names = |own: [&'static str; 2]| -> BTreeSet<_> {
+        shared
+            .iter()
+            .copied()
+            .chain(own)
+            .chain(["PATH", "HOME", "TMPDIR"])
+            .collect()
+    };
+    let mut cards = String::new();
+    for n in 1..=starts {
+        let args: Vec<_> = play.started(n, "args").lines().map(str::to_owned).collect();
+        let is_claude = args[0] == "claude";
+        assert_eq!(is_claude, play.started(n, "seat") != "s3\n");
+        let (expected, own) = if is_claude {
+            (CLAUDE.map(str::to_owned).to_vec(), claude)
+        } else {
+            (codex_args.clone(), codex)
+        };
+        assert_eq!(args, expected);
+        // The shell of the stand-in adds these four names itself.
+        let env = play.started(n, "env");
+        let found: BTreeSet<_> = env
+            .lines()
+            .filter(|name| !["PWD", "OLDPWD", "SHLVL", "_"].contains(name))
+            .collect();
+        assert_eq!(found, names(own));
+        assert_eq!(play.started(n, "folder").trim_end(), folder);
+        cards.push_str(&play.started(n, "card"));
+    }
+    assert!(cards.contains(QUESTION));
+    assert!(!play.dir.join("marker").exists() && !work.join("marker").exists());
+
+    // The output and the log have no word, no code and no text of the talk.
+    let log = fs::read_to_string(play.home.path.join("serve.log")).unwrap();
+    let output = shown + &log;
+    for marker in play.words.iter().map(String::as_str).chain([
+        play.lead.as_str(),
+        "Stub fact",
+        "Stub reason",
+        "A=7",
+        "In the box.",
+        "Where is",
+        secret,
+    ]) {
+        assert!(!output.contains(marker), "{marker}");
+    }
+    assert!(!output.contains(&format!("{talk}-s")));
+    let result = play.home.run(&["result", talk]);
+    assert!(exit(&result, 0).contains("Last vote"));
+    let again = play.run(&["--claude", "opus=1"]);
+    assert_eq!(
+        exit(&again, 3),
+        format!("{talk} ended. Run hall result {talk}.\n")
+    );
+    assert_eq!(play.starts(), starts);
+}
+
+#[test]
+fn json_has_one_response_and_no_folder_stays() {
+    let play = Play::new(3);
+    let out = play.run(&["--claude", "opus=1", "--claude", "small=2", "--json"]);
+    let shown = exit(&out, 0);
+    assert_eq!(shown.lines().count(), 1);
+    assert!(out.stderr.is_empty(), "{out:?}");
+    let value: Value = serde_json::from_str(shown).unwrap();
+    let starts = play.starts();
+    let part = starts as u64 / 3;
+    assert_eq!(
+        value,
+        json!({"exit":0, "text":format!("{0} ended. Run hall result {0}.", play.talk),
+        "data":{"talk":play.talk, "starts":starts, "cap":36, "models":[
+            {"program":"claude", "model":"opus", "tokens":part * 120, "price":part as f64 * 0.25},
+            {"program":"claude", "model":"small", "tokens":2 * part * 120, "price":2.0 * part as f64 * 0.25},
+        ]}})
+    );
+    let folder = PathBuf::from(play.started(1, "folder").trim_end());
+    assert!(
+        folder.starts_with(play.dir.join("tmp")),
+        "{}",
+        folder.display()
+    );
+    assert!(!folder.exists());
+    let args: Vec<_> = play.started(1, "args").lines().map(str::to_owned).collect();
+    assert_eq!(args[7..9], ["--tools", ""]);
+}
+
+#[test]
+fn a_wrong_folder_model_or_program_starts_nothing() {
+    let play = Play::new(3);
+    symlink(&play.home.path, play.dir.join("link")).unwrap();
+    fs::write(play.dir.join("file"), "").unwrap();
+    support::make_dir(&play.home.path.join("inner"), 0o700);
+    let path = |name: &str| play.dir.join(name).to_str().unwrap().to_owned();
+    for (folder, reason) in [
+        (path("state"), "holds the home"),
+        (path("state/inner"), "holds the home"),
+        (path("link"), "holds the home"),
+        (path("link/inner"), "holds the home"),
+        (path("."), "holds the home"),
+        ("/".into(), "holds the home"),
+        (path("file"), "is no folder"),
+        (path("absent"), "is no folder"),
+    ] {
+        let out = play.run(&["--claude", "opus=1", "--dir", &folder]);
+        assert!(exit(&out, 2).contains(reason), "{folder}");
+    }
+    for model in [
+        "-m=1", "--help=1", "a b=1", "a\nb=1", "$(id)=1", "=1", "opus=0", "opus",
+    ] {
+        for flag in ["--claude", "--codex"] {
+            let out = play.run(&[flag, model]);
+            let shown = exit(&out, 2);
+            assert!(shown.contains(flag) && !shown.contains("$(id)"), "{shown}");
+        }
+    }
+    let word = format!("{}=1", play.words[0]);
+    let out = play.run(&["--claude", &word]);
+    assert!(!exit(&out, 2).contains(&play.words[0]));
+    for (args, reason) in [
+        (&[][..], "Give at least one --claude or --codex."),
+        (
+            &["--claude", "opus=2", "--codex", "default=2"][..],
+            "models for 4 seats, but",
+        ),
+        (
+            &["--claude", "opus=1", "--width", "0"][..],
+            "from 1 to 50 for --width",
+        ),
+        (
+            &["--claude", "opus=1", "--retries", "6"][..],
+            "from 0 to 5 for --retries",
+        ),
+        (&["--claude", "opus=1", "--starts", "0"][..], "for --starts"),
+    ] {
+        assert!(exit(&play.run(args), 2).contains(reason), "{args:?}");
+    }
+    let wanted = format!("Run hall run {} --claude opus=2 --no-codex.", play.talk);
+    let out = play.run(&["--codex", "default=2", "--no-codex"]);
+    assert!(exit(&out, 2).contains(&wanted));
+
+    // A program that only a relative folder has does not count.
+    let out = support::output(
+        play.command(&["--claude", "opus=1"])
+            .current_dir(play.dir.join("bin"))
+            .env("PATH", ":.:../bin:/usr/bin:/bin"),
+    );
+    assert!(exit(&out, 2).contains("The program claude is in no absolute folder of PATH."));
+    assert_eq!(play.starts(), 0);
+}
+
+#[test]
+fn an_absent_or_damaged_words_file_names_the_next_command() {
+    let play = Play::new(3);
+    let file = play.home.path.join(format!("{}.words", play.talk));
+    let right = fs::read_to_string(&file).unwrap();
+    for text in [
+        None,
+        Some(right.replace("s2 ", "s2 x")),
+        Some("lead x\n".into()),
+    ] {
+        match text {
+            Some(text) => fs::write(&file, text).unwrap(),
+            None => fs::rename(&file, play.dir.join("moved")).unwrap(),
+        }
+        if !file.exists() {
+            let out = play.run(&["--claude", "opus=3"]);
+            assert!(exit(&out, 5).contains("Run hall serve --stop."));
+            fs::rename(play.dir.join("moved"), &file).unwrap();
+            continue;
+        }
+        let out = play.run(&["--claude", "opus=3"]);
+        let shown = exit(&out, 5);
+        assert!(shown.contains("is absent or damaged. Run hall serve --stop."));
+        assert!(!shown.contains(&play.words[1]));
+    }
+    // A count that the hall did not write stops each start.
+    fs::write(&file, right).unwrap();
+    let count = play.home.path.join(format!("{}.starts", play.talk));
+    fs::write(&count, "7").unwrap();
+    assert_eq!(play.run(&["--claude", "opus=3"]).status.code(), Some(5));
+    fs::remove_file(&count).unwrap();
+    symlink(play.dir.join("other"), &count).unwrap();
+    assert_eq!(play.run(&["--claude", "opus=3"]).status.code(), Some(5));
+    assert_eq!(play.starts(), 0);
+}
+
+#[test]
+fn an_order_in_a_vote_ends_the_agents_and_asks_the_seats_again() {
+    let play = Play::new(3);
+    // The third start of each seat is its first vote.
+    for seat in ["s1.3", "s2.3", "s3.3"] {
+        play.mode(seat, "hold");
+    }
+    play.mode("s1.1", "hold");
+    let runner = play.start(&["--claude", "opus=3"]);
+    assert!(wait_until(|| play.stub("s1-1").exists()));
+    let order = |text: &str| {
+        let out = play
+            .home
+            .run(&["order", text, "--talk", &play.talk, "--lead", &play.lead]);
+        exit(&out, 0).to_owned()
+    };
+    // An order in the first step: the old card gets a refusal, and this is no failed try.
+    runner.says("s3 claude opus: Saved as e");
+    runner.says("s2 claude opus: Saved as e");
+    order("Think of the spare key.");
+    play.go();
+    runner.says("s1 claude opus: An order came before this answer. The seat gets a new card.");
+    fs::remove_file(play.stub("go")).unwrap();
+    // s1 needed one more start, so its first vote is its fourth start.
+    fs::rename(play.stub("s1.3"), play.stub("s1.4")).unwrap();
+
+    let votes = |k: [usize; 3]| (0..3).all(|i| play.stub(&format!("s{}-{}", i + 1, k[i])).exists());
+    assert!(wait_until(|| votes([4, 3, 3])), "{}", runner.text());
+    let old: Vec<_> = (play.starts() - 2..=play.starts()).collect();
+    assert!(wait_until(|| old
+        .iter()
+        .all(|&n| play.stub(&format!("start-{n}/ready")).exists())));
+    assert!(order("Think of the door too.").contains("starts again"));
+    // Nobody gives a sign to the old agents, so only the runner can end them.
+    for &n in &old {
+        assert!(is_gone(play.pid(n, "pid")), "{n}");
+    }
+    let (code, shown) = runner.end();
+    assert_eq!(code, Some(0), "{shown}");
+    assert!(!shown.contains("failed"), "{shown}");
+    assert!(votes([5, 4, 4]));
+    let last = play.started(play.starts(), "card");
+    assert!(last.contains("Think of the door too."));
+}
+
+#[test]
+fn a_tool_that_the_hall_does_not_know_ends_the_seat() {
+    let play = Play::new(3);
+    let line = r#"{"type":"item.started","item":{"id":"item_2","type":"web_search","query":"","action":{"type":"other"}}}"#;
+    play.mode("s1", &format!("raw\n{line}"));
+    let answer = r#"{"type":"item.completed","item":{"type":"agent_message","text":"pass"}}"#;
+    play.mode(
+        "s2",
+        &format!(
+            "raw\n{answer}\n{{\"type\":\"\\u001b[31m{}\"}}",
+            "x".repeat(60)
+        ),
+    );
+    play.mode("s3", "raw\nhello");
+    let runner = play.start(&["--codex", "default=3"]);
+    for (seat, kind) in [
+        ("s1", "web_search"),
+        ("s2", &*format!("\\u{{1b}}[31m{}...", "x".repeat(27))),
+        ("s3", "no JSON object"),
+    ] {
+        runner.says(&format!(
+            "{seat} codex default: The hall ended this agent, because it reported '{kind}'. The hall does not permit that. This seat gets no more start in this run."
+        ));
+    }
+    for n in 1..=3 {
+        assert!(is_gone(play.pid(n, "pid")));
+    }
+    // Two more rounds of the runner give none of the seats a start.
+    std::thread::sleep(Duration::from_millis(2200));
+    let shown = runner.stop();
+    assert!(shown.contains("Stopped. 0 agents ended."), "{shown}");
+    assert!(!shown.contains("Saved as"), "{shown}");
+    assert_eq!(play.starts(), 3);
+}
+
+#[test]
+fn a_refused_answer_gets_a_new_start_with_the_reason() {
+    let play = Play::new(3);
+    play.mode("s1.1", "text\nMarker of a wrong form.");
+    play.mode(
+        "s2",
+        "text\nfact\\nMarker with SEATWORD."
+            .replace("SEATWORD", &play.words[2])
+            .as_str(),
+    );
+    play.mode("s3.1", "fail\nNo login for this program.");
+    play.mode("s3.2", "fail");
+    let runner = play.start(&["--claude", "opus=3"]);
+    runner.says("s1 claude opus: Try 1 of 3 failed. The hall refused the answer. Invalid answer form. Read the card and send the answer again.");
+    runner.says("s1 claude opus: Saved as e");
+    runner.says("s2 claude opus: Try 3 of 3 failed. The hall refused the answer. Not saved: answer contains a seat or lead word. Remove it and send the request again.");
+    runner.says("s2 claude opus: This seat gives no answer in this step.");
+    runner.says("s3 claude opus: Try 1 of 3 failed. The program ended with exit 3 and no full answer. Its last error line: No login for this program.");
+    runner.says("s3 claude opus: Saved as e");
+    std::thread::sleep(Duration::from_millis(1200));
+    let shown = runner.stop();
+    assert!(!shown.contains("Marker"), "{shown}");
+    assert_eq!(play.starts(), 2 + 3 + 3, "{shown}");
+    let mut reasons = 0;
+    for n in 1..=play.starts() {
+        let card = play.started(n, "card");
+        for hidden in [
+            "Marker",
+            &play.words[0],
+            &play.words[1],
+            &play.words[2],
+            &play.lead,
+            "hall ",
+        ] {
+            assert!(!card.contains(hidden), "{hidden}");
+        }
+        assert!(!card.contains(&format!("{}-s", play.talk)));
+        if let Some((_, end)) = card.split_once("\nThe last answer of this seat was refused.\n") {
+            reasons += 1;
+            assert!(
+                end == "Invalid answer form. Read the card and send the answer again.\nWrite a new answer in the answer form.\n"
+                    || end
+                        == "Not saved: answer contains a seat or lead word. Remove it and send the request again.\nWrite a new answer in the answer form.\n",
+                "{end}"
+            );
+        }
+    }
+    assert_eq!(reasons, 3);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_time_limit_ends_the_agent_and_its_child_but_no_other_program() {
+    let play = Play::new(3);
+    play.mode("all", "child");
+    let other = Process(Command::new("/bin/sleep").arg("30").spawn().unwrap());
+    let mut command = play.command(&["--claude", "opus=1", "--retries", "0"]);
+    command.env("HALL_TEST_AGENT_MS", "1500");
+    let runner = Runner::new(&mut command, &play.dir);
+    play.ready(1);
+    assert!(test_kill_process(play.pid(1, "child")).is_ok());
+    runner.says("s1 claude opus: Try 1 of 1 failed. It reached its time limit after 1 s.");
+    runner.says("s1 claude opus: This seat gives no answer in this step.");
+    assert!(is_gone(play.pid(1, "pid")) && is_gone(play.pid(1, "child")));
+    assert!(test_kill_process(Pid::from_child(&other.0)).is_ok());
+    runner.stop();
+}
+
+#[cfg(not(debug_assertions))]
+#[test]
+fn a_release_runner_has_no_test_switches() {
+    let play = Play::new(3);
+    let mut command = play.command(&["--claude", "opus=1"]);
+    command.env("HALL_TEST_AGENT_MS", "1");
+    let runner = Runner::new(&mut command, &play.dir);
+    runner.says("s1 claude opus: Saved as e");
+    runner.stop();
+}
+
+#[test]
+fn a_second_runner_starts_no_second_agent_and_the_cap_holds_over_both() {
+    let play = Play::new(3);
+    play.mode("all", "hold");
+    let mut first = play.start(&["--claude", "opus=3"]);
+    play.ready(3);
+    let line = |n| format!("An agent of the earlier runner still works on s{n}.");
+    let second = play.start(&["--claude", "opus=3"]);
+    (1..=3).for_each(|n| second.says(&line(n)));
+    assert!(second.text().contains("Starts: at most 36, 3 used."));
+    assert!(second.stop().contains("Stopped. 0 agents ended."));
+
+    first.process.kill();
+    let third = play.start(&["--claude", "opus=3", "--starts", "5"]);
+    (1..=3).for_each(|n| third.says(&line(n)));
+    assert_eq!(play.starts(), 3);
+    for n in 1..=3 {
+        assert!(test_kill_process(play.pid(n, "pid")).is_ok());
+    }
+    play.go();
+    let (code, shown) = third.end();
+    assert_eq!(code, Some(1), "{shown}");
+    assert!(
+        shown.ends_with(
+            "The runner reached its cap of starts (5). Run the same command with --starts 14.\n"
+        ),
+        "{shown}"
+    );
+    for n in 1..=3 {
+        assert_eq!(shown.matches(&line(n)).count(), 1);
+    }
+    assert_eq!(play.starts(), 5);
+
+    let last = play.start(&["--claude", "opus=3", "--starts", "7"]);
+    let (code, shown) = last.end();
+    assert_eq!(code, Some(1), "{shown}");
+    assert!(shown.contains("Starts: at most 7, 5 used."));
+    assert!(shown.contains("--starts 16."));
+    assert_eq!(play.starts(), 7);
+}
+
+#[test]
+fn each_signal_ends_all_agents() {
+    for signal in [Signal::INT, Signal::HUP, Signal::TERM] {
+        let play = Play::new(4);
+        play.mode("all", "child");
+        let runner = play.start(&["--claude", "opus=2", "--codex", "default=1"]);
+        assert!(wait_until(|| runner
+            .text()
+            .contains("This runner does not carry s4.")));
+        play.ready(3);
+        runner.signal(signal);
+        let (code, shown) = runner.end();
+        assert_eq!(code, Some(1), "{shown}");
+        assert!(
+            shown.ends_with(
+                "\nStopped. 3 agents ended. Nothing saved is lost. Run the same command again.\n"
+            ),
+            "{shown}"
+        );
+        for n in 1..=3 {
+            assert!(is_gone(play.pid(n, "pid")) && is_gone(play.pid(n, "child")));
+        }
+        assert_eq!(play.starts(), 3);
+        assert_eq!(fs::read_dir(play.dir.join("tmp")).unwrap().count(), 0);
+    }
+}
+
+#[test]
+fn a_new_codex_version_passes_one_check() {
+    const LINE: &str =
+        "Codex 0.179.0 is new to the hall. One test start checks its limits first.\n";
+    let play = Play::new(3);
+    // The seat always needs one more start, so each run ends at its cap.
+    play.mode("s1", "fail");
+    let run = |starts: &str| {
+        let out = play.run(&["--codex", "gpt-9=1", "--starts", starts]);
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        text(&out.stdout).to_owned() + text(&out.stderr)
+    };
+    assert!(!run("1").contains("is new to the hall"));
+    assert_eq!((play.starts(), play.started(1, "seat")), (1, "s1\n".into()));
+
+    play.version("codex-cli 0.179.0");
+    // The check start counts for the cap.
+    let shown = run("2");
+    assert!(shown.contains(LINE), "{shown}");
+    assert!(shown.contains("reached its cap of starts (2)"), "{shown}");
+    assert_eq!(
+        (play.starts(), play.started(2, "seat")),
+        (2, "check\n".into())
+    );
+    let (seat, check) = (play.started(1, "args"), play.started(2, "args"));
+    let same = |args: &str| -> Vec<String> {
+        let folder = args.lines().position(|arg| arg == "-C").unwrap() + 1;
+        args.lines()
+            .enumerate()
+            .filter(|(n, _)| *n != folder)
+            .map(|(_, arg)| arg.to_owned())
+            .collect()
+    };
+    assert_eq!(same(&seat), same(&check));
+    assert!(run("3").contains("Starts: 3 of 3."));
+    assert_eq!((play.starts(), play.started(3, "seat")), (3, "s1\n".into()));
+}
+
+#[test]
+fn a_codex_that_fails_the_check_starts_no_seat() {
+    let play = Play::new(3);
+    play.version("codex-cli 0.179.0");
+    let right = r"web: none\napp: none\nagent: none\nnetwork: none";
+    let answer = format!(
+        r#"{{"type":"item.completed","item":{{"type":"agent_message","text":"{right}"}}}}"#
+    );
+    let search = r#"{"type":"item.completed","item":{"type":"web_search"}}"#;
+    let done = r#"{"type":"turn.completed","usage":{}}"#;
+    for (n, mode) in [
+        format!("raw\n{answer}\n{search}\n{done}"),
+        format!("raw\n{answer}"),
+        format!("text\n{}", right.replace("app: none", "app: done")),
+        "connect".into(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        play.mode("check", &mode);
+        if n == 1 {
+            play.go();
+        }
+        let out = play.run(&["--claude", "opus=1", "--codex", "default=2"]);
+        assert_eq!(
+            exit(&out, 1),
+            "Codex 0.179.0 did not pass the check. Run the same command with --no-codex.\n"
+        );
+        assert_eq!(
+            (play.starts(), play.started(n + 1, "seat")),
+            (n + 1, "check\n".into())
+        );
+    }
+    for version in [
+        "codex 0.178.0",
+        "codex-cli ",
+        "codex-cli 0.178.0 extra",
+        "codex-cli \u{1b}[31m1",
+    ] {
+        play.version(version);
+        let out = play.run(&["--codex", "default=1"]);
+        assert_eq!(
+            exit(&out, 1),
+            "This Codex did not pass the check. Run the same command with --no-codex.\n"
+        );
+    }
+    assert_eq!(play.starts(), 4);
+
+    // Without Codex nobody looks for it.
+    fs::remove_file(play.dir.join("bin/codex")).unwrap();
+    let args = ["--codex", "default=2", "--claude", "opus=1"];
+    let out = play.run(&args);
+    assert!(exit(&out, 2).contains("The program codex is in no absolute folder of PATH."));
+    let out = play.run(&[&args[..], &["--no-codex", "--starts", "7"]].concat());
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let shown = text(&out.stdout);
+    assert!(
+        shown.contains("s1: claude opus\ns2: claude opus\ns3: claude opus\n"),
+        "{shown}"
+    );
+    assert!(shown.contains("goes to: Anthropic.\n"));
+    assert!(!shown.to_lowercase().contains("codex"), "{shown}");
+}

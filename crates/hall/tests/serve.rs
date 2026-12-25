@@ -2116,11 +2116,8 @@ mod waits {
         );
         assert_eq!(order["exit"], 0, "{order}");
         let run = reserved.call("terminal", json!({"op":"run","talk":talk}));
-        assert_eq!(run["exit"], 2, "{run}");
-        assert_eq!(
-            run["text"],
-            format!("Run is not yet possible in this version. Run hall due {talk}.")
-        );
+        assert_eq!(run["exit"], 0, "{run}");
+        assert_eq!(run["data"], json!({"seats":3}));
         let stop = reserved.call(
             "terminal",
             json!({"op":"stop","talk":talk,"id":"reserve-stop"}),

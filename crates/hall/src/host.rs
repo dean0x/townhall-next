@@ -59,6 +59,10 @@ pub enum Error {
         "The open request file is not available. Keep the file and check hall watch. Use --again to open a new talk."
     )]
     RequestFile,
+    #[error("The hall can not read the number of starts in {}. No agent starts. Check this file.", shown(.0))]
+    Count(PathBuf),
+    #[error("The temporary folder lies in the home of the hall. Set TMPDIR to another folder.")]
+    Folder,
     #[error("The hall could not use {}: {source}", shown(.path))]
     Io { path: PathBuf, source: io::Error },
 }
@@ -192,6 +196,34 @@ impl Home {
 
     pub fn log(&self) -> Result<File, Error> {
         self.open(&self.log_path())
+    }
+
+    /// Open or make a private file of this folder. A write goes to its end.
+    pub fn file(&self, name: &str) -> Result<File, Error> {
+        self.open(&self.dir.join(name))
+    }
+
+    /// Read a private file. Nothing if it is absent, too long or no UTF-8.
+    pub fn read(&self, name: &str, cap: u64) -> Result<Option<String>, Error> {
+        let path = self.dir.join(name);
+        if !check_store_path(&path, false, self.owner)? {
+            return Ok(None);
+        }
+        let mut bytes = Vec::new();
+        self.open(&path)?
+            .take(cap + 1)
+            .read_to_end(&mut bytes)
+            .map_err(at(&path))?;
+        Ok(String::from_utf8(bytes)
+            .ok()
+            .filter(|text| text.len() as u64 <= cap))
+    }
+
+    /// Keep the names of new files after a loss of power.
+    pub fn sync(&self) -> Result<(), Error> {
+        File::open(&self.dir)
+            .and_then(|dir| dir.sync_all())
+            .map_err(at(&self.dir))
     }
 
     /// Remove the socket of a dead process and make a new one. Only the holder of the lock can.

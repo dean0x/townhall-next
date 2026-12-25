@@ -269,11 +269,14 @@ impl Script {
 
     fn start(&self, form: Form, time: Duration, lock: Option<File>) -> mpsc::Receiver<Report> {
         let (send, receive) = mpsc::channel();
-        let env = [("PATH", OsString::from("/usr/bin:/bin"))];
+        let tool = Tool {
+            program: Program::Claude,
+            path: "/bin/sh".into(),
+            env: vec![("PATH", "/usr/bin:/bin".into())],
+        };
         let launch = Launch {
-            program: Path::new("/bin/sh"),
+            tool: &tool,
             args: vec![self.file("script").into()],
-            env: &env,
             dir: self.temp.path(),
             card: "The card.\n".into(),
             time,

@@ -53,7 +53,7 @@ pub fn controls<'a>(talk: &'a str, ruling: &'a str) -> [Vec<&'a str>; 4] {
         vec!["order", "Check the hinge.", "--talk", talk],
         vec!["rule", ruling, "A"],
         vec!["stop", talk],
-        vec!["run", talk],
+        vec!["run", talk, "--claude", "opus=1"],
     ]
 }
 
@@ -155,7 +155,9 @@ fn each_command_uses_the_expected_door() {
     );
     let due_seat = field(&opened["seats"][1]["word"]);
     assert!(due["data"]["words"].to_string().contains(due_seat));
-    assert!(run(&home, &["run", talk, "--lead", lead], 2).contains("not yet possible"));
+    // The door is open, and only then the runner looks for its program.
+    let start = ["run", talk, "--claude", "opus=1", "--lead", lead];
+    assert!(run(&home, &start, 2).contains("The program claude is in no"));
     assert!(run(&home, &["stop", talk, "--lead", lead], 0).contains("lead, agent"));
 }
 

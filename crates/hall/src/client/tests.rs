@@ -299,6 +299,7 @@ fn a_peer_that_closed_before_the_greeting_counts_as_lost_contact() {
             home: &home,
             bytes: b"",
             command: &command,
+            start: false,
         };
         assert!(
             checked(
