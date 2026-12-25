@@ -172,14 +172,20 @@ fn a_path_with_control_signs_is_printed_as_codes() {
 #[test]
 fn another_command_gets_one_right_command() {
     let home = Home::new();
-    for args in [&[][..], &["server"], &["serve", "now"]] {
+    for (args, command) in [
+        (&["server"][..], "hall help"),
+        (&["serve", "now"][..], "hall serve"),
+    ] {
         let result = home.run(args);
         assert_eq!(result.status.code(), Some(2));
-        assert_eq!(
-            text(&result.stderr),
-            "Not a command of the hall. Use: hall serve\n"
-        );
+        assert!(text(&result.stderr).contains(&format!("Use: {command}")));
+        assert_eq!(text(&result.stderr).matches("Use: hall ").count(), 1);
     }
+    let empty = home.run(&[]);
+    let help = home.run(&["help"]);
+    assert!(empty.status.success());
+    assert_eq!(empty, help);
+    assert!(text(&help.stdout).starts_with("Seat commands:"));
     assert!(!home.path.exists());
 }
 

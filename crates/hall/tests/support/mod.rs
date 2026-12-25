@@ -141,10 +141,14 @@ pub fn wait_until(mut done: impl FnMut() -> bool) -> bool {
 
 /// Files keep the wait independent of a grandchild that inherits an output.
 pub fn output(command: &mut Command) -> Output {
+    output_with_input(command, Stdio::null())
+}
+
+pub fn output_with_input(command: &mut Command, input: Stdio) -> Output {
     let (stdout, stderr) = (tempfile::tempfile().unwrap(), tempfile::tempfile().unwrap());
     let mut process = Process(
         command
-            .stdin(Stdio::null())
+            .stdin(input)
             .stdout(stdout.try_clone().unwrap())
             .stderr(stderr.try_clone().unwrap())
             .spawn()

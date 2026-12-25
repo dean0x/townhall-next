@@ -1079,9 +1079,13 @@ impl Tx<'_> {
         {
             return Ok(Refusal::Form.into());
         }
-        let reason = match Text::parse(input.reason, 300) {
-            Ok(text) => text.as_str(),
-            Err(e) => return Ok(Refusal::Answer(e).into()),
+        let reason = if input.reason.is_empty() {
+            ""
+        } else {
+            match Text::parse(input.reason, 300) {
+                Ok(text) => text.as_str(),
+                Err(e) => return Ok(Refusal::Answer(e).into()),
+            }
         };
         let id = self.push(
             place,

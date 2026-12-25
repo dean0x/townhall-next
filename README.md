@@ -5,9 +5,16 @@
 **In work, not ready for use.** There is no release, and each part can still change.
 
 ## What works today
-- `hall serve` starts a private process. It has no commands to open or run a talk.
-- `crates/hall-core` runs the rules for a decision with 3 to 50 seats. It reads answers, replays saved entries, and counts votes.
-- The core renders seat cards, receipts, and views of the talk. The result shows the count and the view against it. The `why` view shows whose top options changed.
+Run `hall help` for the command list. `hall` with no arguments shows the same list.
+
+- Run `hall open decision "Where should we keep the cache?" --seats 3 --option "On each computer" --option "On one server"`. It starts the local process if necessary.
+- Give each seat its printed `hall join` command. Keep the lead word private.
+- After a seat joins, run `hall next` with its seat word. Use `hall read` for another page or an entry. Follow the `hall say` command on the card. Send answer text through standard input.
+- Use `hall due` to see which seats still have work. Use `hall watch --follow` to see changes, `hall result` to see the count, and `hall why` to see what changed. Give the talk ID to these commands.
+- Use `hall order`, `hall rule`, or `hall stop` from a terminal or with the talk's lead word. Use `hall serve --stop` from a terminal to stop the process.
+- Use `hall verify` to check the store. It does not repair rows.
+
+The seat commands do not start the process. Run `hall serve` if it is not open. `hall run` does not start agents in this version.
 
 ## Build
 You need [rustup](https://rustup.rs). It installs the Rust version that `rust-toolchain.toml` names.
