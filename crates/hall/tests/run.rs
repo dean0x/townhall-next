@@ -1158,26 +1158,54 @@ fn why(play: &Play) -> String {
 #[test]
 fn a_process_that_left_its_group_keeps_the_step_waiting() {
     let play = Play::new(3);
-    play.mode("s3.1", "stray");
-    let runner = play.start(&["--claude", "opus=3", "--retries", "0"]);
+    play.mode("s3.1", "hold");
+    play.mode("s3.2", "stray");
+    play.mode("s3.3", "stray");
+    let args = ["--claude", "opus=3", "--retries", "0"];
+    let mut first = play.start(&args);
     for n in [1, 2] {
-        runner.says(&format!("s{n} claude opus: Saved as e"));
+        first.says(&format!("s{n} claude opus: Saved as e"));
     }
+    first.process.kill();
+    let runner = play.start(&args);
+    let earlier = "An agent of the earlier runner still works on s3.\n";
+    runner.says(earlier);
+    play.go();
     runner.says("s3 claude opus: This seat gives no answer in this step.");
-    let stray = (1..=3)
-        .find(|&n| play.stub(&format!("start-{n}/child")).exists())
-        .unwrap();
-    let stray = play.pid(stray, "child");
+    let stray = |n: usize| {
+        let mut starts =
+            (1..=play.starts()).filter(|n| play.stub(&format!("start-{n}/child")).exists());
+        play.pid(starts.nth(n).unwrap(), "child")
+    };
+    let old = stray(0);
     // The runner looks each second.
     std::thread::sleep(Duration::from_millis(2500));
-    assert!(test_kill_process(stray).is_ok());
+    assert!(test_kill_process(old).is_ok());
     assert!(!why(&play).contains(" silent"), "{}", runner.text());
-    assert_eq!(play.starts(), 3);
-    kill_process(stray, Signal::KILL).unwrap();
+    assert_eq!(play.starts(), 4);
+    // A program that ended can have the lock for a moment, so the line comes later.
+    let line = "A program of an earlier start of s3 can still work, so the step waits.\n";
+    assert!(!runner.text().contains(line), "{}", runner.text());
+    runner.says(line);
+    std::thread::sleep(Duration::from_millis(1200));
+
+    fs::remove_file(play.stub("go")).unwrap();
+    for n in [1, 2] {
+        play.mode(&format!("s{n}.2"), "hold");
+    }
+    kill_process(old, Signal::KILL).unwrap();
     runner.says("Step 1 (fact) closed with no answer from s3.");
-    let line = "silent: s3 gives no answer in step 1 (fact). Saved by: lead, agent.";
-    assert!(why(&play).contains(line));
-    runner.stop();
+    let saved = "silent: s3 gives no answer in step 1 (fact). Saved by: lead, agent.";
+    assert!(why(&play).contains(saved));
+    // The next step does not wait for this seat, so it gets no line there.
+    let silent = "s3 claude opus: This seat gives no answer in this step.";
+    let is_silent = wait_until(|| runner.text().matches(silent).count() == 2);
+    assert!(is_silent, "{}", runner.text());
+    std::thread::sleep(Duration::from_millis(6500));
+    assert!(test_kill_process(stray(1)).is_ok());
+    let shown = runner.stop();
+    assert_eq!(shown.matches(earlier).count(), 1, "{shown}");
+    assert_eq!(shown.matches(line).count(), 1, "{shown}");
 }
 
 #[test]

@@ -156,6 +156,7 @@ struct Seat {
     barred: bool,
     running: Option<Running>,
     ended: Option<Instant>,
+    /// A line said that another program has the lock of this seat. A free lock ends this.
     waits: bool,
     /// The number of the newest start, for the name of a kept answer.
     #[cfg(debug_assertions)]
@@ -609,9 +610,12 @@ impl Runner<'_> {
                 continue;
             }
             // A process that still has the lock can be an agent of this seat, so the step waits.
-            let Some(lock) =
-                seat_lock(self.home, &self.talk, &name.to_string()).map_err(offline)?
-            else {
+            let text = due.holding.contains(&name).then(|| {
+                format!(
+                    "A program of an earlier start of {name} can still work, so the step waits."
+                )
+            });
+            let Some(lock) = self.lock(index(name), text)? else {
                 continue;
             };
             let reply = self.reach(|| Command::Silent {
@@ -660,18 +664,25 @@ impl Runner<'_> {
         Ok(true)
     }
 
+    /// Take the lock of a seat. If another program has it, show `text`, but only one time.
+    fn lock(&mut self, i: usize, text: Option<String>) -> Step<Option<File>> {
+        let seat = &mut self.seats[i];
+        let lock = seat_lock(self.home, &self.talk, &seat.name).map_err(offline)?;
+        let own = seat.ended.is_some_and(|end| end.elapsed() < LOCK_MOMENT);
+        if lock.is_some() {
+            seat.waits = false;
+        } else if let Some(text) = text.filter(|_| !own && !seat.waits) {
+            seat.waits = true;
+            (self.show)(&text);
+        }
+        Ok(lock)
+    }
+
     /// Start the agent of one seat, if the seat is free and has something to do.
     fn start(&mut self, i: usize) -> Step<bool> {
-        let name = self.seats[i].name.clone();
-        let Some(lock) = seat_lock(self.home, &self.talk, &name).map_err(offline)? else {
-            let seat = &mut self.seats[i];
-            let own = seat.ended.is_some_and(|end| end.elapsed() < LOCK_MOMENT);
-            if !own && !seat.waits {
-                seat.waits = true;
-                (self.show)(&format!(
-                    "An agent of the earlier runner still works on {name}."
-                ));
-            }
+        let name = &self.seats[i].name;
+        let text = format!("An agent of the earlier runner still works on {name}.");
+        let Some(lock) = self.lock(i, Some(text))? else {
             return Ok(true);
         };
         // The card comes after the lock, so it shows what an earlier agent of the seat did.
