@@ -2185,8 +2185,16 @@ mod waits {
         let path = home.path.join("hall.sock");
         let mut peers: Vec<_> = (1..=CLIENTS)
             .map(|n| {
-                let socket = UnixStream::connect(&path)
-                    .unwrap_or_else(|error| panic!("Client {n} of {CLIENTS}: {error}"));
+                // On a busy Mac this loop can be faster than the process that accepts.
+                let mut socket = UnixStream::connect(&path);
+                support::wait_until(|| {
+                    if socket.is_err() {
+                        socket = UnixStream::connect(&path);
+                    }
+                    socket.is_ok()
+                });
+                let socket =
+                    socket.unwrap_or_else(|error| panic!("Client {n} of {CLIENTS}: {error}"));
                 socket
                     .set_read_timeout(Some(Duration::from_secs(4)))
                     .unwrap_or_else(|error| panic!("{error}"));
