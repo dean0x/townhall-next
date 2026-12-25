@@ -152,6 +152,9 @@ pub enum Payload {
     Stop {
         lead: bool,
     },
+    Silent {
+        lead: bool,
+    },
     Result(ResultData),
 }
 
@@ -192,6 +195,8 @@ pub(crate) struct Lap {
     pub start: EntryNo,
     pub close: Option<EntryNo>,
     pub latest: BTreeMap<(SeatId, String), ActRef>,
+    /// The entry that says that a seat gives no answer. An answer can still come after it.
+    pub silent: BTreeMap<SeatId, EntryNo>,
 }
 
 #[derive(Clone, Default, Eq, PartialEq)]
@@ -338,6 +343,14 @@ impl Talk {
             return None;
         };
         Some(close)
+    }
+
+    /// The seat has a part in this round, and it has no answer and no silence yet.
+    pub(crate) fn can_be_silent(&self, lap: &Lap, seat: SeatId) -> bool {
+        self.start(lap)
+            .is_some_and(|plan| plan.eligible.contains(&seat))
+            && !lap.latest.contains_key(&(seat, SLOT.into()))
+            && !lap.silent.contains_key(&seat)
     }
 
     pub(crate) fn next_no(&self) -> Result<EntryNo, ApplyError> {
@@ -538,7 +551,9 @@ pub(crate) fn apply_saved(talk: &mut Talk, entry: Saved) -> Result<(), ApplyErro
         P::Open(_) | P::GivenOption | P::Order(_) | P::Rule { .. } => has_body,
         P::Say(act) => has_body != matches!(act, Act::Pass),
         P::Stop { .. } => true,
-        P::Start(_) | P::Join(_) | P::Close(_) | P::Shown(_) | P::Result(_) => !has_body,
+        P::Start(_) | P::Join(_) | P::Close(_) | P::Shown(_) | P::Silent { .. } | P::Result(_) => {
+            !has_body
+        }
     };
     if !valid_body {
         return Err(ApplyError::Row);
@@ -619,6 +634,7 @@ pub(crate) fn apply_saved(talk: &mut Talk, entry: Saved) -> Result<(), ApplyErro
                     start: n,
                     close: None,
                     latest: BTreeMap::new(),
+                    silent: BTreeMap::new(),
                 }),
             );
             track.present = Some(key);
@@ -688,6 +704,14 @@ pub(crate) fn apply_saved(talk: &mut Talk, entry: Saved) -> Result<(), ApplyErro
                     talk.lead_restarts.insert((id, step));
                 }
             }
+            // A new order can change what a silent seat says, so each seat is asked again.
+            if let Some(track) = talk.tracks.get_mut(&id)
+                && let Some(key) = track.present
+                && let Some(lap) = track.laps.get_mut(&key)
+                && !lap.silent.is_empty()
+            {
+                Arc::make_mut(lap).silent.clear();
+            }
             talk.order = row.ord;
             if let Some(old) = order.retired {
                 talk.in_force.remove(&old);
@@ -708,6 +732,16 @@ pub(crate) fn apply_saved(talk: &mut Talk, entry: Saved) -> Result<(), ApplyErro
                 }) => {}
         (A::Stop(_), P::Stop { .. }) if active => {
             talk.tracks.get_mut(&id).ok_or(ApplyError::Row)?.stopped = true;
+        }
+        (A::Silent(seat), P::Silent { .. })
+            if active && present.is_some_and(|lap| talk.can_be_silent(lap, *seat)) =>
+        {
+            let lap = talk
+                .tracks
+                .get_mut(&id)
+                .and_then(|track| track.laps.get_mut(&(row.place.step, row.place.lap)))
+                .ok_or(ApplyError::Row)?;
+            Arc::make_mut(lap).silent.insert(*seat, n);
         }
         (A::Record { kind }, P::Result(_)) if kind == "result" && present.is_some() => {
             talk.tracks.get_mut(&id).ok_or(ApplyError::Row)?.result = Some(n);
@@ -756,7 +790,8 @@ impl Saved {
                 _,
                 Payload::Order(Order { lead: true, .. })
                 | Payload::Rule { lead: true, .. }
-                | Payload::Stop { lead: true },
+                | Payload::Stop { lead: true }
+                | Payload::Silent { lead: true },
             ) => Author::Lead,
             (_, Payload::Open(_) | Payload::GivenOption)
                 if matches!(self.row.door, Door::Cli | Door::Relay) =>

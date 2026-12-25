@@ -10,9 +10,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hall_core::engine::{
-    self, Control, Env, GiveOrder, Input, Open, Planned, Reply, Rule, Say, Stop,
+    self, Control, Env, GiveOrder, Input, Open, Planned, Reply, Rule, Say, Silent, Stop,
 };
-use hall_core::entry::{Action, Arrival, Door, EntryNo, RequestId, SeatId, TalkId};
+use hall_core::entry::{Action, Arrival, Door, EntryNo, Place, RequestId, SeatId, TalkId};
 use hall_core::format::Format;
 use hall_core::integrity::{Form, TAG_ALPHABET, forms, tag, word};
 use hall_core::talk::{MAIN, Saved, Talk};
@@ -92,6 +92,12 @@ pub enum Call {
         id: RequestId,
         actor: Control,
         reason: Option<String>,
+    },
+    Silent {
+        seat: SeatId,
+        actor: Control,
+        /// The place and the newest order that the sender saw.
+        at: Option<(Place, u32)>,
     },
     Show {
         seat: SeatId,
@@ -1123,6 +1129,12 @@ impl Session {
                 actor: *actor,
                 reason: reason.as_deref(),
             }),
+            Call::Silent { seat, actor, at } => Input::Silent(Silent {
+                track: MAIN,
+                seat: *seat,
+                actor: *actor,
+                at: *at,
+            }),
             Call::Show { seat, door, ask } => return self.show(active, *seat, *door, ask),
             Call::Limit => Input::Limit(MAIN),
         };
@@ -1462,7 +1474,7 @@ impl Request {
                     .into_iter()
                     .chain(reason.iter().map(|s| (Field::Reason, s.as_str())))
                     .collect(),
-                Call::Show { .. } | Call::Limit => Vec::new(),
+                Call::Silent { .. } | Call::Show { .. } | Call::Limit => Vec::new(),
             },
         }
     }

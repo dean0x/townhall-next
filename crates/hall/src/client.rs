@@ -114,7 +114,14 @@ fn run(
         };
         match attempt.send(socket, FIRST, None, follow).await? {
             Some(response) => Ok(response),
-            None => attempt.retry(follow).await,
+            None => match &request.call {
+                // The lost act can have closed its step. A second one would then count for the next.
+                Command::Silent { talk, at: None, .. } => Ok(Response::text(
+                    5,
+                    format!("Not known if saved. Run hall due {talk}."),
+                )),
+                _ => attempt.retry(follow).await,
+            },
         }
     })?;
     if let Some(pending) = pending {

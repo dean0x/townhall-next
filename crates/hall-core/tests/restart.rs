@@ -532,6 +532,8 @@ fn no_answer(run: u32, step: u16, lap: u16, name: &str, seats: &[u16]) -> NoAnsw
         lap,
         name: name.into(),
         seats: seats.iter().copied().map(seat).collect(),
+        by_lead: Vec::new(),
+        by_person: Vec::new(),
     }
 }
 

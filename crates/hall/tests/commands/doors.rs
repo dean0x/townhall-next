@@ -48,11 +48,12 @@ fn rows(home: &Home) -> i64 {
     .unwrap_or_else(|error| panic!("{error}"))
 }
 
-pub fn controls<'a>(talk: &'a str, ruling: &'a str) -> [Vec<&'a str>; 4] {
+pub fn controls<'a>(talk: &'a str, ruling: &'a str) -> [Vec<&'a str>; 5] {
     [
         vec!["order", "Check the hinge.", "--talk", talk],
         vec!["rule", ruling, "A"],
         vec!["stop", talk],
+        vec!["silent", talk, "s3"],
         vec!["run", talk, "--claude", "opus=1"],
     ]
 }
@@ -123,6 +124,7 @@ fn each_command_uses_the_expected_door() {
             Some("not-a-word"),
             Some(field(&other["lead"])),
             Some(seat),
+            Some(&cap),
         ] {
             let mut command = home.command(args);
             if let Some(proof) = proof {
@@ -158,6 +160,8 @@ fn each_command_uses_the_expected_door() {
     // The door is open, and only then the runner looks for its program.
     let start = ["run", talk, "--claude", "opus=1", "--lead", lead];
     assert!(run(&home, &start, 2).contains("The program claude is in no"));
+    let silent = ["silent", talk, "s3", "--lead", lead];
+    assert!(run(&home, &silent, 0).contains("lead, agent"));
     assert!(run(&home, &["stop", talk, "--lead", lead], 0).contains("lead, agent"));
 }
 

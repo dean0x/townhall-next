@@ -4,7 +4,7 @@ mod support;
 
 use std::time::Duration;
 
-use hall_core::engine::{Control, Input, Refusal, Reply, Rule, Stop};
+use hall_core::engine::{Control, Input, Refusal, Reply, Rule, Silent, Stop};
 use hall_core::entry::{EntryNo, SeatId};
 use hall_core::talk::{MAIN, Outcome, Talk};
 use hall_core::text::{AnswerError, Fault, OptionId};
@@ -576,4 +576,26 @@ fn a_closed_step_names_its_silent_seat_and_no_sealed_text() {
     let due = render(&play.talk, MAIN, Viewer::Person, Request::Due(())).unwrap();
     assert!(due.text.contains("No answer in step 3 (first vote): s3."));
     check(&play.talk, Stage::Object, &samples, BAD_CODE);
+}
+
+#[test]
+fn a_silent_act_shows_no_sealed_text() {
+    let mut play = Play::open(3, false, 27);
+    let mut samples = Vec::new();
+    for n in 1..=3 {
+        collect(&mut play, &mut samples, n, Facts, "fact");
+    }
+    collect(&mut play, &mut samples, 1, Options, "option");
+    play.pass_due();
+    vote(&mut play, &mut samples, 1, 0, First);
+    let reply = play.send(Input::Silent(Silent {
+        track: MAIN,
+        seat: seat(3),
+        actor: Control::Terminal,
+        at: None,
+    }));
+    assert_eq!(reply.exit(), 0);
+    check(&play.talk, Stage::First, &samples, reply);
+    vote(&mut play, &mut samples, 2, 1, First);
+    check(&play.talk, Stage::Object, &samples, reply);
 }

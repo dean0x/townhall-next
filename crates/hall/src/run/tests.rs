@@ -1,7 +1,7 @@
 use super::*;
 
 fn round(run: u32, step: u16, lap: u16, name: &str, seats: &[u16]) -> NoAnswer {
-    serde_json::from_value(json!({"run":run,"step":step,"lap":lap,"name":name,"seats":seats}))
+    serde_json::from_value(json!({"run":run,"step":step,"lap":lap,"name":name,"seats":seats,"by_lead":[],"by_person":[]}))
         .unwrap()
 }
 

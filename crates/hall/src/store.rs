@@ -737,6 +737,10 @@ impl Fields {
             Action::Order(_) => "order",
             Action::Rule(_) => "rule",
             Action::Stop(_) => "stop",
+            Action::Silent(s) => {
+                f.seat = s.get().into();
+                "silent"
+            }
             Action::Record { kind } => {
                 f.kind.clone_from(kind);
                 "record"
@@ -838,6 +842,7 @@ impl Fields {
             "order" => Action::Order(rid()?),
             "rule" => Action::Rule(rid()?),
             "stop" => Action::Stop(rid()?),
+            "silent" => Action::Silent(head()?),
             "record" => Action::Record { kind: self.kind },
             _ => return Err(Error::Damage),
         };

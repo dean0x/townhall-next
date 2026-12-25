@@ -10,7 +10,7 @@ use crate::count::Tally;
 use crate::engine::{Card, NoAnswer, Refusal, Reply};
 use crate::entry::{Action, Arrival, Author, EntryNo, Place, SeatId, TrackId};
 use crate::format::{Form, Say, Scope, Step, StepKind};
-use crate::talk::{Debt, Order, Outcome, Payload, Saved, Shown, Start, Talk};
+use crate::talk::{Debt, Order, Outcome, Payload, SLOT, Saved, Shown, Start, Talk};
 use crate::text::{AnswerError, OptionId};
 
 const PAGE_LIMIT: usize = 6_000;
@@ -103,6 +103,8 @@ pub struct DueData {
     pub holding: Vec<SeatId>,
     pub answered: usize,
     pub ruling: bool,
+    /// The number of the newest order.
+    pub order: u32,
     pub no_answer: Vec<NoAnswer>,
     pub next: String,
 }
@@ -196,7 +198,8 @@ fn step(talk: &Talk, number: u16) -> Option<&Step> {
 
 mod seal {
     use super::{
-        Action, Arrival, EntryNo, Order, Payload, Saved, StepKind, Talk, TrackId, Viewer, step,
+        Action, Arrival, EntryNo, Order, Payload, Place, Saved, SeatId, StepKind, Talk, TrackId,
+        Viewer, step,
     };
     use crate::entry::Author;
     use crate::talk::{Act, ResultData};
@@ -233,7 +236,11 @@ mod seal {
             (Action::Rule(_), Payload::Rule { .. }) | (_, Payload::Result(_)) => released(),
             (
                 _,
-                Payload::Open(_) | Payload::GivenOption | Payload::Order(_) | Payload::Stop { .. },
+                Payload::Open(_)
+                | Payload::GivenOption
+                | Payload::Order(_)
+                | Payload::Stop { .. }
+                | Payload::Silent { .. },
             ) => true,
             _ => false,
         };
@@ -298,7 +305,9 @@ mod seal {
         pub(super) fn control_label(self) -> Option<&'static str> {
             let lead = match &self.0.row.data.value {
                 Payload::Order(order) => order.lead,
-                Payload::Rule { lead, .. } | Payload::Stop { lead } => *lead,
+                Payload::Rule { lead, .. } | Payload::Stop { lead } | Payload::Silent { lead } => {
+                    *lead
+                }
                 _ => return None,
             };
             Some(if lead {
@@ -306,6 +315,14 @@ mod seal {
             } else {
                 "person, terminal"
             })
+        }
+
+        /// The seat that gives no answer, and the round.
+        pub(super) fn silent(self) -> Option<(SeatId, Place)> {
+            match &self.0.row.action {
+                Action::Silent(seat) => Some((*seat, self.0.row.place)),
+                _ => None,
+            }
         }
 
         pub(super) fn result(self) -> Option<&'a ResultData> {
@@ -321,6 +338,7 @@ mod seal {
                 Action::Open(_) => "question",
                 Action::Rule(_) => "ruling",
                 Action::Stop(_) => "stop",
+                Action::Silent(_) => "silent",
                 _ => "option",
             }
         }
@@ -434,6 +452,16 @@ impl<'a> View<'a> {
                         .is_some_and(|act| act.rev == key.rev)
             }
             Action::Order(_) => self.talk.orders().any(|(_, order)| order == id),
+            // An order voids it, and an answer of the seat takes its place.
+            Action::Silent(seat) => self
+                .talk
+                .tracks
+                .get(&self.track)
+                .and_then(|t| t.laps.get(&(place.step, place.lap)))
+                .is_some_and(|lap| {
+                    lap.silent.get(seat) == Some(&id)
+                        && !lap.latest.contains_key(&(*seat, SLOT.into()))
+                }),
             _ => true,
         }
     }
@@ -454,6 +482,15 @@ impl<'a> View<'a> {
         }
         if !entry.citations().is_empty() {
             write!(text, ", names {}", list(entry.citations(), ", "))?;
+        }
+        if let Some((seat, place)) = entry.silent() {
+            write!(
+                text,
+                ": {seat} gives no answer in step {} ({}). Saved by: {}.",
+                place.step,
+                self.talk.step_name(place).ok_or(ViewError::Row)?,
+                entry.control_label().ok_or(ViewError::Row)?
+            )?;
         }
         text.push('\n');
         if let Some(body) = entry.printed() {
@@ -1360,6 +1397,7 @@ impl View<'_> {
                     Refusal::LeadRestart => ("The lead has used its restart for this step. A person can give this order.".into(), format!("hall order TEXT --talk {}", self.name())),
                     Refusal::WrongRun { current } => (format!("Not saved. The current run is {current}."), result()),
                     Refusal::NoRuling => ("Not saved. No ruling is due.".into(), result()),
+                    Refusal::NotDue => ("Not saved. This seat owes no answer in this step.".into(), format!("hall due {}", self.name())),
                     Refusal::Full => ("Not saved. The seat has reached its limit.".into(), format!("hall due {}", self.name())),
                     Refusal::Open => ("This talk is already open.".into(), format!("hall watch {}", self.name())),
                     Refusal::NewOrder { .. } => return Err(ViewError::Row),
@@ -1474,6 +1512,7 @@ impl View<'_> {
             holding: due.holding,
             answered: due.answered,
             ruling: due.ruling,
+            order: self.talk.newest_order(),
             no_answer: self.talk.no_answers(self.track),
             next,
         })
@@ -1666,12 +1705,19 @@ fn no_answer_lines(rounds: &[NoAnswer]) -> String {
     rounds
         .iter()
         .map(|round| {
-            format!(
-                "No answer in step {} ({}): {}.\n",
+            let mut line = format!(
+                "No answer in step {} ({}): {}.",
                 round.step,
                 round.name,
                 seats(&round.seats)
-            )
+            );
+            for (who, said) in [("The lead", &round.by_lead), ("A person", &round.by_person)] {
+                if !said.is_empty() {
+                    line.push_str(&format!(" {who} saved this for {}.", seats(said)));
+                }
+            }
+            line.push('\n');
+            line
         })
         .collect()
 }

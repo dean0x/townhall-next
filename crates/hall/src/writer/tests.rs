@@ -1928,3 +1928,49 @@ fn a_words_file_of_the_wrong_expected_owner_is_not_replaced() {
     );
     assert_eq!(fs::read_to_string(path).unwrap(), "original");
 }
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_silent_act_and_the_close_after_it_survive_a_commit_error() {
+    for stage in [CommitStage::BeforeCommit, CommitStage::AfterCommit] {
+        let (_root, home) = home();
+        let mut session = session(home.clone(), clock().0);
+        let id = opened(submit(&mut session, opening("a", "Which road?"))).id;
+        for n in [1, 2] {
+            let code = code(&session, &id, n);
+            act(submit(&mut session, say(&id, code, "fact\nIt rained.")));
+        }
+        let (place, _) = session.state.open[&id].saved.talk.current(MAIN).unwrap();
+        let silent = || {
+            target(
+                &id,
+                Call::Silent {
+                    seat: seat(3),
+                    actor: Control::Lead(Door::Relay),
+                    at: Some((place, 0)),
+                },
+            )
+        };
+        let count = log_rows(&home);
+        session.hooks.commit = Some(Box::new(move |now| now == stage));
+        let first = submit(&mut session, silent());
+        replay_matches(&session);
+        session.hooks.commit = None;
+        if stage == CommitStage::BeforeCommit {
+            assert!(matches!(first, Err(Error::NotSaved)));
+            assert_eq!(log_rows(&home), count);
+        } else {
+            assert_eq!(act(first), saved(7));
+        }
+        // The act, the close and the start of the next step are three rows, also after a repeat.
+        for _ in 0..2 {
+            assert_eq!(act(submit(&mut session, silent())), saved(7));
+            assert_eq!(log_rows(&home), count + 3);
+        }
+        replay_matches(&session);
+        let talk = &session.state.open[&id].saved.talk;
+        assert_eq!(talk.current(MAIN).unwrap().0.step, 2);
+        let row = talk.entry(EntryNo::new(7).unwrap()).unwrap();
+        assert!(row.author() == hall_core::entry::Author::Lead && row.row.door == Door::Relay);
+    }
+}

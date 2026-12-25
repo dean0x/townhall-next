@@ -167,6 +167,8 @@ fn wrong_arguments_name_the_place_without_repeating_values() {
         ),
         (&["rule", "tabcd", "A"][..], "talk and run"),
         (&["rule", "tabcd-o0", "private-value"][..], "option"),
+        (&["silent", "tabcd", "private-value"][..], "seat such as"),
+        (&["silent", "tabcd"][..], "seat"),
         (&["due", "tabcd", "--lead", "private-value"][..], "--words"),
         (
             &["run", "tabcd", "--claude", "private-value"][..],

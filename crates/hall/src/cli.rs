@@ -5,7 +5,7 @@ use std::ffi::OsString;
 use std::io::{self, IsTerminal, Read, Write};
 use std::process::ExitCode;
 
-use hall_core::entry::{EntryNo, TalkId};
+use hall_core::entry::{EntryNo, SeatId, TalkId};
 use hall_core::integrity::forms;
 use hall_core::text::{self, Field, OptionId};
 
@@ -25,6 +25,7 @@ enum Name {
     Order,
     Rule,
     Stop,
+    Silent,
     Run,
     Due,
     Watch,
@@ -132,6 +133,12 @@ const SPECS: &[Spec] = &[
         "stop",
         "<talk> [--reason <text>] [--lead <word>]",
         &[("--reason", Value), ("--lead", Value)],
+    ),
+    Spec::new(
+        Name::Silent,
+        "silent",
+        "<talk> <seat> [--lead <word>]",
+        &[("--lead", Value)],
     ),
     Spec::new(
         Name::Run,
@@ -461,7 +468,7 @@ fn build(
 ) -> Result<Action, String> {
     let max = match name {
         Name::Serve | Name::Help => 0,
-        Name::Read | Name::Open | Name::Rule | Name::Why => 2,
+        Name::Read | Name::Open | Name::Rule | Name::Silent | Name::Why => 2,
         Name::Say => usize::MAX,
         _ => 1,
     };
@@ -556,6 +563,17 @@ fn build(
             talk: args.talk(0)?,
             id: id(),
             reason: reason(),
+            lead: lead(),
+        },
+        Name::Silent => Command::Silent {
+            talk: args.talk(0)?,
+            seat: args
+                .position(1, "seat")?
+                .strip_prefix('s')
+                .and_then(digits)
+                .and_then(SeatId::new)
+                .ok_or("Give a seat such as s3.")?,
+            at: None,
             lead: lead(),
         },
         Name::Due => {

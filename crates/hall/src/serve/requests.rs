@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use hall_core::engine::{Control, Refusal, Reply};
-use hall_core::entry::{RequestId, SeatId, TalkId};
+use hall_core::entry::{Place, RequestId, SeatId, TalkId};
 use hall_core::integrity::word;
 use hall_core::talk::MAIN;
 use hall_core::text::{Field, escape};
@@ -350,6 +350,25 @@ impl Dispatch {
                     },
                     Who::Control(actor),
                 )
+            }
+            Command::Silent {
+                talk,
+                seat,
+                at,
+                lead,
+            } => {
+                let talk = talk_id(&talk)?;
+                let actor = self.control(need, &talk, source, lead).await?;
+                let at = at.map(|at| {
+                    let place = Place {
+                        track: MAIN,
+                        run: at.run,
+                        step: at.step,
+                        lap: at.lap,
+                    };
+                    (place, at.order)
+                });
+                (talk, Call::Silent { seat, actor, at }, Who::Control(actor))
             }
             Command::Run { talk, lead } => {
                 let talk = talk_id(&talk)?;
