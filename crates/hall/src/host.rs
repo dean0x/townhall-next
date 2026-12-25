@@ -51,6 +51,10 @@ pub enum Error {
     Start(String),
     #[error("The hall did not answer. Read {}", shown(.0))]
     Silent(PathBuf),
+    #[error("{}", crate::wire::INCOMPATIBLE)]
+    Protocol,
+    #[error("The open request file is not available. Keep the file and check hall watch.")]
+    RequestFile,
     #[error("The hall could not use {}: {source}", shown(.path))]
     Io { path: PathBuf, source: io::Error },
 }
@@ -90,7 +94,7 @@ impl Home {
         Self::new(&dir, geteuid().as_raw())
     }
 
-    fn new(dir: &Path, owner: u32) -> Result<Self, Error> {
+    pub(crate) fn new(dir: &Path, owner: u32) -> Result<Self, Error> {
         let dir = std::path::absolute(dir).map_err(at(dir))?;
         if SocketAddr::from_pathname(dir.join(SOCKET)).is_err() {
             return Err(Error::LongPath(dir));
@@ -223,6 +227,10 @@ impl Home {
     /// Start the process and wait until it answers. The caller must end soon after this,
     /// because the process then gets parent process 1 and outlives the session.
     pub fn start(&self) -> Result<UnixStream, Error> {
+        self.start_until(Instant::now() + START_TIME)
+    }
+
+    pub fn start_until(&self, end: Instant) -> Result<UnixStream, Error> {
         let program = env::current_exe().map_err(at(Path::new("hall")))?;
         let mut child = Command::new(&program)
             .args(["serve", "--detached"])
@@ -233,7 +241,6 @@ impl Home {
             .stderr(Stdio::piped())
             .spawn()
             .map_err(at(&program))?;
-        let end = Instant::now() + START_TIME;
         while Instant::now() < end {
             if let Some(socket) = self.connect()? {
                 return Ok(socket);
@@ -244,7 +251,10 @@ impl Home {
             {
                 return Err(Error::Start(last_words(&mut child)));
             }
-            std::thread::sleep(START_STEP);
+            std::thread::sleep(
+                end.saturating_duration_since(Instant::now())
+                    .min(START_STEP),
+            );
         }
         Err(Error::Silent(self.log_path()))
     }

@@ -1,0 +1,724 @@
+//! Translate wire calls to the writer and to the committed views.
+
+use std::fmt::Write;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
+
+use hall_core::engine::{Control, Refusal, Reply};
+use hall_core::entry::{RequestId, SeatId, TalkId};
+use hall_core::integrity::word;
+use hall_core::talk::MAIN;
+use hall_core::text::{Field, escape};
+use hall_core::view::{self, Receipt, Viewer};
+use serde_json::json;
+use tokio::sync::Semaphore;
+
+use crate::door::{self, Needs};
+use crate::store::{self, Loaded, Store};
+use crate::wire::{Command, ReadItem, Response, Source};
+use crate::writer::{
+    self, Active, Answer, Answered, Ask, Call, NewTalk, Request, Snapshot, Writer,
+};
+
+const READERS: usize = 8;
+const CONTROL: &str = "Use a terminal or give the lead word for this talk.";
+const LEAD: &str = "Give the lead word for this talk. Run hall due TALK --words --lead WORD.";
+const WORD: &str = "Invalid seat or lead word. Check the word and run the same command again.";
+
+#[derive(Debug)]
+pub enum Refused {
+    Writer(writer::Error),
+    Word,
+    Code,
+    Door(&'static str),
+}
+
+impl From<writer::Error> for Refused {
+    fn from(error: writer::Error) -> Self {
+        Self::Writer(error)
+    }
+}
+
+impl Refused {
+    pub fn bad_word(&self) -> bool {
+        matches!(self, Self::Word | Self::Code)
+    }
+
+    pub fn response(self) -> Response {
+        match self {
+            Self::Writer(error) => Response::text(error.exit(), error.to_string()),
+            Self::Word => Response::text(2, WORD),
+            Self::Code => Response::text(2, "Not saved. Invalid act code. Run hall next WORD."),
+            Self::Door(text) => Response::text(5, text),
+        }
+    }
+}
+
+type Result<T> = std::result::Result<T, Refused>;
+
+#[derive(Clone)]
+pub struct Dispatch {
+    pub writer: Writer,
+    home: PathBuf,
+    owner: u32,
+    readers: Arc<Semaphore>,
+}
+
+impl Dispatch {
+    pub fn new(writer: Writer, home: PathBuf, owner: u32) -> Self {
+        Self {
+            writer,
+            home,
+            owner,
+            readers: Arc::new(Semaphore::new(READERS)),
+        }
+    }
+
+    pub fn snapshot(&self) -> Arc<Snapshot> {
+        self.writer.subscribe().borrow().clone()
+    }
+
+    async fn read<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(Store) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let permit = self
+            .readers
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| writer::Error::Busy)?;
+        let home = self.home.clone();
+        let owner = self.owner;
+        tokio::task::spawn_blocking(move || {
+            let store = Store::reader(&home, owner).map_err(store_error)?;
+            let result = work(store);
+            drop(permit);
+            result
+        })
+        .await
+        .map_err(|_| writer::Error::Offline)?
+    }
+
+    pub async fn lookup(&self, state: &Snapshot, id: TalkId) -> Result<Option<Active>> {
+        if state.offline {
+            return Err(writer::Error::Offline.into());
+        }
+        if state.damaged.contains(&id) {
+            return Err(writer::Error::Damaged.into());
+        }
+        if let Some(active) = state.open.get(&id) {
+            return Ok(Some(active.clone()));
+        }
+        self.read(move |store| {
+            Ok(store
+                .replay(&id)
+                .map_err(|_| writer::Error::Damaged)?
+                .map(|saved| Active {
+                    saved: Arc::new(saved),
+                    anchor: Instant::now(),
+                    frozen: false,
+                }))
+        })
+        .await
+    }
+
+    pub async fn seat(&self, raw: &str) -> Result<(TalkId, SeatId)> {
+        let (id, raw_seat) = word_prefix(raw).ok_or(Refused::Word)?;
+        let seat = raw_seat
+            .strip_prefix('s')
+            .and_then(|s| s.parse().ok())
+            .and_then(SeatId::new)
+            .ok_or(Refused::Word)?;
+        let active = self
+            .lookup(&self.snapshot(), id.clone())
+            .await?
+            .ok_or(Refused::Word)?;
+        let saved = &active.saved;
+        let roster = saved.talk.roster().ok_or(writer::Error::Damaged)?;
+        if !roster.seats.contains(&seat) || !same_word(raw, &word(&id, Some(seat), &saved.key)) {
+            return Err(Refused::Word);
+        }
+        Ok((id, seat))
+    }
+
+    async fn control(&self, id: &TalkId, source: Source, lead: Option<String>) -> Result<Control> {
+        if let Some(lead) = lead {
+            if word_prefix(&lead).is_none_or(|(talk, name)| &talk != id || name != "lead") {
+                return Err(Refused::Word);
+            }
+            let active = self
+                .lookup(&self.snapshot(), id.clone())
+                .await?
+                .ok_or(Refused::Word)?;
+            check_lead(&active.saved, &lead)?;
+            return Ok(Control::Lead(source.into()));
+        }
+        if door::terminal(source) {
+            return Ok(Control::Terminal);
+        }
+        Err(Refused::Door(CONTROL))
+    }
+
+    pub async fn submit(&self, request: Request, who: Who) -> Result<Response> {
+        let answer = self.writer.try_submit(request)?;
+        #[cfg(debug_assertions)]
+        super::probe::event("queued");
+        let answer = answer.await.map_err(|_| writer::Error::Offline)?;
+        if matches!(answer, Err(writer::Error::NoTalk)) && matches!(who, Who::Code(..)) {
+            return Err(Refused::Code);
+        }
+        match answer? {
+            Answered::Opened(open) => Ok(opened(open)),
+            Answered::View(view) => output(view),
+            Answered::Act(Reply::Refused(Refusal::Code), _) => Err(Refused::Code),
+            Answered::Act(reply, saved) => receipt(&saved, reply, who),
+        }
+    }
+
+    pub async fn call(&self, source: Source, command: Command) -> Result<Response> {
+        let fields = before_access(&command);
+        if !fields.is_empty() {
+            writer::check_text(&fields, &self.snapshot())?;
+        }
+        let need = door::needs(&command);
+        let door = source.into();
+        let (id, call, who) = match command {
+            Command::Serve {} => {
+                return Ok(Response::text(
+                    0,
+                    super::open_text(env!("CARGO_PKG_VERSION")),
+                ));
+            }
+            Command::Open {
+                id,
+                question,
+                options,
+                seats,
+                width,
+                ruling,
+                stay,
+                again,
+                families,
+            } => {
+                return self
+                    .submit(
+                        Request::Open(NewTalk {
+                            id: request_id(id)?,
+                            question,
+                            options,
+                            seats,
+                            width,
+                            ruling,
+                            stay,
+                            again,
+                            families,
+                            door,
+                        }),
+                        Who::Person,
+                    )
+                    .await;
+            }
+            Command::Join { word, family } => {
+                let (id, seat) = self.seat(&word).await?;
+                (id, Call::Join { seat, family, door }, Who::Seat(seat))
+            }
+            Command::Next { word, wait } => {
+                let (id, seat) = self.seat(&word).await?;
+                return self
+                    .show(
+                        id,
+                        seat,
+                        source,
+                        Ask::Next {
+                            wait,
+                            relay: matches!(source, Source::Relay),
+                        },
+                    )
+                    .await;
+            }
+            Command::Read { word, item } => {
+                let (id, seat) = self.seat(&word).await?;
+                let ask = match item {
+                    ReadItem::Page(page) => Ask::Page { page, wait: false },
+                    ReadItem::Entry(id) => Ask::Entry(id),
+                };
+                return self.show(id, seat, source, ask).await;
+            }
+            Command::Say { code, head, body } => {
+                let id = code
+                    .split_once('-')
+                    .and_then(|(id, _)| talk_id(id).ok())
+                    .ok_or(Refused::Code)?;
+                let (answer, pass) = if matches!(source, Source::Relay) {
+                    let pass = body.trim() == "pass";
+                    (Answer::Relay(body), pass)
+                } else {
+                    let pass = head == ["pass"];
+                    (Answer::Cli { head, body }, pass)
+                };
+                (
+                    id,
+                    Call::Say {
+                        code: code.clone(),
+                        answer,
+                        door,
+                    },
+                    Who::Code(code, pass),
+                )
+            }
+            Command::Order {
+                talk,
+                id,
+                text,
+                from,
+                retire,
+                lead,
+            } => {
+                let talk = talk_id(&talk)?;
+                let actor = self.control(&talk, source, lead).await?;
+                (
+                    talk,
+                    Call::Order {
+                        id: request_id(id)?,
+                        actor,
+                        text,
+                        from,
+                        retire,
+                    },
+                    Who::Control(actor),
+                )
+            }
+            Command::Rule {
+                talk,
+                id,
+                run,
+                choice,
+                reason,
+                lead,
+            } => {
+                let talk = talk_id(&talk)?;
+                let actor = self.control(&talk, source, lead).await?;
+                (
+                    talk,
+                    Call::Rule {
+                        id: request_id(id)?,
+                        actor,
+                        run,
+                        choice,
+                        reason,
+                    },
+                    Who::Control(actor),
+                )
+            }
+            Command::Stop {
+                talk,
+                id,
+                reason,
+                lead,
+            } => {
+                let talk = talk_id(&talk)?;
+                let actor = self.control(&talk, source, lead).await?;
+                (
+                    talk,
+                    Call::Stop {
+                        id: request_id(id)?,
+                        actor,
+                        reason,
+                    },
+                    Who::Control(actor),
+                )
+            }
+            Command::Run { talk, lead } => {
+                self.control(&talk_id(&talk)?, source, lead).await?;
+                return Ok(Response::text(
+                    2,
+                    "Run is not yet possible in this version. Run hall due TALK.",
+                ));
+            }
+            Command::Due {
+                talk,
+                json,
+                words,
+                lead,
+            } => {
+                if need == Needs::Lead && lead.is_none() {
+                    return Err(Refused::Door(LEAD));
+                }
+                return self.due(talk_id(&talk)?, json, words, lead).await;
+            }
+            Command::Result { talk, json } => {
+                return self
+                    .view(
+                        talk_id(&talk)?,
+                        if json {
+                            view::Request::ResultJson(())
+                        } else {
+                            view::Request::Result(())
+                        },
+                    )
+                    .await;
+            }
+            Command::Why { talk, entry } => {
+                return self.view(talk_id(&talk)?, view::Request::Why(entry)).await;
+            }
+            Command::Watch { talk, .. } => {
+                return self
+                    .watch(&self.snapshot(), talk.as_deref())
+                    .await
+                    .map(|(response, _)| response);
+            }
+            Command::Verify { talk } => {
+                return self.verify(talk.as_deref().map(talk_id).transpose()?).await;
+            }
+            Command::ServeStop {} => return Err(writer::Error::Input.into()),
+        };
+        self.submit(Request::Talk { id, call }, who).await
+    }
+
+    pub async fn show(
+        &self,
+        id: TalkId,
+        seat: SeatId,
+        source: Source,
+        ask: Ask,
+    ) -> Result<Response> {
+        self.submit(
+            Request::Talk {
+                id,
+                call: Call::Show {
+                    seat,
+                    door: source.into(),
+                    ask,
+                },
+            },
+            Who::Seat(seat),
+        )
+        .await
+    }
+
+    async fn active(&self, id: TalkId) -> Result<Active> {
+        self.lookup(&self.snapshot(), id)
+            .await?
+            .ok_or_else(|| writer::Error::Input.into())
+    }
+
+    async fn due(
+        &self,
+        id: TalkId,
+        json: bool,
+        words: bool,
+        lead: Option<String>,
+    ) -> Result<Response> {
+        let active = self.active(id.clone()).await?;
+        let saved = &active.saved;
+        if let Some(lead) = lead {
+            check_lead(saved, &lead)?;
+        }
+        let request = if json {
+            view::Request::DueJson(())
+        } else {
+            view::Request::Due(())
+        };
+        let mut answer = render(saved, Viewer::Person, request)?;
+        if words {
+            let mut entries = Vec::new();
+            let due = saved.talk.due(MAIN).ok_or(writer::Error::Damaged)?;
+            for seat in due.seats {
+                let word = word(&id, Some(seat), &saved.key);
+                writeln!(answer.text, "{seat} {word}").map_err(|_| writer::Error::Damaged)?;
+                entries.push(json!({"seat":seat,"word":word}));
+            }
+            if let Some(serde_json::Value::Object(data)) = &mut answer.data {
+                data.insert("words".into(), json!(entries));
+            }
+        }
+        Ok(answer)
+    }
+
+    async fn view(&self, id: TalkId, request: view::Request<'_>) -> Result<Response> {
+        let active = self.active(id).await?;
+        render(&active.saved, Viewer::Person, request)
+    }
+
+    pub async fn watch(&self, state: &Snapshot, talk: Option<&str>) -> Result<(Response, bool)> {
+        if state.offline {
+            return Err(writer::Error::Offline.into());
+        }
+        if let Some(talk) = talk {
+            let active = self
+                .lookup(state, talk_id(talk)?)
+                .await?
+                .ok_or(writer::Error::Input)?;
+            let ended = active.saved.ended;
+            return Ok((watch_line(&active)?, ended));
+        }
+        let mut text = String::new();
+        for active in state.open.values() {
+            text.push_str(&watch_line(active)?.text);
+        }
+        for id in &state.damaged {
+            writeln!(
+                text,
+                "{}: This talk has damaged rows. Run hall verify.",
+                id.as_str()
+            )
+            .map_err(|_| writer::Error::Damaged)?;
+        }
+        if state.invalid_open != 0 {
+            text.push_str("Some talks have damaged ids. Run hall verify.\n");
+        }
+        if text.is_empty() {
+            text.push_str("No open talks. Run hall open decision QUESTION.\n");
+        }
+        Ok((Response::text(0, text), state.open.is_empty()))
+    }
+
+    async fn verify(&self, id: Option<TalkId>) -> Result<Response> {
+        self.read(move |store| {
+            let mut damaged = 0usize;
+            let mut checked = 0usize;
+            store.verify(id.as_ref(), |_, result| {
+                checked = checked.saturating_add(1);
+                damaged = damaged.saturating_add(usize::from(result.is_err()));
+            }).map_err(store_error)?;
+            Ok(if damaged == 0 {
+                Response::text(0, format!("Checked {checked} talks. No damage found. Run hall watch."))
+            } else {
+                Response::text(1, format!("Checked {checked} talks. {damaged} have damage. Keep the store for inspection."))
+            })
+        }).await
+    }
+}
+
+pub enum Who {
+    Person,
+    Seat(SeatId),
+    Code(String, bool),
+    Control(Control),
+}
+
+fn receipt(saved: &Loaded, reply: Reply, who: Who) -> Result<Response> {
+    let (viewer, pass) = match who {
+        Who::Person | Who::Control(Control::Terminal) => (Viewer::Person, false),
+        Who::Control(Control::Lead(_)) => (Viewer::Lead, false),
+        Who::Seat(seat) => (Viewer::Seat(seat), false),
+        Who::Code(code, pass) => match saved.talk.act_seat(&code, &saved.key) {
+            Some(seat) => (Viewer::Seat(seat), pass),
+            None => (Viewer::Person, false),
+        },
+    };
+    let word = match viewer {
+        Viewer::Seat(seat) => Some(word(saved.talk.id(), Some(seat), &saved.key)),
+        Viewer::Person | Viewer::Lead => None,
+    };
+    render(
+        saved,
+        viewer,
+        view::Request::Receipt(Receipt {
+            reply,
+            word: word.as_deref(),
+            submitted_pass: pass,
+        }),
+    )
+}
+
+fn opened(open: writer::Opened) -> Response {
+    let talk = open.id.as_str();
+    let mut text = format!(
+        "Opened {talk}. Saved as {}.\nLead word: {}\n",
+        open.entry, open.lead
+    );
+    let mut seats = Vec::new();
+    for (seat, word, family) in open.seats {
+        text.push_str(&format!("{seat}: hall join {word}"));
+        if let Some(family) = &family {
+            text.push_str(&format!(" --family {}", escape(family)));
+        }
+        text.push('\n');
+        seats.push(json!({"seat":seat,"word":word,"family":family}));
+    }
+    text.push_str(&format!("Run hall watch {talk}.\n"));
+    if !open.words_saved {
+        text.push_str("The talk was saved, but the words file was not. Run the same hall open command again.\n");
+    }
+    let mut answer = Response::text(0, text);
+    answer.data = Some(
+        json!({"talk":talk,"entry":open.entry,"lead":open.lead,"seats":seats,"words_saved":open.words_saved}),
+    );
+    answer
+}
+
+fn watch_line(active: &Active) -> Result<Response> {
+    render(
+        &active.saved,
+        Viewer::Person,
+        view::Request::Watch(active.elapsed(Instant::now())),
+    )
+}
+
+fn render(saved: &Loaded, viewer: Viewer, request: view::Request<'_>) -> Result<Response> {
+    output(view::render(&saved.talk, MAIN, viewer, request).map_err(|_| writer::Error::Damaged)?)
+}
+
+fn output(view: view::Output) -> Result<Response> {
+    let mut response = Response::text(view.exit, view.text);
+    response.data = if let Some(data) = view.data {
+        Some(serde_json::to_value(data).map_err(|_| writer::Error::Damaged)?)
+    } else {
+        view.page
+            .map(|page| json!({"pages":page.pages,"code":page.act_code}))
+    };
+    Ok(response)
+}
+
+fn check_lead(saved: &Loaded, lead: &str) -> Result<()> {
+    if same_word(lead, &word(saved.talk.id(), None, &saved.key)) {
+        Ok(())
+    } else {
+        Err(Refused::Word)
+    }
+}
+
+fn same_word(a: &str, b: &str) -> bool {
+    a.len() == b.len()
+        && a.bytes()
+            .zip(b.bytes())
+            .fold(0, |diff, (a, b)| diff | (a ^ b))
+            == 0
+}
+
+fn word_prefix(raw: &str) -> Option<(TalkId, &str)> {
+    if raw.len() > 160 {
+        return None;
+    }
+    let (id, rest) = raw.split_once('-')?;
+    let (name, _) = rest.split_once('-')?;
+    Some((TalkId::parse(id)?, name))
+}
+
+pub fn talk_id(id: &str) -> Result<TalkId> {
+    if id.len() > 160 {
+        return Err(writer::Error::Input.into());
+    }
+    TalkId::parse(id).ok_or_else(|| writer::Error::Input.into())
+}
+
+fn request_id(id: String) -> Result<RequestId> {
+    RequestId::new(id).ok_or_else(|| writer::Error::Input.into())
+}
+
+fn store_error(error: store::Error) -> Refused {
+    match error {
+        store::Error::Damage => writer::Error::Damaged.into(),
+        _ => writer::Error::Offline.into(),
+    }
+}
+
+// The writer checks again against the state of the batch.
+fn before_access(call: &Command) -> Vec<(Field, &str)> {
+    match call {
+        Command::Join { family, .. } => family
+            .iter()
+            .map(|family| (Field::Family, family.as_str()))
+            .collect(),
+        Command::Say { code, head, body } => [
+            (Field::AnswerHead, code.as_str()),
+            (Field::Answer, body.as_str()),
+        ]
+        .into_iter()
+        .chain(head.iter().map(|value| (Field::AnswerHead, value.as_str())))
+        .collect(),
+        Command::Order { id, text, from, .. } => [
+            (Field::AnswerHead, id.as_str()),
+            (Field::Order, text.as_str()),
+        ]
+        .into_iter()
+        .chain(from.iter().map(|value| (Field::Order, value.as_str())))
+        .collect(),
+        Command::Rule { id, reason, .. } => vec![
+            (Field::AnswerHead, id.as_str()),
+            (Field::Reason, reason.as_str()),
+        ],
+        Command::Stop { id, reason, .. } => [(Field::AnswerHead, id.as_str())]
+            .into_iter()
+            .chain(reason.iter().map(|value| (Field::Reason, value.as_str())))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    #[test]
+    fn a_ninth_reader_is_refused_and_slots_are_reused() {
+        let dir = tempfile::tempdir().unwrap_or_else(|error| panic!("{error}"));
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+            .unwrap_or_else(|error| panic!("{error}"));
+
+        let owner = rustix::process::geteuid().as_raw();
+        let (writer, join) = writer::start(
+            dir.path().to_path_buf(),
+            owner,
+            writer::Clock::default(),
+            writer::free_space,
+            writer::Hooks::default(),
+        )
+        .unwrap_or_else(|error| panic!("{error}"));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap_or_else(|error| panic!("{error}"));
+        runtime.block_on(async {
+            let dispatch = Dispatch::new(writer.clone(), dir.path().to_path_buf(), owner);
+            let (entered, mut running) = tokio::sync::mpsc::channel(8);
+            let mut jobs = Vec::new();
+            for _ in 0..8 {
+                let dispatch = dispatch.clone();
+                let entered = entered.clone();
+                let (release, wait) = mpsc::channel();
+                let job = tokio::spawn(async move {
+                    dispatch
+                        .read(move |_| {
+                            entered
+                                .blocking_send(())
+                                .map_err(|_| writer::Error::Offline)?;
+                            wait.recv_timeout(Duration::from_secs(4))
+                                .map_err(|_| writer::Error::Offline)?;
+                            Ok(())
+                        })
+                        .await
+                });
+                jobs.push((release, job));
+            }
+            for _ in 0..8 {
+                assert!(
+                    tokio::time::timeout(Duration::from_secs(2), running.recv())
+                        .await
+                        .is_ok_and(|event| event.is_some())
+                );
+            }
+            assert!(matches!(
+                dispatch.verify(None).await,
+                Err(Refused::Writer(writer::Error::Busy))
+            ));
+            for (release, job) in jobs {
+                assert!(release.send(()).is_ok());
+                assert!(
+                    tokio::time::timeout(Duration::from_secs(4), job)
+                        .await
+                        .is_ok_and(|reply| reply.is_ok_and(|reply| reply.is_ok()))
+                );
+            }
+            assert!(dispatch.verify(None).await.is_ok());
+        });
+        writer.shutdown();
+        assert!(join.join().is_ok_and(|result| result.is_ok()));
+    }
+}

@@ -89,7 +89,7 @@ fn opened(response: Response) -> Opened {
 
 fn act(response: Response) -> Reply {
     match response.unwrap() {
-        Answered::Act(reply) => reply,
+        Answered::Act(reply, _) => reply,
         _ => panic!("no act receipt"),
     }
 }
@@ -423,7 +423,7 @@ fn an_unsaved_stop_freezes_the_talk_without_a_stopped_receipt() {
     assert!(matches!(submit(&mut session, act), Err(Error::Frozen)));
     assert!(matches!(
         submit(&mut session, stop(&id, "stop")),
-        Ok(Answered::Act(Reply::Saved(_)))
+        Ok(Answered::Act(Reply::Saved(_), _))
     ));
 }
 

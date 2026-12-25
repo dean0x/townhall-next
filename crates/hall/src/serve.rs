@@ -1,59 +1,54 @@
 //! The one process that serves a home.
 
+#[cfg(debug_assertions)]
+mod probe;
+mod requests;
+
+use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{self, Write};
-use std::os::unix::net::UnixStream as StdUnixStream;
-use std::path::Path;
+use std::io::Write;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use hall_core::text::escape;
-use rustix::process::setsid;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use hall_core::entry::{SeatId, TalkId};
+use hall_core::talk::MAIN;
+use rustix::process::{Resource, getrlimit, setrlimit, setsid};
+use tokio::io::{AsyncWrite, BufReader};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::runtime::{Builder, Runtime};
+use tokio::runtime::Builder;
+use tokio::sync::{Semaphore, oneshot, watch};
+use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
 
+use crate::door::{self, Needs};
 use crate::host::{self, Error, Home};
+use crate::wire::{self, Command, Greeting, Hello, Lines, Request, Response, Source};
+use crate::writer::{self, Ask, Clock};
+use requests::{Dispatch, Refused};
 
-const GREETING: &str = concat!("hall ", env!("CARGO_PKG_VERSION"), "\n");
-const LINE_CAP: u64 = 256;
-const CALL_TIME: Duration = Duration::from_secs(3);
-/// The wait after a failed accept, for example at a full file table.
+const CONNECTIONS: usize = 4096;
+const RESERVED: usize = 32;
+const BAD_WORDS: usize = 5;
+const FILES: u64 = 8192;
+const FIRST_LINE: Duration = Duration::from_secs(3);
+const IDLE: Duration = Duration::from_secs(15);
+const NEXT_WAIT: Duration = Duration::from_secs(100);
 const ACCEPT_PAUSE: Duration = Duration::from_millis(10);
+const DRAIN: Duration = Duration::from_secs(8);
+const MAX_REQUESTS: usize = 65_536;
+const MAX_UPDATES: usize = 100_000;
 
-/// Start the process if none serves the home. Return its greeting.
 pub fn open(home: &Home) -> Result<String, Error> {
-    let socket = match home.connect()? {
-        Some(socket) => socket,
-        None => home.start()?,
-    };
-    let runtime = runtime(home, &mut Builder::new_current_thread())?;
-    runtime.block_on(read_greeting(socket, home.owner(), &home.log_path()))
+    crate::client::greet(home).map(|answer| open_text(&answer.version))
 }
 
-async fn read_greeting(socket: StdUnixStream, owner: u32, log: &Path) -> Result<String, Error> {
-    let greeting: io::Result<String> = async {
-        socket.set_nonblocking(true)?;
-        let socket = UnixStream::from_std(socket)?;
-        if !is_user(&socket, owner)? {
-            return Err(io::ErrorKind::PermissionDenied.into());
-        }
-        let mut line = String::new();
-        let mut reader = BufReader::new(socket.take(LINE_CAP));
-        timeout(CALL_TIME, reader.read_line(&mut line)).await??;
-        Ok(line)
-    }
-    .await;
-    match greeting {
-        Ok(line) if line.starts_with("hall ") && line.ends_with('\n') => {
-            Ok(format!("The hall is open: {}", escape(line.trim_end())))
-        }
-        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => Err(Error::OtherUser),
-        Ok(_) | Err(_) => Err(Error::Silent(log.to_path_buf())),
-    }
+pub fn open_text(version: &str) -> String {
+    format!(
+        "The hall is open: hall {}",
+        hall_core::text::escape(version)
+    )
 }
 
-/// Serve until the process ends. Return at once if another process serves the home.
 pub fn run(home: &Home) -> Result<(), Error> {
     home.prepare()?;
     host::keep_new_files_private();
@@ -61,110 +56,464 @@ pub fn run(home: &Home) -> Result<(), Error> {
         return Ok(());
     };
     let mut log = home.log()?;
-    // Without its own session the process dies with the session that started it.
-    setsid().map_err(|error| Error::Start(error.to_string()))?;
-    std::env::set_current_dir("/").map_err(|error| Error::Start(error.to_string()))?;
-    let socket = home.bind(&lock)?;
-    let runtime = runtime(home, &mut Builder::new_multi_thread())?;
-    runtime.block_on(async {
-        let listener =
-            UnixListener::from_std(socket).map_err(|error| Error::Start(error.to_string()))?;
-        note(&mut log, "ready");
-        accept(listener, home.owner()).await
-    })
+    let result = run_locked(home, &lock, &mut log);
+    match &result {
+        Ok(()) => note(&mut log, "stop"),
+        Err(Error::Start(reason)) => note(&mut log, reason),
+        Err(_) => note(
+            &mut log,
+            "The process could not serve its home. Run hall serve.",
+        ),
+    }
+    result
 }
 
-/// Only accept here. The work of a connection never holds up the next one.
-async fn accept(listener: UnixListener, owner: u32) -> Result<(), Error> {
-    loop {
-        match listener.accept().await {
-            Ok((socket, _)) => {
-                if is_user(&socket, owner).is_ok_and(|own| own) {
-                    tokio::spawn(greet(socket));
-                }
-            }
-            Err(_) => sleep(ACCEPT_PAUSE).await,
+fn run_locked(home: &Home, lock: &host::Lock, log: &mut File) -> Result<(), Error> {
+    setsid().map_err(start_error)?;
+    std::env::set_current_dir("/").map_err(start_error)?;
+    let mut files = getrlimit(Resource::Nofile);
+    files.current = Some(file_target(files.maximum));
+    setrlimit(Resource::Nofile, files).map_err(start_error)?;
+    let socket = home.bind(lock)?;
+    let runtime = Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .map_err(start_error)?;
+    note(log, "start");
+    let result = runtime.block_on(async {
+        let listener = UnixListener::from_std(socket).map_err(start_error)?;
+        #[cfg(debug_assertions)]
+        let hooks = probe::configure(home)?;
+        #[cfg(not(debug_assertions))]
+        let hooks = writer::Hooks::default();
+        // While replay takes place, the socket keeps its pending connections.
+        let (writer, thread) = writer::start(
+            home.dir().to_path_buf(),
+            home.owner(),
+            Clock::default(),
+            writer::free_space,
+            hooks,
+        )
+        .map_err(writer::Failure::from)
+        .map_err(start_error)?;
+        let state = Dispatch::new(writer, home.dir().to_path_buf(), home.owner());
+        let joined = tokio::task::spawn_blocking(move || {
+            thread
+                .join()
+                .map_err(|_| {
+                    Error::Start("The writer ended without an answer. Run hall serve.".into())
+                })?
+                .map_err(start_error)
+        });
+        accept(listener, Server::new(state, home.owner()), joined).await
+    });
+    runtime.shutdown_timeout(DRAIN);
+    result
+}
+
+fn start_error(error: impl ToString) -> Error {
+    Error::Start(error.to_string())
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Life {
+    Running,
+    Draining,
+    Stopped,
+    Failed,
+}
+
+struct Server {
+    dispatch: Dispatch,
+    owner: u32,
+    life: watch::Sender<Life>,
+    waits: Waits,
+    connections: Arc<Semaphore>,
+}
+
+impl Server {
+    fn new(dispatch: Dispatch, owner: u32) -> Self {
+        Self {
+            dispatch,
+            owner,
+            life: watch::channel(Life::Running).0,
+            waits: Waits::default(),
+            connections: peer_slots(),
         }
     }
 }
 
-async fn greet(mut socket: UnixStream) {
-    // The other side may already be gone. Nothing was promised to it.
-    drop(
-        timeout(CALL_TIME, async {
-            socket.write_all(GREETING.as_bytes()).await?;
-            // Stay open until the client has checked the user and gone.
-            socket.read(&mut [0; 1]).await
-        })
-        .await,
-    );
-}
-
-/// The Mac knows the user only while the other side is open.
-fn is_user(socket: &UnixStream, owner: u32) -> io::Result<bool> {
-    Ok(socket.peer_cred()?.uid() == owner)
-}
-
-fn runtime(home: &Home, builder: &mut Builder) -> Result<Runtime, Error> {
-    builder.enable_all().build().map_err(|source| Error::Io {
-        path: home.log_path(),
-        source,
+async fn accept(
+    listener: UnixListener,
+    server: Server,
+    mut joined: tokio::task::JoinHandle<Result<(), Error>>,
+) -> Result<(), Error> {
+    let server = Arc::new(server);
+    let mut life = server.life.subscribe();
+    let mut peers = JoinSet::new();
+    let result = loop {
+        tokio::select! {
+            biased;
+            result = &mut joined => break result.map_err(start_error).and_then(|result| result),
+            change = life.changed() => {
+                if change.is_err() || *life.borrow() != Life::Running {
+                    server.dispatch.writer.shutdown();
+                    break joined.await.map_err(start_error).and_then(|result| result);
+                }
+            }
+            done = peers.join_next(), if !peers.is_empty() => drop(done),
+            accepted = listener.accept() => match accepted {
+                Ok((socket, _)) => spawn_peer(&mut peers, server.clone(), socket),
+                Err(_) => sleep(ACCEPT_PAUSE).await,
+            }
+        }
+    };
+    drop(listener);
+    server.life.send_replace(if result.is_ok() {
+        Life::Stopped
+    } else {
+        Life::Failed
+    });
+    if timeout(DRAIN, async {
+        for _ in 0..CONNECTIONS {
+            if peers.join_next().await.is_none() {
+                break;
+            }
+        }
     })
+    .await
+    .is_err()
+    {
+        peers.abort_all();
+    }
+    result
 }
 
-/// A full disk must not end the process, so a lost line of the log is accepted.
+fn admit(slots: &Arc<Semaphore>) -> Option<(tokio::sync::OwnedSemaphorePermit, bool)> {
+    let permit = slots.clone().try_acquire_owned().ok()?;
+    Some((permit, slots.available_permits() < RESERVED))
+}
+
+fn spawn_peer(peers: &mut JoinSet<()>, server: Arc<Server>, socket: UnixStream) {
+    let Some((permit, reserved)) = admit(&server.connections) else {
+        return;
+    };
+    peers.spawn(async move {
+        connection(socket, &server, reserved).await;
+        drop(permit);
+    });
+}
+
+async fn connection(socket: UnixStream, server: &Server, reserved: bool) {
+    if !wire::is_user(&socket, server.owner).is_ok_and(|same| same) {
+        return;
+    }
+    let (input, mut out) = socket.into_split();
+    let mut reader = Lines::new(BufReader::new(input));
+    let mut life = server.life.subscribe();
+    let greeting = Greeting {
+        protocol: wire::PROTOCOL,
+        version: env!("CARGO_PKG_VERSION").into(),
+    };
+    if !send(&mut out, &greeting).await {
+        return;
+    }
+    let hello = timeout(FIRST_LINE, reader.read::<Hello>()).await;
+    match hello {
+        Ok(Ok(Some(hello))) if hello.protocol == wire::PROTOCOL => (),
+        Ok(Ok(Some(_))) => {
+            send(&mut out, &Response::text(5, wire::INCOMPATIBLE)).await;
+            return;
+        }
+        Ok(Err(error)) => {
+            refuse_frame(&mut out, &error).await;
+            return;
+        }
+        _ => return,
+    }
+    let mut wrong = 0;
+    for _ in 0..MAX_REQUESTS {
+        if *life.borrow_and_update() != Life::Running {
+            return;
+        }
+        let request = tokio::select! {
+            biased;
+            _ = life.changed() => return,
+            line = timeout(IDLE, reader.read::<Request>()) => match line {
+                Ok(Ok(Some(request))) => request,
+                Ok(Err(error)) => {
+                    if !refuse_frame(&mut out, &error).await || !matches!(error, wire::Error::Frame) { return; }
+                    continue;
+                }
+                _ => return,
+            }
+        };
+        if reserved && !request.call.priority() {
+            if !send(&mut out, &Refused::from(writer::Error::Busy).response()).await {
+                return;
+            }
+            continue;
+        }
+        if door::needs(&request.call) == Needs::Terminal {
+            if door::terminal(request.door) {
+                if server.life.send_if_modified(|life| {
+                    if *life != Life::Running {
+                        return false;
+                    }
+                    *life = Life::Draining;
+                    true
+                }) {
+                    // Close the writer gate as soon as this request is accepted.
+                    server.dispatch.writer.shutdown();
+                    #[cfg(debug_assertions)]
+                    probe::event("draining");
+                }
+                let response = stopped(&mut life).await;
+                send(&mut out, &response).await;
+                return;
+            }
+            if !send(
+                &mut out,
+                &Response::text(5, "Use a terminal to run hall serve --stop."),
+            )
+            .await
+            {
+                return;
+            }
+            continue;
+        }
+        let result = match request.call {
+            Command::Next { word, wait: true } => {
+                tokio::select! {
+                    biased;
+                    _ = reader.interrupted() => return,
+                    answer = next(server, &word, request.door) => answer,
+                }
+            }
+            Command::Watch { talk, follow: true } => {
+                tokio::select! {
+                    biased;
+                    _ = reader.interrupted() => return,
+                    open = follow(&server.dispatch, talk.as_deref(), &mut out) => if !open { return; },
+                }
+                continue;
+            }
+            call => server.dispatch.call(request.door, call).await,
+        };
+        let response = match result {
+            Ok(response) => response,
+            Err(error) => {
+                wrong += usize::from(error.bad_word());
+                error.response()
+            }
+        };
+        if !send(&mut out, &response).await || wrong >= BAD_WORDS {
+            return;
+        }
+    }
+}
+
+async fn stopped(life: &mut watch::Receiver<Life>) -> Response {
+    match life
+        .wait_for(|life| matches!(life, Life::Stopped | Life::Failed))
+        .await
+        .as_deref()
+    {
+        Ok(Life::Stopped) => {
+            Response::text(0, "The hall stopped. Run hall serve to start it again.")
+        }
+        _ => Refused::from(writer::Error::Offline).response(),
+    }
+}
+
+async fn refuse_frame(out: &mut (impl AsyncWrite + Unpin), error: &wire::Error) -> bool {
+    if matches!(error, wire::Error::Io(_)) {
+        return false;
+    }
+    send(out, &Response::text(2, error.to_string())).await
+}
+
+async fn send(out: &mut (impl AsyncWrite + Unpin), value: &impl serde::Serialize) -> bool {
+    timeout(FIRST_LINE, wire::write(out, value))
+        .await
+        .is_ok_and(|result| result.is_ok())
+}
+
+async fn next(server: &Server, word: &str, source: Source) -> Result<Response, Refused> {
+    let dispatch = &server.dispatch;
+    let (id, seat) = dispatch.seat(word).await?;
+    let (ticket, mut replaced) = server.waits.park((id.clone(), seat))?;
+    #[cfg(debug_assertions)]
+    probe::event("parked");
+    let mut state = dispatch.writer.subscribe();
+    let ask = Ask::Next {
+        wait: true,
+        relay: matches!(source, Source::Relay),
+    };
+    let delay = NEXT_WAIT;
+    #[cfg(debug_assertions)]
+    let delay = probe::wait_time(delay);
+
+    let answer = tokio::select! {
+        biased;
+        _ = &mut replaced => Ok(Response::text(0, "A newer wait took this seat. Run hall next WORD --wait.")),
+        done = timeout(delay, ready(&mut state, &id, seat)) => match done {
+            Ok(Ok(())) => dispatch.show(id, seat, source, ask).await,
+            Ok(Err(error)) => Err(error),
+            Err(_) => Ok(Response::text(0, "Nothing yet. Run hall next WORD --wait.")),
+        },
+    };
+    drop(ticket);
+    answer
+}
+
+async fn ready(
+    state: &mut watch::Receiver<Arc<writer::Snapshot>>,
+    id: &TalkId,
+    seat: SeatId,
+) -> Result<(), Refused> {
+    for _ in 0..MAX_UPDATES {
+        {
+            let snapshot = state.borrow_and_update();
+            if snapshot.offline {
+                return Err(writer::Error::Offline.into());
+            }
+            if snapshot.damaged.contains(id) {
+                return Err(writer::Error::Damaged.into());
+            }
+            let Some(active) = snapshot.open.get(id) else {
+                return Ok(());
+            };
+            if active.frozen {
+                return Err(writer::Error::Frozen.into());
+            }
+            let talk = &active.saved.talk;
+            let due = talk.due(MAIN).ok_or(writer::Error::Damaged)?;
+            let order = talk.newest_order();
+            if due.seats.contains(&seat) || order != 0 && talk.last_shown_order(seat) != Some(order)
+            {
+                return Ok(());
+            }
+        }
+        state.changed().await.map_err(|_| writer::Error::Offline)?;
+    }
+    Err(writer::Error::Busy.into())
+}
+
+async fn follow(
+    dispatch: &Dispatch,
+    talk: Option<&str>,
+    out: &mut (impl AsyncWrite + Unpin),
+) -> bool {
+    let mut state = dispatch.writer.subscribe();
+    let mut previous = String::new();
+    for _ in 0..MAX_UPDATES {
+        let snapshot = state.borrow_and_update().clone();
+        match dispatch.watch(&snapshot, talk).await {
+            Ok((mut response, ended)) => {
+                response.more = !ended;
+                if ended || response.text != previous {
+                    previous.clone_from(&response.text);
+                    if !send(out, &response).await {
+                        return false;
+                    }
+                    if ended {
+                        return true;
+                    }
+                }
+            }
+            Err(error) => return send(out, &error.response()).await,
+        }
+        if state.changed().await.is_err() {
+            break;
+        }
+    }
+    send(out, &Refused::from(writer::Error::Offline).response()).await
+}
+
+type Seat = (TalkId, SeatId);
+type WaitMap = BTreeMap<Seat, (Arc<()>, oneshot::Sender<()>)>;
+
+#[derive(Default)]
+struct Waits(Mutex<WaitMap>);
+
+impl Waits {
+    fn park(&self, seat: Seat) -> Result<(Ticket<'_>, oneshot::Receiver<()>), Refused> {
+        let mut waits = self.0.lock().map_err(|_| writer::Error::Offline)?;
+        let token = Arc::new(());
+        let (send, receive) = oneshot::channel();
+        if let Some((_, old)) = waits.insert(seat.clone(), (token.clone(), send)) {
+            drop(old);
+        }
+        Ok((
+            Ticket {
+                waits: self,
+                seat,
+                token,
+            },
+            receive,
+        ))
+    }
+}
+
+struct Ticket<'a> {
+    waits: &'a Waits,
+    seat: Seat,
+    token: Arc<()>,
+}
+
+impl Drop for Ticket<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut waits) = self.waits.0.lock()
+            && waits
+                .get(&self.seat)
+                .is_some_and(|(token, _)| Arc::ptr_eq(token, &self.token))
+        {
+            waits.remove(&self.seat);
+        }
+        #[cfg(debug_assertions)]
+        probe::event("left");
+    }
+}
+
 fn note(log: &mut File, text: &str) {
+    // A lost log line must not stop the writer when the disk is full.
     drop(writeln!(log, "{text}"));
+}
+
+fn file_target(hard: Option<u64>) -> u64 {
+    hard.map_or(FILES, |maximum| maximum.min(FILES))
+}
+
+fn peer_slots() -> Arc<Semaphore> {
+    Arc::new(Semaphore::new(CONNECTIONS))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rustix::process::geteuid;
 
-    fn runtime() -> Runtime {
-        Builder::new_current_thread().enable_all().build().unwrap()
+    #[test]
+    fn the_last_thirty_two_places_are_reserved() {
+        let slots = peer_slots();
+        let permits: Vec<_> = (0..4096)
+            .map(|n| {
+                let (permit, reserved) =
+                    admit(&slots).unwrap_or_else(|| panic!("No place for peer {n}"));
+                assert_eq!(reserved, n >= 4064, "Wrong reserve at peer {n}");
+                permit
+            })
+            .collect();
+        assert!(admit(&slots).is_none());
+        drop(permits);
+        assert!(admit(&slots).is_some());
     }
 
     #[test]
-    fn a_connected_peer_matches_only_its_user() {
-        runtime().block_on(async {
-            let (_peer, socket) = UnixStream::pair().unwrap();
-            let owner = geteuid().as_raw();
-            assert!(is_user(&socket, owner).unwrap());
-            assert!(!is_user(&socket, owner + 1).unwrap());
-        });
-    }
-
-    #[test]
-    fn the_client_refuses_a_greeting_from_a_different_user() {
-        let (mut peer, socket) = StdUnixStream::pair().unwrap();
-        peer.write_all(b"hall 0.1.0\n").unwrap();
-        let result = runtime().block_on(read_greeting(
-            socket,
-            geteuid().as_raw() + 1,
-            Path::new("serve.log"),
-        ));
-        assert!(matches!(result, Err(Error::OtherUser)));
-    }
-
-    #[test]
-    fn a_peer_of_a_different_user_gets_no_greeting() {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("hall.sock");
-        runtime().block_on(async {
-            let listener = UnixListener::bind(&path).unwrap();
-            let server = tokio::spawn(accept(listener, geteuid().as_raw() + 1));
-            let mut peer = timeout(CALL_TIME, UnixStream::connect(&path))
-                .await
-                .unwrap()
-                .unwrap();
-            let count = timeout(CALL_TIME, peer.read(&mut [0; 1]))
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(count, 0);
-            server.abort();
-        });
+    fn the_file_limit_respects_the_hard_limit() {
+        for (hard, wanted) in [(Some(8191), 8191), (Some(8193), 8192), (None, 8192)] {
+            assert_eq!(file_target(hard), wanted);
+        }
     }
 }

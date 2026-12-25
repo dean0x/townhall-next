@@ -117,7 +117,7 @@ pub struct Opened {
 
 pub enum Answered {
     Opened(Opened),
-    Act(Reply),
+    Act(Reply, Arc<Loaded>),
     View(Output),
 }
 
@@ -149,12 +149,14 @@ pub enum Error {
     Full,
     #[error("The request is not valid. Run hall watch.")]
     Input,
+    #[error("No such talk. Run hall watch.")]
+    NoTalk,
 }
 
 impl Error {
     pub fn exit(&self) -> u8 {
         match self {
-            Self::Input | Self::Word(_) | Self::Secret(_) => 2,
+            Self::Input | Self::NoTalk | Self::Word(_) | Self::Secret(_) => 2,
             Self::Duplicate(_) | Self::Full => 3,
             _ => 5,
         }
@@ -818,7 +820,7 @@ impl Session {
         }
         let saved = store::replay(db, id)
             .map_err(|_| Error::Damaged)?
-            .ok_or(Error::Input)?;
+            .ok_or(Error::NoTalk)?;
         Ok(Active {
             saved: Arc::new(saved),
             anchor: (self.clock.awake)(),
@@ -1114,7 +1116,7 @@ fn pending_answer(work: Work, stop: bool) -> Pending {
 
 fn deliver(home: &Path, owner: u32, active: Active, reply: Candidate) -> Response {
     match reply {
-        Candidate::Act(value) => Ok(Answered::Act(value)),
+        Candidate::Act(value) => Ok(Answered::Act(value, active.saved)),
         Candidate::View(value) => Ok(Answered::View(value)),
         Candidate::Open { entry, families } => {
             let saved = active.saved;
@@ -1314,15 +1316,18 @@ impl Request {
 
     fn check(&self, state: &Snapshot) -> Result<(), Error> {
         self.size()?;
-        let fields = self.fields();
-        text::check_secrets(fields.iter().copied())?;
-        for (field, value) in fields {
-            if leaks_word(value, &state.open) {
-                return Err(Error::Word(field));
-            }
-        }
-        Ok(())
+        check_text(&self.fields(), state)
     }
+}
+
+pub fn check_text(fields: &[(Field, &str)], state: &Snapshot) -> Result<(), Error> {
+    text::check_secrets(fields.iter().copied())?;
+    for &(field, value) in fields {
+        if leaks_word(value, &state.open) {
+            return Err(Error::Word(field));
+        }
+    }
+    Ok(())
 }
 
 fn leaks_word(value: &str, open: &BTreeMap<TalkId, Active>) -> bool {

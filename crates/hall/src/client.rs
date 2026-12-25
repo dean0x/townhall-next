@@ -1,0 +1,269 @@
+//! The local client keeps the exact request bytes until it has an answer.
+
+mod pending;
+
+use std::io;
+use std::os::unix::net::UnixStream as Local;
+use std::time::{Duration, Instant};
+
+use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::net::UnixStream;
+use tokio::runtime::{Builder, Runtime};
+use tokio::time::{sleep, timeout};
+
+use crate::host::{Error, Home};
+use crate::wire::{self, Command, Greeting, Hello, Lines, Request, Response};
+
+const RETRY: Duration = Duration::from_secs(10);
+const FIRST: Duration = Duration::from_secs(15);
+const WAIT: Duration = Duration::from_secs(110);
+const MAX_TRIES: usize = 64;
+const MAX_FRAMES: usize = 100_000;
+
+pub fn greet(home: &Home) -> Result<Greeting, Error> {
+    let socket = match home.connect()? {
+        Some(socket) => socket,
+        None => home.start()?,
+    };
+    let runtime = runtime()?;
+    runtime.block_on(async {
+        let mut socket = connected(home, socket)?;
+        let mut lines = Lines::new(BufReader::new(&mut socket));
+        let answer = greeting(home, &mut lines, FIRST).await?;
+        let hello = Hello {
+            protocol: wire::PROTOCOL,
+        };
+        timeout(FIRST, wire::write(&mut socket, &hello))
+            .await
+            .map_err(|_| Error::Silent(home.log_path()))?
+            .map_err(|_| Error::Silent(home.log_path()))?;
+        Ok(answer)
+    })
+}
+
+/// Send one command. Follow delivers its intermediate views to the caller.
+pub fn call(home: &Home, request: Request, mut follow: impl FnMut(&Response)) -> Response {
+    match run(home, request, &mut follow) {
+        Ok(response) => response,
+        Err(error) => Response::text(5, error.to_string()),
+    }
+}
+
+fn run(
+    home: &Home,
+    mut request: Request,
+    follow: &mut impl FnMut(&Response),
+) -> Result<Response, Error> {
+    let runtime = runtime()?;
+    let Some(socket) = initial(home, request.call.may_start())? else {
+        let text = if request.call.is_read() {
+            "Nothing shown. Run hall serve."
+        } else {
+            "Nothing was saved. Run hall serve."
+        };
+        return Ok(Response::text(5, text));
+    };
+    let pending = if let Command::Open { id, .. } = &mut request.call {
+        id.clear();
+        let bytes = wire::encode(&request.call).map_err(client_frame)?;
+        let pending = pending::Open::hold(home, &bytes)?;
+        if let Command::Open { id, .. } = &mut request.call {
+            id.clone_from(&pending.id);
+        }
+        Some(pending)
+    } else {
+        match &mut request.call {
+            Command::Order { id, .. } | Command::Rule { id, .. } | Command::Stop { id, .. }
+                if id.is_empty() =>
+            {
+                *id = pending::new_id()?;
+            }
+            _ => (),
+        }
+        None
+    };
+    let mut bytes = wire::encode(&Hello {
+        protocol: wire::PROTOCOL,
+    })
+    .map_err(client_frame)?;
+    bytes.extend(wire::encode(&request).map_err(client_frame)?);
+    let answer = runtime.block_on(async {
+        let attempt = Attempt {
+            home,
+            bytes: &bytes,
+            command: &request.call,
+        };
+        match attempt.send(socket, FIRST, None, follow).await? {
+            Some(response) => Ok(response),
+            None => attempt.retry(follow).await,
+        }
+    })?;
+    if let Some(pending) = pending {
+        let words_missing = answer
+            .data
+            .as_ref()
+            .is_some_and(|data| data["words_saved"] == false);
+        if answer.exit != 5 && !words_missing && pending.remove().is_err() {
+            let mut answer = answer;
+            answer.text.push_str(
+                "\nThe hall could not confirm removal of the request file. Check hall watch before you open again.\n",
+            );
+            return Ok(answer);
+        }
+    }
+    Ok(answer)
+}
+
+fn initial(home: &Home, may_start: bool) -> Result<Option<Local>, Error> {
+    match home.connect()? {
+        None if may_start => home.start().map(Some),
+        other => Ok(other),
+    }
+}
+
+struct Attempt<'a> {
+    home: &'a Home,
+    bytes: &'a [u8],
+    command: &'a Command,
+}
+
+impl Attempt<'_> {
+    async fn send(
+        &self,
+        socket: Local,
+        first: Duration,
+        retry_end: Option<Instant>,
+        follow: &mut impl FnMut(&Response),
+    ) -> Result<Option<Response>, Error> {
+        let socket = connected(self.home, socket)?;
+        let (input, mut output) = socket.into_split();
+        let mut lines = Lines::new(BufReader::new(input));
+        match greeting(self.home, &mut lines, first).await {
+            Ok(_) => (),
+            Err(Error::Silent(_)) => return Ok(None),
+            Err(error) => return Err(error),
+        }
+        if !timeout(remaining(first, retry_end), output.write_all(self.bytes))
+            .await
+            .is_ok_and(|result| result.is_ok())
+        {
+            return Ok(None);
+        }
+        let long = matches!(self.command, Command::Next { wait: true, .. });
+        let mut deadline = Some(remaining(if long { WAIT } else { FIRST }, retry_end));
+        for _ in 0..MAX_FRAMES {
+            let line = match deadline {
+                Some(time) => match timeout(time, lines.read::<Response>()).await {
+                    Ok(line) => line,
+                    Err(_) => return Ok(None),
+                },
+                None => lines.read::<Response>().await,
+            };
+            match line {
+                Ok(Some(response)) if response.more => {
+                    if !matches!(self.command, Command::Watch { follow: true, .. }) {
+                        return Ok(None);
+                    }
+                    follow(&response);
+                    deadline = None;
+                }
+                Ok(Some(response)) => return Ok(Some(response)),
+                _ => return Ok(None),
+            }
+        }
+        Ok(None)
+    }
+
+    async fn retry(&self, follow: &mut impl FnMut(&Response)) -> Result<Response, Error> {
+        let end = Instant::now() + RETRY;
+        sleep(jitter(1001)).await;
+        let mut delay = Duration::from_millis(5) + jitter(46);
+        let mut can_start = self.command.may_start();
+        for _ in 0..MAX_TRIES {
+            if Instant::now() >= end {
+                break;
+            }
+            let socket = match self.home.connect()? {
+                None if can_start => {
+                    can_start = false;
+                    match self.home.start_until(end) {
+                        Ok(socket) => Some(socket),
+                        Err(Error::Silent(_)) => None,
+                        Err(error) => return Err(error),
+                    }
+                }
+                socket => socket,
+            };
+            if let Some(socket) = socket
+                && let Some(answer) = self
+                    .send(socket, remaining(FIRST, Some(end)), Some(end), follow)
+                    .await?
+            {
+                return Ok(answer);
+            }
+            sleep(remaining(delay, Some(end))).await;
+            delay = (delay * 2).min(Duration::from_secs(1));
+        }
+        Ok(Response::text(
+            5,
+            if self.command.is_read() {
+                "Nothing shown. Run the same command again."
+            } else {
+                "Not known if saved. Run the same command again. A repeat is safe."
+            },
+        ))
+    }
+}
+
+fn remaining(max: Duration, end: Option<Instant>) -> Duration {
+    end.map_or(max, |end| {
+        end.saturating_duration_since(Instant::now()).min(max)
+    })
+}
+
+fn jitter(bound: u64) -> Duration {
+    let mut bytes = [0; 8];
+    match getrandom::fill(&mut bytes) {
+        Ok(()) => Duration::from_millis(u64::from_le_bytes(bytes) % bound),
+        Err(_) => Duration::from_millis(bound / 2),
+    }
+}
+
+fn connected(home: &Home, socket: Local) -> Result<UnixStream, Error> {
+    let at = |source: io::Error| Error::Io {
+        path: home.log_path(),
+        source,
+    };
+    socket.set_nonblocking(true).map_err(at)?;
+    let socket = UnixStream::from_std(socket).map_err(at)?;
+    if !wire::is_user(&socket, home.owner()).map_err(at)? {
+        return Err(Error::OtherUser);
+    }
+    Ok(socket)
+}
+
+async fn greeting(
+    home: &Home,
+    lines: &mut Lines<impl tokio::io::AsyncBufRead + Unpin>,
+    time: Duration,
+) -> Result<Greeting, Error> {
+    match timeout(time, lines.read::<Greeting>()).await {
+        Ok(Ok(Some(greeting))) if greeting.protocol == wire::PROTOCOL => Ok(greeting),
+        Ok(Ok(Some(_))) => Err(Error::Protocol),
+        _ => Err(Error::Silent(home.log_path())),
+    }
+}
+
+fn runtime() -> Result<Runtime, Error> {
+    Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| Error::Start(error.to_string()))
+}
+
+fn client_frame(error: wire::Error) -> Error {
+    Error::Start(error.to_string())
+}
+
+#[cfg(test)]
+mod tests;

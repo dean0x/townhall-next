@@ -1,8 +1,11 @@
 //! `hall`: one place where many agents take one decision.
 
+mod client;
+mod door;
 mod host;
 mod serve;
 mod store;
+mod wire;
 mod writer;
 
 use std::io::{self, Write};
