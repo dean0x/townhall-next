@@ -27,6 +27,12 @@ cargo test --workspace --locked
 The program runs on macOS and Linux.
 
 The crash tests kill the process. They do not test a loss of power.
+The tests use a SQLite page limit. They do not fill a disk.
+The small load test checks saved rows. Run the larger test with the release build to measure reply times:
+
+```
+cargo test --release --locked -p hall --test load one_thousand_clients_report_load_times -- --ignored --exact --nocapture
+```
 
 ## License
 [MIT](LICENSE). To report a security problem, read [SECURITY.md](SECURITY.md).
