@@ -510,6 +510,107 @@ fn verify_reports_a_malformed_id_and_finishes_the_other_talks() {
     );
 }
 
+fn first_page(db: &Connection, name: &str) -> (u64, usize) {
+    let (page, size): (i64, i64) = db.query_row(
+        "SELECT pageno, pgsize FROM dbstat WHERE name=?1 AND pagetype='leaf' ORDER BY path LIMIT 1",
+        [name],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).unwrap();
+    (page.try_into().unwrap(), size.try_into().unwrap())
+}
+
+#[test]
+fn verify_reports_a_damaged_leaf_and_counts_the_healthy_talk() {
+    use std::os::unix::fs::FileExt;
+    let (_root, home) = home();
+    let path = home.join(NAME);
+    private_file(&path);
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch("PRAGMA page_size=512; VACUUM")
+        .unwrap();
+    let mut store = Store::open(&home, owner()).unwrap();
+    let bad = sample(&mut store.db, "taaaa", "call-a");
+    let mut saved = store.replay(&bad).unwrap().unwrap();
+    let mut previous = follow(&store.db, &bad).unwrap();
+    for n in 0..24 {
+        let text = format!("Check road number {n}.");
+        let decision = engine::decide(
+            &saved.talk,
+            Input::Order(engine::GiveOrder {
+                id: RequestId::new(format!("order-{n}")).unwrap(),
+                track: MAIN,
+                actor: engine::Control::Terminal,
+                text: &text,
+                from: None,
+                retire: None,
+            }),
+            &Env {
+                at: 123_457,
+                since_last: Duration::ZERO,
+                key: &saved.key,
+                seed: &[42; 32],
+            },
+        )
+        .unwrap();
+        for row in decision.drafts {
+            previous = append(&store.db, &row, &previous).unwrap();
+            row.apply(&mut saved.talk).unwrap();
+        }
+    }
+    assert!(store.replay(&bad).unwrap().is_some());
+    let good = sample(&mut store.db, "tzzzz", "call-z");
+    let (page, size) = first_page(&store.db, "entry");
+    drop(store);
+    OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .write_all_at(&[0], (page - 1) * size as u64)
+        .unwrap();
+    let store = Store::reader(&home, owner()).unwrap();
+    assert!(store.replay(&bad).is_err());
+    assert!(store.replay(&good).unwrap().is_some());
+    let mut talks = Vec::new();
+    let result = store.verify(None, |id, check| talks.push((id.to_owned(), check.is_ok())));
+    assert_eq!(
+        talks,
+        [(bad.as_str().into(), false), (good.as_str().into(), true)]
+    );
+    assert!(matches!(result, Err(Error::Damage)));
+}
+
+#[test]
+fn verify_reports_a_changed_index_entry_with_healthy_rows() {
+    use std::os::unix::fs::FileExt;
+    let (_root, home) = home();
+    let path = home.join(NAME);
+    let mut store = Store::open(&home, owner()).unwrap();
+    let good = sample(&mut store.db, "tgood", "first-request");
+    let (page, size) = first_page(&store.db, "one_open");
+    drop(store);
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    let offset = (page - 1) * size as u64;
+    let mut bytes = vec![0; size];
+    file.read_exact_at(&mut bytes, offset).unwrap();
+    let at = bytes
+        .windows(b"first-request".len())
+        .position(|bytes| bytes == b"first-request")
+        .unwrap();
+    file.write_all_at(b"other-request", offset + at as u64)
+        .unwrap();
+    let store = Store::reader(&home, owner()).unwrap();
+    assert!(store.replay(&good).unwrap().is_some());
+    assert!(matches!(
+        store.verify(None, |_, result| result.unwrap()),
+        Err(Error::Damage)
+    ));
+}
+
 fn owner() -> u32 {
     rustix::process::geteuid().as_raw()
 }

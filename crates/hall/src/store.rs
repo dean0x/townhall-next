@@ -6,6 +6,10 @@ use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::Duration;
 
 use hall_core::engine::Planned;
@@ -241,6 +245,45 @@ fn create(home: &Path, path: &Path, owner: u32) -> Result<(), Error> {
     Ok(())
 }
 
+#[cfg(test)]
+pub type VerifyProbe = Arc<dyn Fn() + Send + Sync>;
+
+#[derive(Clone, Default)]
+pub struct VerifyControl {
+    cancelled: Arc<AtomicBool>,
+    #[cfg(test)]
+    pub probe: Option<VerifyProbe>,
+    #[cfg(test)]
+    integrity: Arc<AtomicBool>,
+}
+
+impl VerifyControl {
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+
+    fn cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed)
+    }
+
+    fn check(&self) -> Result<(), Error> {
+        if self.cancelled() {
+            return Err(io::Error::from(io::ErrorKind::Interrupted).into());
+        }
+        Ok(())
+    }
+
+    fn progress(&self) -> bool {
+        #[cfg(test)]
+        if self.integrity.load(Ordering::Relaxed)
+            && let Some(probe) = &self.probe
+        {
+            probe();
+        }
+        self.cancelled()
+    }
+}
+
 impl Store {
     pub fn initialize(home: &host::Home, _lock: &host::Lock) -> Result<Self, Error> {
         let path = path(home.dir(), home.owner())?;
@@ -320,33 +363,104 @@ impl Store {
         replay(&tx, id)
     }
 
+    #[cfg(test)]
     pub fn verify(
         &self,
         id: Option<&TalkId>,
+        report: impl FnMut(&str, Result<(), Error>),
+    ) -> Result<bool, Error> {
+        self.verify_snapshot(id, &VerifyControl::default(), report)
+    }
+
+    pub fn verify_cancellable(
+        &mut self,
+        id: Option<&TalkId>,
+        control: &VerifyControl,
+        report: impl FnMut(&str, Result<(), Error>),
+    ) -> Result<bool, Error> {
+        let signal = control.clone();
+        let ops = 1_000;
+        #[cfg(test)]
+        let ops = if control.probe.is_some() { 1 } else { ops };
+        self.db
+            .progress_handler(ops, Some(move || signal.progress()))?;
+        self.verify_snapshot(id, control, report)
+    }
+
+    fn verify_snapshot(
+        &self,
+        id: Option<&TalkId>,
+        control: &VerifyControl,
         mut report: impl FnMut(&str, Result<(), Error>),
-    ) -> Result<(), Error> {
+    ) -> Result<bool, Error> {
+        control.check()?;
         let tx = self.db.unchecked_transaction()?;
         if let Some(id) = id {
-            report(
-                id.as_str(),
-                replay(&tx, id).and_then(|talk| talk.map(|_| ()).ok_or(Error::Damage)),
-            );
-            return Ok(());
+            let check = match replay(&tx, id) {
+                Ok(Some(_)) => Ok(()),
+                Ok(None) => match tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM entry WHERE talk=?1) OR EXISTS(SELECT 1 FROM body WHERE talk=?1)",
+                    [id.as_str()], |r| r.get::<_, bool>(0),
+                ) {
+                    Ok(false) => return Ok(false),
+                    Ok(true) => Err(Error::Damage),
+                    Err(error) => Err(error.into()),
+                },
+                Err(error) => Err(error),
+            };
+            control.check()?;
+            report(id.as_str(), check);
+            return Ok(true);
         }
-        let mut select = tx.prepare("SELECT CAST(id AS BLOB) FROM (SELECT id FROM talk UNION SELECT talk FROM entry UNION SELECT talk FROM body) ORDER BY 1")?;
-        let mut rows = select.query([])?;
-        let count: i64 = tx.query_row("SELECT (SELECT count(*) FROM talk) + (SELECT count(*) FROM entry) + (SELECT count(*) FROM body)", [], |r| r.get(0))?;
-        for _ in 0..count {
-            let Some(row) = rows.next()? else { break };
-            let raw: Vec<u8> = row.get(0)?;
-            let raw = String::from_utf8_lossy(&raw);
-            let result = TalkId::parse(&raw).ok_or(Error::Damage).and_then(|id| {
-                replay(&tx, &id).and_then(|talk| talk.map(|_| ()).ok_or(Error::Damage))
-            });
-            report(&hall_core::text::escape(&raw), result);
+        let talks = scan_ids(
+            &tx,
+            "SELECT CAST(id AS BLOB) FROM talk ORDER BY id",
+            control,
+            |raw| {
+                let check = TalkId::parse(raw).ok_or(Error::Damage).and_then(|id| {
+                    replay(&tx, &id).and_then(|talk| talk.map(|_| ()).ok_or(Error::Damage))
+                });
+                report(&hall_core::text::escape(raw), check);
+            },
+        );
+        control.check()?;
+        let orphans = scan_ids(
+            &tx,
+            "SELECT CAST(id AS BLOB) FROM (SELECT e.talk AS id FROM entry e WHERE NOT EXISTS (SELECT 1 FROM talk WHERE id=e.talk) UNION SELECT b.talk FROM body b WHERE NOT EXISTS (SELECT 1 FROM talk WHERE id=b.talk)) ORDER BY 1",
+            control,
+            |raw| report(&hall_core::text::escape(raw), Err(Error::Damage)),
+        );
+        control.check()?;
+        #[cfg(test)]
+        control.integrity.store(true, Ordering::Relaxed);
+        let integrity = tx.query_row("PRAGMA integrity_check(20)", [], |r| r.get::<_, String>(0));
+        #[cfg(test)]
+        control.integrity.store(false, Ordering::Relaxed);
+        control.check()?;
+        if talks.is_err() || orphans.is_err() || !integrity.is_ok_and(|answer| answer == "ok") {
+            return Err(Error::Damage);
         }
-        Ok(())
+        Ok(true)
     }
+}
+
+fn scan_ids(
+    db: &Connection,
+    sql: &str,
+    control: &VerifyControl,
+    mut report: impl FnMut(&str),
+) -> Result<(), Error> {
+    let mut select = db.prepare(sql)?;
+    let mut rows = select.query([])?;
+    for _ in 0..i64::MAX {
+        control.check()?;
+        let Some(row) = rows.next()? else {
+            return Ok(());
+        };
+        let raw: Vec<u8> = row.get(0)?;
+        report(&String::from_utf8_lossy(&raw));
+    }
+    Err(Error::Damage)
 }
 
 pub fn open_ids(db: &Connection, limit: u32) -> Result<Vec<Option<TalkId>>, Error> {

@@ -68,6 +68,17 @@ pub struct Dispatch {
     home: PathBuf,
     owner: u32,
     readers: Arc<Semaphore>,
+    verify_slot: Arc<Semaphore>,
+    #[cfg(test)]
+    verify_probe: Option<store::VerifyProbe>,
+}
+
+struct CancelVerify(store::VerifyControl);
+
+impl Drop for CancelVerify {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
 }
 
 impl Dispatch {
@@ -77,6 +88,9 @@ impl Dispatch {
             home,
             owner,
             readers: Arc::new(Semaphore::new(READERS)),
+            verify_slot: Arc::new(Semaphore::new(1)),
+            #[cfg(test)]
+            verify_probe: None,
         }
     }
 
@@ -502,11 +516,25 @@ impl Dispatch {
     }
 
     async fn verify(&self, id: Option<TalkId>) -> Result<Response> {
-        self.read(move |store| {
+        let permit = self
+            .verify_slot
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| writer::Error::Busy)?;
+        let control = store::VerifyControl::default();
+        #[cfg(test)]
+        let control = {
+            let mut control = control;
+            control.probe = self.verify_probe.clone();
+            control
+        };
+        let _cancel = CancelVerify(control.clone());
+        self.read(move |mut store| {
+            let _permit = permit;
             let mut damaged = 0usize;
             let mut checked = 0usize;
             let mut lines = Vec::new();
-            store.verify(id.as_ref(), |name, result| {
+            let result = store.verify_cancellable(id.as_ref(), &control, |name, result| {
                 checked = checked.saturating_add(1);
                 if result.is_err() {
                     damaged = damaged.saturating_add(1);
@@ -516,13 +544,20 @@ impl Dispatch {
                         lines.push(format!("{label}: damaged."));
                     }
                 }
-            }).map_err(store_error)?;
-            Ok(if damaged == 0 {
+            });
+            let store_damaged = match result {
+                Ok(true) => false,
+                Ok(false) => return Ok(Response::text(1, "No such talk. Run hall watch.")),
+                Err(store::Error::Damage) => true,
+                Err(error) => return Err(store_error(error)),
+            };
+            Ok(if damaged == 0 && !store_damaged {
                 Response::text(0, format!("Checked {checked} talks. No damage found. Run hall watch."))
             } else {
                 let rest = damaged.saturating_sub(lines.len());
                 if rest != 0 { lines.push(format!("{rest} more damaged talks.")); }
-                Response::text(1, format!("Checked {checked} talks. {damaged} have damage.\n{}\nKeep the store for inspection.", lines.join("\n")))
+                if store_damaged { lines.push("The store has damaged pages or indexes.".into()); }
+                Response::text(1, format!("Checked {checked} talks. {damaged} have damage.\n{}\nKeep the store for inspection. Run hall watch.", lines.join("\n")))
             })
         }).await
     }
@@ -693,6 +728,131 @@ mod tests {
 
     use std::sync::mpsc;
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn verify_distinguishes_an_unknown_talk_from_orphaned_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let owner = rustix::process::geteuid().as_raw();
+        let (writer, thread) = writer::start_for_test(
+            dir.path().to_path_buf(),
+            owner,
+            writer::Clock::default(),
+            writer::free_space,
+            writer::Hooks::default(),
+        )
+        .unwrap();
+        let dispatch = Dispatch::new(writer.clone(), dir.path().to_path_buf(), owner);
+        let id = TalkId::parse("tmissing").unwrap();
+        let missing = dispatch.verify(Some(id.clone())).await.unwrap();
+        assert_eq!(missing.exit, 1);
+        assert_eq!(missing.text, "No such talk. Run hall watch.");
+        let db = rusqlite::Connection::open(dir.path().join("hall.db")).unwrap();
+        db.execute_batch("PRAGMA foreign_keys=OFF; INSERT INTO body VALUES ('tmissing', 1, zeroblob(32), 'An orphaned line.');").unwrap();
+        for select in [Some(id), None] {
+            let damaged = dispatch.verify(select).await.unwrap();
+            assert_eq!(damaged.exit, 1);
+            assert!(damaged.text.contains("tmissing: damaged."));
+        }
+        writer.shutdown();
+        thread.join().unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn verify_releases_its_slots_when_the_peer_leaves_or_the_hall_drains() {
+        use super::super::{Life, Server, connection};
+        use crate::wire::{self, Greeting, Hello, Lines};
+        use std::sync::{
+            Mutex,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use tokio::{io::BufReader, net::UnixStream, time::timeout};
+
+        for drains in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+            let owner = rustix::process::geteuid().as_raw();
+            let (writer, thread) = writer::start_for_test(
+                dir.path().to_path_buf(),
+                owner,
+                writer::Clock::default(),
+                writer::free_space,
+                writer::Hooks::default(),
+            )
+            .unwrap();
+            let mut dispatch = Dispatch::new(writer.clone(), dir.path().to_path_buf(), owner);
+            let (entered, began) = tokio::sync::oneshot::channel();
+            let entered = Mutex::new(Some(entered));
+            let (release, proceed) = mpsc::sync_channel(1);
+            let proceed = Mutex::new(proceed);
+            let steps = Arc::new(AtomicUsize::new(0));
+            let calls = steps.clone();
+            dispatch.verify_probe = Some(Arc::new(move || {
+                if calls.fetch_add(1, Ordering::Relaxed) == 0 {
+                    entered.lock().unwrap().take().unwrap().send(()).unwrap();
+                    proceed
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(5))
+                        .unwrap();
+                }
+            }));
+
+            let server = Arc::new(Server::new(dispatch.clone(), owner));
+            let (client, peer) = UnixStream::pair().unwrap();
+            let state = server.clone();
+            let task = tokio::spawn(async move { connection(peer, &state, false).await });
+            let (read, mut write) = client.into_split();
+            let mut reader = Lines::new(BufReader::new(read));
+            timeout(Duration::from_secs(4), async {
+                let greeting = reader.read::<Greeting>().await.unwrap().unwrap();
+                wire::write(
+                    &mut write,
+                    &Hello {
+                        protocol: greeting.protocol,
+                        stop: None,
+                    },
+                )
+                .await
+                .unwrap();
+                wire::write(
+                    &mut write,
+                    &wire::Request {
+                        door: Source::Agent,
+                        call: Command::Verify { talk: None },
+                    },
+                )
+                .await
+                .unwrap();
+                began.await.unwrap();
+                assert!(matches!(
+                    dispatch.verify(None).await,
+                    Err(Refused::Writer(writer::Error::Busy))
+                ));
+                if drains {
+                    server.life.send_replace(Life::Draining);
+                } else {
+                    drop(reader);
+                    drop(write);
+                }
+                task.await.unwrap();
+                release.send(()).unwrap();
+                let permits = dispatch
+                    .readers
+                    .clone()
+                    .acquire_many_owned(8)
+                    .await
+                    .unwrap();
+                assert_eq!(steps.load(Ordering::Relaxed), 1);
+                assert_eq!(dispatch.verify_slot.available_permits(), 1);
+                drop(permits);
+            })
+            .await
+            .unwrap();
+            writer.shutdown();
+            thread.join().unwrap().unwrap();
+        }
+    }
 
     #[test]
     fn a_ninth_reader_is_refused_and_slots_are_reused() {

@@ -303,6 +303,14 @@ async fn connection(socket: UnixStream, server: &Server, reserved: bool) {
                 }
                 continue;
             }
+            call @ Command::Verify { .. } => {
+                tokio::select! {
+                    biased;
+                    _ = life.changed() => return,
+                    _ = reader.interrupted() => return,
+                    answer = server.dispatch.call(request.door, call) => answer,
+                }
+            }
             call => server.dispatch.call(request.door, call).await,
         };
         let response = match result {
