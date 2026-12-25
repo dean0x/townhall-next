@@ -67,6 +67,12 @@ fn open(peer: &mut Peer, again: bool, id: &str) -> Value {
         .clone()
 }
 
+fn nothing_yet(word: &str) -> String {
+    format!(
+        "Nothing yet. The talk goes on, and your seat is not finished.\nRun this again: hall next {word} --wait\nIt waits up to 100 seconds by itself. Repeat it until you get a card or the result. Do not write a loop."
+    )
+}
+
 fn seat(data: &Value, n: usize) -> &str {
     data["seats"][n]["word"]
         .as_str()
@@ -2272,10 +2278,7 @@ mod waits {
         };
         let parked = |word: &str| {
             let answer = park(&home, &probe, word).receive();
-            assert_eq!(
-                answer["text"],
-                format!("Nothing yet. Run hall next {word} --wait.")
-            );
+            assert_eq!(answer["text"], nothing_yet(word));
         };
         order(&mut peer, "o1", "Check the floor plan.", None);
         let wake = park(&home, &probe, a).receive();
@@ -2504,10 +2507,7 @@ mod waits {
         };
         assert_eq!(shown(), 1);
         let timeout = park(&home, &probe, word).receive();
-        assert_eq!(
-            timeout["text"],
-            format!("Nothing yet. Run hall next {word} --wait.")
-        );
+        assert_eq!(timeout["text"], nothing_yet(word));
         assert_eq!(shown(), 1);
     }
 

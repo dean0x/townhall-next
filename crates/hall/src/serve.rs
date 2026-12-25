@@ -508,7 +508,10 @@ async fn next(server: &Server, word: &str, source: Source) -> Result<Response, R
         done = timeout(delay, ready(&mut state, &id, seat)) => match done {
             Ok(Ok(())) => dispatch.show(id, seat, source, ask).await,
             Ok(Err(error)) => Err(error),
-            Err(_) => Ok(Response::text(0, format!("Nothing yet. Run hall next {word} --wait."))),
+            Err(_) => Ok(Response::text(0, format!(
+                "Nothing yet. The talk goes on, and your seat is not finished.\nRun this again: hall next {word} --wait\nIt waits up to {} seconds by itself. Repeat it until you get a card or the result. Do not write a loop.",
+                NEXT_WAIT.as_secs()
+            ))),
         },
     };
     drop(ticket);

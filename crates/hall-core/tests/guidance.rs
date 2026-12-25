@@ -165,7 +165,10 @@ fn a_seat_is_told_when_its_first_vote_does_not_count() {
 fn a_saved_cli_answer_says_to_stop_or_wait_as_requested_at_open() {
     for (stay, expected) in [
         (false, "Stop here."),
-        (true, "Run hall next card-word --wait."),
+        (
+            true,
+            "Your seat is not finished. Run this now: hall next card-word --wait",
+        ),
     ] {
         let mut play = Play::open(3, false, 1);
         play.talk = Talk::new(play.talk.id().clone(), play.talk.format().clone());

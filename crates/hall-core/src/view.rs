@@ -1451,8 +1451,11 @@ impl View<'_> {
                 let after = if request.word.is_some() && !self.talk.roster().is_some_and(|r| r.stay)
                 {
                     "Stop here.".into()
+                } else if request.word.is_some() {
+                    let next = self.next(request.word, true)?;
+                    format!("Your seat is not finished. Run this now: {next}")
                 } else {
-                    format!("Run {}.", self.next(request.word, true)?)
+                    format!("Run {}.", self.next(None, true)?)
                 };
                 format!("{message}\n{after}\n")
             }
