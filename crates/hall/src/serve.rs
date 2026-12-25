@@ -289,6 +289,7 @@ async fn connection(socket: UnixStream, server: &Server, reserved: bool) {
             send(&mut out, &Refused::from(writer::Error::Busy).response()).await;
             return;
         }
+        let limit = AnswerLimit::for_command(&request.call);
         let result = match request.call {
             Command::Next { word, wait: true } => {
                 tokio::select! {
@@ -322,7 +323,7 @@ async fn connection(socket: UnixStream, server: &Server, reserved: bool) {
                 error.response()
             }
         };
-        if !send(&mut out, &response).await || wrong >= BAD_WORDS {
+        if send_response(&mut out, &response, &limit).await == Sent::Lost || wrong >= BAD_WORDS {
             return;
         }
     }
@@ -378,9 +379,76 @@ async fn refuse_frame(out: &mut (impl AsyncWrite + Unpin), error: &wire::Error) 
 }
 
 async fn send(out: &mut (impl AsyncWrite + Unpin), value: &impl serde::Serialize) -> bool {
+    send_frame(out, value).await.is_ok()
+}
+
+async fn send_frame(
+    out: &mut (impl AsyncWrite + Unpin),
+    value: &impl serde::Serialize,
+) -> Result<(), wire::Error> {
     timeout(FIRST_LINE, wire::write(out, value))
         .await
-        .is_ok_and(|result| result.is_ok())
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))?
+}
+
+enum AnswerLimit {
+    Why(TalkId),
+    Read,
+    Act,
+}
+
+impl AnswerLimit {
+    fn for_command(call: &Command) -> Self {
+        if let Command::Why { talk, .. } = call
+            && let Ok(id) = requests::talk_id(talk)
+        {
+            return Self::Why(id);
+        }
+        if call.is_read() {
+            Self::Read
+        } else {
+            Self::Act
+        }
+    }
+}
+
+#[derive(Eq, PartialEq)]
+enum Sent {
+    Original,
+    Short,
+    Lost,
+}
+
+async fn send_response(
+    out: &mut (impl AsyncWrite + Unpin),
+    response: &Response,
+    limit: &AnswerLimit,
+) -> Sent {
+    match send_frame(out, response).await {
+        Ok(()) => Sent::Original,
+        Err(wire::Error::Size) => {
+            let short = match limit {
+                AnswerLimit::Why(id) => Response::text(
+                    2,
+                    format!(
+                        "The answer is too long. Run hall why {} ENTRY.",
+                        id.as_str()
+                    ),
+                ),
+                AnswerLimit::Read => Response::text(2, "The answer is too long. Run hall watch."),
+                AnswerLimit::Act => Response::text(
+                    5,
+                    "Not known if saved. Run the same command again. A repeat is safe.",
+                ),
+            };
+            if send(out, &short).await {
+                Sent::Short
+            } else {
+                Sent::Lost
+            }
+        }
+        Err(_) => Sent::Lost,
+    }
 }
 
 async fn next(server: &Server, word: &str, source: Source) -> Result<Response, Refused> {
@@ -460,8 +528,10 @@ async fn follow(
                     #[cfg(debug_assertions)]
                     let first = previous.is_empty();
                     previous.clone_from(&response.text);
-                    if !send(out, &response).await {
-                        return false;
+                    match send_response(out, &response, &AnswerLimit::Read).await {
+                        Sent::Lost => return false,
+                        Sent::Short => return true,
+                        Sent::Original => (),
                     }
                     #[cfg(debug_assertions)]
                     if first && !ended {
@@ -576,6 +646,47 @@ mod tests {
         writer.shutdown();
         assert!(join.join().is_ok_and(|result| result.is_ok()));
         assert!(matches!(answer, Ok(Ok(0))), "{answer:?}");
+    }
+
+    #[tokio::test]
+    async fn an_oversize_answer_gets_one_short_wire_frame() {
+        let large = Response {
+            text: "\u{00e9}".repeat(524_288),
+            more: true,
+            ..Response::text(0, "")
+        };
+        for (command, exit, text) in [
+            (
+                serde_json::json!({"op":"why","talk":"tabcd"}),
+                2,
+                "The answer is too long. Run hall why tabcd ENTRY.",
+            ),
+            (
+                serde_json::json!({"op":"watch","follow":true}),
+                2,
+                "The answer is too long. Run hall watch.",
+            ),
+            (
+                serde_json::json!({"op":"say","code":"code","body":""}),
+                5,
+                "Not known if saved. Run the same command again. A repeat is safe.",
+            ),
+        ] {
+            let command = serde_json::from_value(command).unwrap_or_else(|error| panic!("{error}"));
+            let (mut out, peer) = UnixStream::pair().unwrap_or_else(|error| panic!("{error}"));
+            let sent = send_response(&mut out, &large, &AnswerLimit::for_command(&command)).await;
+            drop(out);
+            assert!(matches!(sent, Sent::Short));
+            let mut lines = Lines::new(BufReader::new(peer));
+            let response = timeout(Duration::from_secs(2), lines.read::<Response>()).await;
+            assert!(
+                matches!(response, Ok(Ok(Some(response))) if response.exit == exit && response.text == text && !response.more)
+            );
+            assert!(matches!(
+                timeout(Duration::from_secs(2), lines.read::<Response>()).await,
+                Ok(Ok(None))
+            ));
+        }
     }
 
     #[test]
