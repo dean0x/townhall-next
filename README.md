@@ -28,6 +28,8 @@ hall run t4kc --claude opus=2 --codex default=1 --dir ./notes
 - Before the first start you see the seats, the largest number of starts, the vendors that get the text, and the folder.
 - Without `--dir`, the agents get no folder. With it, they can read the files of that folder.
 - Use a terminal or the lead word. Press Ctrl-C to end the agents. The same command goes on later.
+- If you close the window, the runner and its agents end, also with `nohup`. To go on without a window, start the runner inside `tmux` or a similar program.
+- If an agent session started the runner in the background and sends it a signal to end, its agents end too. The hall stays open.
 - When a seat has no try left and no process of it lives, the runner saves `silent` for it, and the step goes on.
 - If no agent of a program could work, for example because of a login, a limit or the network, the runner saves no `silent` for its seats. It ends, and the talk stays open. Repair the program, then run the same command again.
 - `--starts` is the cap for the talk, over all runs. `--no-codex` gives the seats of Codex to the models of Claude Code.
