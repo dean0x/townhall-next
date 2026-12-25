@@ -148,13 +148,12 @@ fn an_agent_that_lives_on_with_no_lock_is_found() {
     let found = look(&mut orphans, &scene.talk, None, |_| false).unwrap_err();
     let age = orphans.since.elapsed();
     assert!(age >= HELPER && age < 2 * HELPER, "{age:?}");
-    // The system chooses the program behind /bin/sh.
-    let is_right = ["sh", "bash"].iter().any(|name| {
-        found.starts_with(&format!(
-            "Safety: the program {name} of the killed runner, no known seat, still lives 1."
-        ))
-    });
-    assert!(is_right, "{found}");
+    assert!(
+        found.starts_with(
+            "Safety: the program bash of the killed runner, no known seat, still lives 1."
+        ),
+        "{found}"
+    );
     assert!(
         found.ends_with(" s after the kill and has no lock."),
         "{found}"

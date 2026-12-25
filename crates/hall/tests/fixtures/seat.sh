@@ -1,4 +1,4 @@
-#!/bin/sh
+#!/bin/bash
 # A stand-in for claude and codex. It records its start and answers as the test says.
 # The folder $HOME/stub has the version and the modes: for one start of a seat (s1.2),
 # for one seat (s1), or for all (all). With no mode it gives a right answer.
@@ -96,7 +96,8 @@ case $mode in
     hold
     ;;
   stray)
-    # This child leaves the group and keeps only the error output.
+    # This child leaves the group and keeps only the error output. Other shells need a terminal
+    # for set -m.
     set -m
     sleep 30 >/dev/null </dev/null &
     echo $! >"$here/child"
