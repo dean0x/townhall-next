@@ -85,8 +85,8 @@ pub struct Loaded {
     pub ended: bool,
 }
 
-fn path(home: &Path) -> Result<PathBuf, Error> {
-    if !host::check_store_path(home, true)? {
+fn path(home: &Path, owner: u32) -> Result<PathBuf, Error> {
+    if !host::check_store_path(home, true, owner)? {
         return Err(io::Error::from(io::ErrorKind::NotFound).into());
     }
     Ok(home.canonicalize()?.join(NAME))
@@ -98,15 +98,20 @@ fn side(path: &Path, suffix: &str) -> PathBuf {
     name.into()
 }
 
-fn check_sides(path: &Path) -> Result<(bool, bool), Error> {
+fn check_sides(path: &Path, owner: u32) -> Result<(bool, bool), Error> {
     let journal = side(path, "-journal");
-    if host::check_store_path(&journal, false)? && fs::metadata(journal)?.len() != 0 {
+    if host::check_store_path(&journal, false, owner)? && fs::metadata(journal)?.len() != 0 {
         return Err(Error::Schema);
     }
     Ok((
-        host::check_store_path(&side(path, "-wal"), false)?,
-        host::check_store_path(&side(path, "-shm"), false)?,
+        host::check_store_path(&side(path, "-wal"), false, owner)?,
+        host::check_store_path(&side(path, "-shm"), false, owner)?,
     ))
+}
+
+fn file_state(path: &Path, owner: u32) -> Result<(bool, (bool, bool)), Error> {
+    let sides = check_sides(path, owner)?;
+    Ok((host::check_store_path(path, false, owner)?, sides))
 }
 
 fn configure(db: &Connection) -> Result<(), Error> {
@@ -164,10 +169,10 @@ fn inspect(db: &Connection) -> Result<i64, Error> {
 }
 
 impl Store {
-    pub fn open(home: &Path) -> Result<Self, Error> {
-        let path = path(home)?;
-        let sides = check_sides(&path)?;
-        if !host::check_store_path(&path, false)? {
+    pub fn open(home: &Path, owner: u32) -> Result<Self, Error> {
+        let path = path(home, owner)?;
+        let (exists, sides) = file_state(&path, owner)?;
+        if !exists {
             if sides != (false, false) || side(&path, "-journal").exists() {
                 return Err(Error::Schema);
             }
@@ -195,14 +200,14 @@ impl Store {
             tx.pragma_update(None, "user_version", VERSION)?;
             tx.commit()?;
         }
-        check_sides(&path)?;
+        file_state(&path, owner)?;
         Ok(Self { db })
     }
 
-    pub fn reader(home: &Path) -> Result<Self, Error> {
-        let path = path(home)?;
-        let sides = check_sides(&path)?;
-        if !host::check_store_path(&path, false)? {
+    pub fn reader(home: &Path, owner: u32) -> Result<Self, Error> {
+        let path = path(home, owner)?;
+        let (exists, sides) = file_state(&path, owner)?;
+        if !exists {
             return Err(io::Error::from(io::ErrorKind::NotFound).into());
         }
         let db = read_db(&path, sides)?;
@@ -220,36 +225,37 @@ impl Store {
     pub fn verify(
         &self,
         id: Option<&TalkId>,
-        mut report: impl FnMut(&TalkId, Result<(), Error>),
+        mut report: impl FnMut(&str, Result<(), Error>),
     ) -> Result<(), Error> {
         let tx = self.db.unchecked_transaction()?;
         if let Some(id) = id {
             report(
-                id,
+                id.as_str(),
                 replay(&tx, id).and_then(|talk| talk.map(|_| ()).ok_or(Error::Damage)),
             );
             return Ok(());
         }
-        let mut select = tx.prepare("SELECT id FROM talk UNION SELECT talk FROM entry UNION SELECT talk FROM body ORDER BY 1")?;
+        let mut select = tx.prepare("SELECT CAST(id AS BLOB) FROM (SELECT id FROM talk UNION SELECT talk FROM entry UNION SELECT talk FROM body) ORDER BY 1")?;
         let mut rows = select.query([])?;
         let count: i64 = tx.query_row("SELECT (SELECT count(*) FROM talk) + (SELECT count(*) FROM entry) + (SELECT count(*) FROM body)", [], |r| r.get(0))?;
         for _ in 0..count {
             let Some(row) = rows.next()? else { break };
-            let raw: String = row.get(0)?;
-            let id = TalkId::parse(&raw).ok_or(Error::Damage)?;
-            report(
-                &id,
-                replay(&tx, &id).and_then(|talk| talk.map(|_| ()).ok_or(Error::Damage)),
-            );
+            let raw: Vec<u8> = row.get(0)?;
+            let raw = String::from_utf8_lossy(&raw);
+            let result = TalkId::parse(&raw).ok_or(Error::Damage).and_then(|id| {
+                replay(&tx, &id).and_then(|talk| talk.map(|_| ()).ok_or(Error::Damage))
+            });
+            report(&hall_core::text::escape(&raw), result);
         }
         Ok(())
     }
 }
 
-pub fn open_ids(db: &Connection, limit: u32) -> Result<Vec<TalkId>, Error> {
-    let mut select = db.prepare("SELECT id FROM talk WHERE ended = 0 ORDER BY id LIMIT ?1")?;
-    let ids = select.query_map([limit], |r| r.get::<_, String>(0))?;
-    ids.map(|id| TalkId::parse(&id?).ok_or(Error::Damage))
+pub fn open_ids(db: &Connection, limit: u32) -> Result<Vec<Option<TalkId>>, Error> {
+    let mut select =
+        db.prepare("SELECT CAST(id AS BLOB) FROM talk WHERE ended = 0 ORDER BY id LIMIT ?1")?;
+    let ids = select.query_map([limit], |r| r.get::<_, Vec<u8>>(0))?;
+    ids.map(|id| Ok(TalkId::parse(&String::from_utf8_lossy(&id?))))
         .collect()
 }
 

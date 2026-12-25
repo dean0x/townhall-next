@@ -14,7 +14,7 @@ pub(crate) fn home() -> (tempfile::TempDir, std::path::PathBuf) {
 #[test]
 fn makes_a_private_store() {
     let (_root, home) = home();
-    let _store = Store::open(&home).unwrap();
+    let _store = Store::open(&home, owner()).unwrap();
     let files = fs::read_dir(home)
         .unwrap()
         .collect::<Result<Vec<_>, _>>()
@@ -45,37 +45,58 @@ fn rejects_unknown_or_new_schema_without_changes() {
         private_file(&file);
         Connection::open(&file).unwrap().execute_batch(sql).unwrap();
         let before = fs::read(&file).unwrap();
-        assert!(Store::open(&home).is_err());
+        assert!(Store::open(&home, owner()).is_err());
         assert_eq!(fs::read(&file).unwrap(), before);
         assert_eq!(fs::read_dir(home).unwrap().count(), 1);
     }
 }
 
+fn assert_private_refusal(home: &Path, name: &str) {
+    let expected = home.canonicalize().unwrap().join(name);
+    assert!(
+        matches!(Store::open(home, owner()), Err(Error::Private(host::Error::NotPrivate { path, .. })) if path == expected),
+        "accepted {name}"
+    );
+}
+
 #[test]
-fn rejects_links_modes_and_side_files_before_a_write() {
+fn rejects_a_symbolic_link_before_a_write() {
     let (_root, home) = home();
-    let path = home.join("hall.db");
     let target = home.join("target");
     private_file(&target);
-    symlink(&target, &path).unwrap();
-    assert!(Store::open(&home).is_err());
+    symlink(&target, home.join(NAME)).unwrap();
+    assert_private_refusal(&home, NAME);
     assert_eq!(fs::metadata(&target).unwrap().len(), 0);
-    fs::remove_file(&path).unwrap();
-    fs::hard_link(&target, &path).unwrap();
-    assert!(Store::open(&home).is_err());
-    fs::remove_file(&path).unwrap();
+}
+
+#[test]
+fn rejects_a_hard_link_before_a_write() {
+    let (_root, home) = home();
+    let target = home.join("target");
+    private_file(&target);
+    fs::hard_link(&target, home.join(NAME)).unwrap();
+    assert_private_refusal(&home, NAME);
+    assert_eq!(fs::metadata(&target).unwrap().len(), 0);
+}
+
+#[test]
+fn rejects_wrong_modes_before_a_write() {
+    let (_root, home) = home();
+    let path = home.join(NAME);
     private_file(&path);
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
-    assert!(Store::open(&home).is_err());
-    assert_eq!(fs::metadata(&path).unwrap().len(), 0);
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-    for suffix in ["journal", "wal", "shm"] {
-        let side = home.join(format!("hall.db-{suffix}"));
-        fs::File::create(&side).unwrap();
-        fs::set_permissions(&side, fs::Permissions::from_mode(0o640)).unwrap();
-        assert!(Store::open(&home).is_err());
+    for name in [NAME, "hall.db-journal", "hall.db-wal", "hall.db-shm"] {
+        let check = home.join(name);
+        if name != NAME {
+            private_file(&check);
+        }
+        fs::set_permissions(&check, fs::Permissions::from_mode(0o640)).unwrap();
+        assert_private_refusal(&home, name);
         assert_eq!(fs::metadata(&path).unwrap().len(), 0);
-        fs::remove_file(side).unwrap();
+        if name == NAME {
+            fs::set_permissions(&check, fs::Permissions::from_mode(0o600)).unwrap();
+        } else {
+            fs::remove_file(check).unwrap();
+        }
     }
 }
 
@@ -124,7 +145,7 @@ fn verify_finds_changed_lost_or_moved_rows_without_touching_other_talks() {
         "UPDATE entry SET n=n+100 WHERE talk=?1 AND n IN(3,4); UPDATE entry SET n=107-n WHERE talk=?1 AND n>=100;",
     ] {
         let (_root, home) = home();
-        let mut store = Store::open(&home).unwrap();
+        let mut store = Store::open(&home, owner()).unwrap();
         let bad = sample(&mut store.db, "tbad", "call1");
         let good = sample(&mut store.db, "tgood", "call2");
         store.verify(None, |_, result| result.unwrap()).unwrap();
@@ -132,16 +153,19 @@ fn verify_finds_changed_lost_or_moved_rows_without_touching_other_talks() {
         for statement in sql.split(';').filter(|s| !s.trim().is_empty()) {
             store.db.execute(statement, [bad.as_str()]).unwrap();
         }
-        let reader = Store::reader(&home).unwrap();
+        let reader = Store::reader(&home, owner()).unwrap();
         let mut checked = Vec::new();
         reader
             .verify(None, |id, result| {
-                checked.push((id.clone(), result.is_ok()))
+                checked.push((id.to_owned(), result.is_ok()))
             })
             .unwrap();
         assert_eq!(
             checked,
-            [(bad.clone(), false), (good.clone(), true)],
+            [
+                (bad.as_str().to_owned(), false),
+                (good.as_str().to_owned(), true)
+            ],
             "{sql}"
         );
         assert!(reader.replay(&bad).is_err());
@@ -161,7 +185,7 @@ fn verify_finds_changed_lost_or_moved_rows_without_touching_other_talks() {
 #[test]
 fn sqlite_refuses_each_duplicate_key_even_with_a_different_row_number() {
     let (_root, home) = home();
-    let mut store = Store::open(&home).unwrap();
+    let mut store = Store::open(&home, owner()).unwrap();
     let a = sample(&mut store.db, "ta", "one");
     let b = sample(&mut store.db, "tb", "two");
     let db = &store.db;
@@ -210,7 +234,7 @@ fn inspects_a_newer_version_in_the_wal_without_creating_a_side_file() {
         fs::copy(source.join(name), &dest).unwrap();
         fs::set_permissions(&dest, fs::Permissions::from_mode(0o600)).unwrap();
     }
-    assert!(matches!(Store::open(&copy), Err(Error::Newer)));
+    assert!(matches!(Store::open(&copy, owner()), Err(Error::Newer)));
     for name in [NAME, "hall.db-wal"] {
         assert_eq!(
             fs::read(copy.join(name)).unwrap(),
@@ -218,4 +242,52 @@ fn inspects_a_newer_version_in_the_wal_without_creating_a_side_file() {
         );
     }
     assert!(!copy.join("hall.db-shm").exists());
+}
+
+#[test]
+fn verify_reports_a_malformed_id_and_finishes_the_other_talks() {
+    let (_root, home) = home();
+    let mut store = Store::open(&home, owner()).unwrap();
+    let _good = sample(&mut store.db, "tgood", "call1");
+    store
+        .db
+        .execute(
+            "INSERT INTO talk SELECT ?1, format_sum, rules, key, ended, tail_n, tail_sum FROM talk",
+            ["bad\u{1b}id"],
+        )
+        .unwrap();
+    let mut checked = Vec::new();
+    store
+        .verify(None, |id, result| {
+            checked.push((id.to_owned(), result.is_ok()))
+        })
+        .unwrap();
+    assert_eq!(
+        checked,
+        [("bad\\u{1b}id".into(), false), ("tgood".into(), true)]
+    );
+}
+
+fn owner() -> u32 {
+    rustix::process::geteuid().as_raw()
+}
+
+#[test]
+fn a_file_of_the_wrong_expected_owner_is_refused_before_any_write() {
+    let (_root, home) = home();
+    let db = home.join(NAME);
+    for path in [
+        db.clone(),
+        side(&db, "-journal"),
+        side(&db, "-wal"),
+        side(&db, "-shm"),
+    ] {
+        private_file(&path);
+        let error = file_state(&db, owner() ^ 1).unwrap_err();
+        assert!(
+            matches!(error, Error::Private(host::Error::NotPrivate { path: rejected, .. }) if rejected == path)
+        );
+        assert_eq!(fs::metadata(&path).unwrap().len(), 0);
+        fs::remove_file(path).unwrap();
+    }
 }

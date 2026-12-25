@@ -1,3 +1,5 @@
+use rusqlite::params;
+
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -35,8 +37,8 @@ fn at_limit(_: &Path) -> io::Result<u64> {
 }
 
 fn session(home: PathBuf, clock: Clock) -> Session {
-    let store = Store::open(&home).unwrap();
-    Session::load(home, store, clock, ample, Hooks::default()).unwrap()
+    let store = Store::open(&home, owner()).unwrap();
+    Session::load(home, owner(), store, clock, ample, Hooks::default()).unwrap()
 }
 
 fn rid(value: &str) -> RequestId {
@@ -215,7 +217,11 @@ fn a_bad_act_does_not_stop_valid_acts_in_the_batch() {
     let replies = replies.into_iter().map(act).collect::<Vec<_>>();
     assert_eq!(replies, [saved(5), Reply::Refused(Refusal::Code), saved(6)]);
     let live = &session.state.open[&id].saved.talk;
-    let disk = Store::reader(&home).unwrap().replay(&id).unwrap().unwrap();
+    let disk = Store::reader(&home, owner())
+        .unwrap()
+        .replay(&id)
+        .unwrap()
+        .unwrap();
     assert!(live == &disk.talk);
 }
 
@@ -235,7 +241,11 @@ fn failed_commit_restores_the_anchor_and_another_write_works() {
     ));
     let live = &session.state.open[&id];
     assert_eq!(live.anchor, before);
-    let disk = Store::reader(&home).unwrap().replay(&id).unwrap().unwrap();
+    let disk = Store::reader(&home, owner())
+        .unwrap()
+        .replay(&id)
+        .unwrap()
+        .unwrap();
     assert!(live.saved.talk == disk.talk);
     assert_eq!(disk.talk.entries().count(), 4);
     session.hooks.commit = None;
@@ -268,7 +278,11 @@ fn a_commit_with_a_lost_answer_reports_the_saved_act_and_open() {
         act(submit(&mut session, say(&id, code, "fact\nIt rained."))),
         saved(5)
     );
-    let disk = Store::reader(&home).unwrap().replay(&id).unwrap().unwrap();
+    let disk = Store::reader(&home, owner())
+        .unwrap()
+        .replay(&id)
+        .unwrap()
+        .unwrap();
     assert!(session.state.open[&id].saved.talk == disk.talk);
 }
 
@@ -291,7 +305,7 @@ async fn a_lost_store_gives_all_waiters_exit_five() {
             }
         })),
     };
-    let (writer, thread) = start(home, clock().0, ample, hooks).unwrap();
+    let (writer, thread) = start(home, owner(), clock().0, ample, hooks).unwrap();
     let first = writer.try_submit(opening("a", "Which road?")).unwrap();
     tokio::time::timeout(Duration::from_secs(2), boundary)
         .await
@@ -309,7 +323,11 @@ async fn a_lost_store_gives_all_waiters_exit_five() {
         assert_eq!(Error::Offline.exit(), 5);
     }
     assert!(writer.subscribe().borrow().offline);
-    thread.join().unwrap();
+    let reason = thread.join().unwrap().unwrap_err().to_string();
+    assert_eq!(
+        reason,
+        "The writer could not open a private store. Run hall serve."
+    );
 }
 
 #[test]
@@ -456,7 +474,7 @@ async fn a_step_limit_commits_without_a_request_and_offline_time_does_not_count(
             false
         })),
     };
-    let (writer, thread) = start(home.clone(), clock, ample, hooks).unwrap();
+    let (writer, thread) = start(home.clone(), owner(), clock, ample, hooks).unwrap();
     let mut state = writer.subscribe();
     assert_eq!(
         state.borrow().open[&id]
@@ -490,13 +508,17 @@ async fn a_step_limit_commits_without_a_request_and_offline_time_does_not_count(
     .await
     .unwrap()
     .unwrap();
-    let saved = Store::reader(&home).unwrap().replay(&id).unwrap().unwrap();
+    let saved = Store::reader(&home, owner())
+        .unwrap()
+        .replay(&id)
+        .unwrap()
+        .unwrap();
     assert_eq!(
         saved.talk.result(MAIN).unwrap().outcome,
         Some(Outcome::TooFew)
     );
     writer.shutdown();
-    thread.join().unwrap();
+    thread.join().unwrap().unwrap();
 }
 
 #[test]
@@ -699,7 +721,7 @@ fn replays_a_ruled_play_with_all_view_and_act_rows() {
         act(submit(&mut session, order)),
         Reply::Ordered { .. }
     ));
-    let reader = Store::reader(&home).unwrap();
+    let reader = Store::reader(&home, owner()).unwrap();
     for (step, replies) in [
         (
             1,
@@ -798,4 +820,226 @@ fn a_damaged_talk_does_not_stop_the_writer_or_another_talk() {
         act(submit(&mut restart, stop(&good, "good-stop"))),
         saved(5)
     );
+}
+
+#[test]
+fn an_invalid_id_does_not_stop_startup_and_takes_an_open_place() {
+    let (_root, home) = home();
+    let mut first = session(home.clone(), clock().0);
+    let good = opened(submit(&mut first, opening("a", "Which road?"))).id;
+    let db = &first.store.as_ref().unwrap().db;
+    for n in 1..200 {
+        db.execute("INSERT INTO talk SELECT ?1, format_sum, rules, key, ended, tail_n, tail_sum FROM talk WHERE id=?2", params![format!("bad {n}"), good.as_str()]).unwrap();
+    }
+    drop(first);
+    let mut restart = session(home, clock().0);
+    assert!(restart.state.open.contains_key(&good));
+    assert!(matches!(
+        submit(&mut restart, opening("b", "Which trail?")),
+        Err(Error::Full)
+    ));
+    assert_eq!(act(submit(&mut restart, stop(&good, "stop"))), saved(5));
+    assert!(matches!(
+        submit(&mut restart, opening("b", "Which trail?")),
+        Ok(Answered::Opened(_))
+    ));
+}
+
+#[test]
+fn open_makes_a_four_sign_id_and_eight_sign_words() {
+    let (_root, home) = home();
+    let mut session = session(home, clock().0);
+    let opened_talk = opened(submit(&mut session, opening("a", "Which road?")));
+    let alphabet = b"0123456789abcdefghjkmnpqrstvwxyz";
+    let suffix = opened_talk.id.as_str().strip_prefix('t').unwrap();
+    assert_eq!(suffix.len(), 4);
+    assert!(suffix.bytes().all(|b| alphabet.contains(&b)));
+    let (_, word_tag) = opened_talk.lead.rsplit_once('-').unwrap();
+    assert_eq!(word_tag.len(), 8);
+    let code = code(&session, &opened_talk.id, 1);
+    assert_eq!(code.rsplit_once('-').unwrap().1.len(), 8);
+}
+
+#[test]
+fn startup_removes_only_private_files_with_the_exact_words_stage_name() {
+    let (_root, home) = home();
+    let lost = home.join(".words-012abcdz");
+    let similar = home.join(".words-012abcdz-copy");
+    let bad = home.join(".words-012abcde");
+    let link = home.join(".words-012abcdf");
+    for file in [&lost, &similar, &bad] {
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(file)
+            .unwrap();
+    }
+    fs::set_permissions(&bad, fs::Permissions::from_mode(0o640)).unwrap();
+    std::os::unix::fs::symlink(&similar, &link).unwrap();
+    drop(session(home, clock().0));
+    assert!(!lost.exists());
+    assert!(similar.exists());
+    assert!(bad.exists());
+    assert!(link.is_symlink());
+}
+
+#[test]
+fn ordinary_requests_leave_thirty_two_queue_places_for_controls() {
+    let (send, _receive) = mpsc::sync_channel(4096);
+    let (_, state) = watch::channel(Arc::new(Snapshot::default()));
+    let writer = Writer {
+        queue: Arc::new(Mutex::new(Some(Queue { send, ordinary: 0 }))),
+        state,
+    };
+    for _ in 0..4064 {
+        assert!(writer.try_submit(opening("a", "Which road?")).is_ok());
+    }
+    assert!(matches!(
+        writer.try_submit(opening("b", "Which trail?")),
+        Err(Error::Busy)
+    ));
+    let id = TalkId::parse("troad").unwrap();
+    for _ in 0..32 {
+        assert!(writer.try_submit(stop(&id, "stop")).is_ok());
+    }
+    assert!(matches!(
+        writer.try_submit(stop(&id, "stop")),
+        Err(Error::Busy)
+    ));
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn no_receipt_or_snapshot_leaves_before_the_commit() {
+    let (_root, home) = home();
+    let (entered, boundary) = oneshot::channel();
+    let mut entered = Some(entered);
+    let (release, wait) = mpsc::sync_channel(1);
+    let hooks = Hooks {
+        commit: Some(Box::new(move |stage| {
+            if stage == CommitStage::BeforeCommit
+                && let Some(entered) = entered.take()
+            {
+                entered.send(()).unwrap();
+                wait.recv_timeout(Duration::from_secs(2)).unwrap();
+            }
+            false
+        })),
+    };
+    let (writer, thread) = start(home.clone(), owner(), clock().0, ample, hooks).unwrap();
+    let mut receipt = writer.try_submit(opening("a", "Which road?")).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), boundary)
+        .await
+        .unwrap()
+        .unwrap();
+    let pending = matches!(receipt.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+    let hidden = writer.subscribe().borrow().open.is_empty();
+    let reader = Store::reader(&home, owner()).unwrap();
+    let absent = store::find_open(&reader.db, &rid("a")).unwrap().is_none();
+    release.send(()).unwrap();
+    assert!(pending, "a receipt left before commit");
+    assert!(hidden, "a snapshot left before commit");
+    assert!(
+        absent,
+        "a row was already committed at the before-commit boundary"
+    );
+    let opened_talk = opened(
+        tokio::time::timeout(Duration::from_secs(2), receipt)
+            .await
+            .unwrap()
+            .unwrap(),
+    );
+    assert!(
+        writer
+            .subscribe()
+            .borrow()
+            .open
+            .contains_key(&opened_talk.id)
+    );
+    assert!(reader.replay(&opened_talk.id).unwrap().is_some());
+    writer.shutdown();
+    thread.join().unwrap().unwrap();
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn an_unsaved_limit_waits_before_its_next_try_without_blocking_another_talk() {
+    let (_root, home) = home();
+    let mut first = session(home.clone(), clock().0);
+    let bad = opened(submit(&mut first, opening("a", "Which road?"))).id;
+    let good = opened(submit(&mut first, opening("b", "Which route?"))).id;
+    drop(first);
+    let (clock, seconds) = clock();
+    let file = home.join("hall.db");
+    let damaged = bad.clone();
+    let (commits, tries) = mpsc::sync_channel(8);
+    let mut armed = false;
+    let hooks = Hooks {
+        commit: Some(Box::new(move |stage| {
+            if stage == CommitStage::BeforeAnswer && !armed {
+                let db = Connection::open(&file).unwrap();
+                db.execute("UPDATE talk SET tail_n=0 WHERE id=?1", [damaged.as_str()])
+                    .unwrap();
+                seconds.store(1_000, Ordering::SeqCst);
+                armed = true;
+            } else if stage == CommitStage::BeforeCommit && armed {
+                assert!(!matches!(
+                    commits.try_send(()),
+                    Err(mpsc::TrySendError::Disconnected(_))
+                ));
+            }
+            false
+        })),
+    };
+    let (writer, thread) = start(home, owner(), clock, ample, hooks).unwrap();
+    let mut state = writer.subscribe();
+    let receipt = writer.try_submit(opening("a", "Which road?")).unwrap();
+    let _opened = opened(
+        tokio::time::timeout(Duration::from_secs(2), receipt)
+            .await
+            .unwrap()
+            .unwrap(),
+    );
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        state.wait_for(|s| !s.open.contains_key(&good)),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    tries.recv_timeout(Duration::from_secs(2)).unwrap();
+    let extra = tries.recv_timeout(Duration::from_millis(50));
+    let receipt = writer.try_submit(opening("c", "Which trail?")).unwrap();
+    let _other = opened(
+        tokio::time::timeout(Duration::from_secs(2), receipt)
+            .await
+            .unwrap()
+            .unwrap(),
+    );
+    writer.shutdown();
+    thread.join().unwrap().unwrap();
+    assert!(
+        matches!(extra, Err(mpsc::RecvTimeoutError::Timeout)),
+        "the due talk tried again in the same fake instant"
+    );
+}
+
+fn owner() -> u32 {
+    rustix::process::geteuid().as_raw()
+}
+
+#[test]
+fn a_words_file_of_the_wrong_expected_owner_is_not_replaced() {
+    let (_root, home) = home();
+    let mut session = session(home.clone(), clock().0);
+    let opened_talk = opened(submit(&mut session, opening("a", "Which road?")));
+    let path = words_path(&home, &opened_talk.id);
+    fs::write(&path, "original").unwrap();
+    let saved = &session.state.open[&opened_talk.id].saved;
+    let error = write_words(&home, owner() ^ 1, saved).unwrap_err();
+    assert!(
+        matches!(error, store::Error::Private(host::Error::NotPrivate { path: rejected, .. }) if rejected == path)
+    );
+    assert_eq!(fs::read_to_string(path).unwrap(), "original");
 }

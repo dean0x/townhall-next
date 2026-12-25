@@ -45,14 +45,15 @@ pub fn row_sum(previous: &[u8; 32], numbers: &[i64], fields: &[&[u8]]) -> [u8; 3
     *hash.finalize().as_bytes()
 }
 
+pub const TAG_ALPHABET: &[u8; 32] = b"0123456789abcdefghjkmnpqrstvwxyz";
+
 pub fn tag(bytes: &[u8; 32]) -> String {
     let number = bytes[..5]
         .iter()
         .fold(0u64, |n, &b| (n << 8) | u64::from(b));
-    let alphabet = b"0123456789abcdefghjkmnpqrstvwxyz";
     (0..8)
         .rev()
-        .map(|i| char::from(alphabet[((number >> (i * 5)) & 31) as usize]))
+        .map(|i| char::from(TAG_ALPHABET[((number >> (i * 5)) & 31) as usize]))
         .collect()
 }
 

@@ -14,7 +14,7 @@ use hall_core::engine::{
 };
 use hall_core::entry::{Action, Arrival, Door, EntryNo, RequestId, SeatId, TalkId};
 use hall_core::format::Format;
-use hall_core::integrity::{tag, word};
+use hall_core::integrity::{TAG_ALPHABET, tag, word};
 use hall_core::talk::{MAIN, Saved, Talk};
 use hall_core::text::{self, AnswerInput, Field, OptionId};
 use hall_core::view::{self, CliCard, Output, ReadEntry, SeatCard, Viewer};
@@ -36,6 +36,8 @@ const QUEUE: usize = 4096;
 const RESERVED: usize = 32;
 const MAX_WAIT: Duration = Duration::from_secs(60);
 const RETRY: Duration = Duration::from_secs(1);
+const WORDS_STAGE: &str = ".words-";
+const CLEANUP_LIMIT: usize = 4096;
 
 pub struct NewTalk {
     pub id: RequestId,
@@ -193,6 +195,7 @@ impl Active {
 pub struct Snapshot {
     pub open: BTreeMap<TalkId, Active>,
     pub damaged: BTreeSet<TalkId>,
+    pub invalid_open: usize,
     pub offline: bool,
 }
 
@@ -296,14 +299,36 @@ pub struct Hooks {
     pub commit: Option<Box<dyn FnMut(CommitStage) -> bool + Send>>,
 }
 
+#[derive(Debug, Error)]
+#[error("{0}")]
+pub struct Failure(&'static str);
+
+impl From<store::Error> for Failure {
+    fn from(error: store::Error) -> Self {
+        Self(match error {
+            store::Error::Private(_) => {
+                "The writer could not open a private store. Run hall serve."
+            }
+            store::Error::Io(_) => "The writer could not read the store files. Run hall serve.",
+            store::Error::Sql(_) => "The writer could not use the database. Run hall verify.",
+            store::Error::Newer => "The writer found a newer store. Update hall.",
+            store::Error::Schema => "The writer found an unknown store. Check HALL_HOME.",
+            store::Error::Journal => "The writer could not use the WAL. Run hall verify.",
+            store::Error::Damage => "The writer could not replay a saved talk. Run hall verify.",
+            store::Error::Random => "The writer could not get random bytes. Run hall serve.",
+        })
+    }
+}
+
 pub fn start(
     home: PathBuf,
+    owner: u32,
     clock: Clock,
     disk: FreeSpace,
     hooks: Hooks,
-) -> Result<(Writer, JoinHandle<()>), store::Error> {
-    let store = Store::open(&home)?;
-    let session = Session::load(home, store, clock, disk, hooks)?;
+) -> Result<(Writer, JoinHandle<Result<(), Failure>>), store::Error> {
+    let store = Store::open(&home, owner)?;
+    let session = Session::load(home, owner, store, clock, disk, hooks)?;
     let (notify, state) = watch::channel(Arc::new(session.state.clone()));
     let (send, receive) = mpsc::sync_channel(QUEUE);
     let queue = Arc::new(Mutex::new(Some(Queue { send, ordinary: 0 })));
@@ -329,20 +354,12 @@ fn run(
     notify: watch::Sender<Arc<Snapshot>>,
     receive: mpsc::Receiver<Job>,
     gate: Weak<Gate>,
-) {
+) -> Result<(), Failure> {
     let mut carry = None;
-    let mut retry = None;
+    let mut retry = BTreeMap::new();
     loop {
         let now = (session.clock.awake)();
-        let ready = retry.is_none_or(|at| now >= at);
-        let (mut jobs, next) = if ready {
-            timers(&session.state, now)
-        } else {
-            (
-                Vec::new(),
-                retry.map(|at| at.saturating_duration_since(now)),
-            )
-        };
+        let (mut jobs, next) = timers(&session.state, &retry, now);
         let drained = take_batch(
             &mut jobs,
             &receive,
@@ -358,18 +375,14 @@ fn run(
         }
         let result = session.process(&jobs);
         let answers = match result {
-            Ok((answers, recovered, changed)) => {
-                retry = if recovered {
-                    (session.clock.awake)().checked_add(RETRY)
-                } else {
-                    None
-                };
+            Ok((answers, _, changed)) => {
+                record_timer_retries(&session.state, &jobs, &mut retry, (session.clock.awake)());
                 if changed {
                     notify.send_replace(Arc::new(session.state.clone()));
                 }
                 answers
             }
-            Err(_) => {
+            Err(error) => {
                 if let Some(gate) = gate.upgrade()
                     && let Ok(mut gate) = gate.lock()
                 {
@@ -384,7 +397,7 @@ fn run(
                 {
                     answer(job.reply, Err(Error::Offline));
                 }
-                return;
+                return Err(error.into());
             }
         };
         #[cfg(debug_assertions)]
@@ -398,6 +411,7 @@ fn run(
     }
     session.state.offline = true;
     notify.send_replace(Arc::new(session.state));
+    Ok(())
 }
 
 fn answer(send: Option<oneshot::Sender<Response>>, value: Response) {
@@ -406,11 +420,41 @@ fn answer(send: Option<oneshot::Sender<Response>>, value: Response) {
     }
 }
 
-fn timers(state: &Snapshot, now: Instant) -> (Vec<Job>, Option<Duration>) {
+fn record_timer_retries(
+    state: &Snapshot,
+    jobs: &[Job],
+    retry: &mut BTreeMap<TalkId, Instant>,
+    now: Instant,
+) {
+    let due =
+        |id: &TalkId| state.open.get(id).and_then(|a| a.remaining(now)) == Some(Duration::ZERO);
+    retry.retain(|id, _| due(id));
+    for job in jobs {
+        if let Request::Talk {
+            id,
+            call: Call::Limit,
+        } = &job.request
+            && due(id)
+        {
+            retry.insert(id.clone(), now);
+        }
+    }
+}
+
+fn timers(
+    state: &Snapshot,
+    retry: &BTreeMap<TalkId, Instant>,
+    now: Instant,
+) -> (Vec<Job>, Option<Duration>) {
     let mut jobs = Vec::new();
     let mut wait = None;
     for (id, active) in &state.open {
-        match active.remaining(now) {
+        let left = active.remaining(now).map(|left| {
+            left.max(retry.get(id).map_or(Duration::ZERO, |at| {
+                RETRY.saturating_sub(now.saturating_duration_since(*at))
+            }))
+        });
+        match left {
             Some(left) if left.is_zero() => jobs.push(Job {
                 request: Request::Talk {
                     id: id.clone(),
@@ -469,6 +513,7 @@ fn take_batch(
 
 struct Session {
     home: PathBuf,
+    owner: u32,
     store: Option<Store>,
     state: Snapshot,
     clock: Clock,
@@ -503,6 +548,7 @@ struct Pending {
 impl Session {
     fn load(
         home: PathBuf,
+        owner: u32,
         store: Store,
         clock: Clock,
         disk: FreeSpace,
@@ -512,11 +558,16 @@ impl Session {
         if ids.len() > MAX_OPEN as usize {
             return Err(store::Error::Damage);
         }
+        clean_words_stages(&home, owner)?;
         let mut state = Snapshot::default();
         for id in ids {
+            let Some(id) = id else {
+                state.invalid_open += 1;
+                continue;
+            };
             match store.replay(&id) {
                 Ok(Some(saved)) => {
-                    drop(write_words(&home, &saved));
+                    drop(write_words(&home, owner, &saved));
                     state.open.insert(
                         id,
                         Active {
@@ -534,6 +585,7 @@ impl Session {
         let format = Format::builtin("decision").map_err(|_| store::Error::Damage)?;
         Ok(Self {
             home,
+            owner,
             store: Some(store),
             state,
             clock,
@@ -623,11 +675,11 @@ impl Session {
             self.state = projected;
             pending
                 .into_iter()
-                .map(|p| p.and_then(|p| deliver(&self.home, p.active, p.reply)))
+                .map(|p| p.and_then(|p| deliver(&self.home, self.owner, p.active, p.reply)))
                 .collect()
         } else {
             drop(store);
-            store = Store::open(&self.home)?;
+            store = Store::open(&self.home, self.owner)?;
             changed = false;
             let mut recovered = BTreeMap::new();
             for id in &touched {
@@ -672,7 +724,7 @@ impl Session {
                             .entry(expected.n)
                             .is_some_and(|actual| actual == expected)
                     {
-                        return deliver(&self.home, active.clone(), p.reply);
+                        return deliver(&self.home, self.owner, active.clone(), p.reply);
                     }
                     if p.stop {
                         failed_stops.insert(id.clone());
@@ -747,7 +799,7 @@ impl Session {
         if !work.active.saved.ended
             && !work.drafts.is_empty()
             && !state.open.contains_key(work.active.saved.talk.id())
-            && state.open.len() + state.damaged.len() >= MAX_OPEN as usize
+            && state.open.len() + state.damaged.len() + state.invalid_open >= MAX_OPEN as usize
         {
             return Err(Error::Full);
         }
@@ -794,7 +846,7 @@ impl Session {
                     }
                 }
             }
-            if state.open.len() + state.damaged.len() >= MAX_OPEN as usize {
+            if state.open.len() + state.damaged.len() + state.invalid_open >= MAX_OPEN as usize {
                 return Err(Error::Full);
             }
             let id = new_id(db)?;
@@ -1060,7 +1112,7 @@ fn pending_answer(work: Work, stop: bool) -> Pending {
     }
 }
 
-fn deliver(home: &Path, active: Active, reply: Candidate) -> Response {
+fn deliver(home: &Path, owner: u32, active: Active, reply: Candidate) -> Response {
     match reply {
         Candidate::Act(value) => Ok(Answered::Act(value)),
         Candidate::View(value) => Ok(Answered::View(value)),
@@ -1078,7 +1130,7 @@ fn deliver(home: &Path, active: Active, reply: Candidate) -> Response {
                 .map(|&s| (s, word(&id, Some(s), &saved.key), names.next().flatten()))
                 .collect();
             let lead = word(&id, None, &saved.key);
-            let words_saved = write_words(home, &saved).is_ok();
+            let words_saved = write_words(home, owner, &saved).is_ok();
             Ok(Answered::Opened(Opened {
                 id,
                 entry,
@@ -1094,25 +1146,25 @@ pub fn words_path(home: &Path, id: &TalkId) -> PathBuf {
     home.join(format!("{}.words", id.as_str()))
 }
 
-fn write_words(home: &Path, saved: &Loaded) -> Result<(), store::Error> {
+fn write_words(home: &Path, owner: u32, saved: &Loaded) -> Result<(), store::Error> {
     let talk = &saved.talk;
     let path = words_path(home, talk.id());
-    host::check_store_path(&path, false)?;
-    let stage = home.join(format!(".words-{}", tag(&store::entropy()?)));
+    host::check_store_path(&path, false, owner)?;
+    let stage = home.join(format!("{WORDS_STAGE}{}", tag(&store::entropy()?)));
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(&stage)?;
     let result = (|| {
-        host::check_store_path(&stage, false)?;
+        host::check_store_path(&stage, false, owner)?;
         writeln!(file, "lead {}", word(talk.id(), None, &saved.key))?;
         let roster = talk.roster().ok_or(store::Error::Damage)?;
         for &seat in &roster.seats {
             writeln!(file, "{seat} {}", word(talk.id(), Some(seat), &saved.key))?;
         }
         file.sync_all()?;
-        host::check_store_path(&path, false)?;
+        host::check_store_path(&path, false, owner)?;
         fs::rename(&stage, path)?;
         File::open(home)?.sync_all()?;
         Ok(())
@@ -1126,13 +1178,29 @@ fn write_words(home: &Path, saved: &Loaded) -> Result<(), store::Error> {
     result
 }
 
+fn clean_words_stages(home: &Path, owner: u32) -> Result<(), store::Error> {
+    for entry in fs::read_dir(home)?.take(CLEANUP_LIMIT) {
+        let entry = entry?;
+        let name = entry.file_name();
+        let matches = name
+            .to_str()
+            .and_then(|name| name.strip_prefix(WORDS_STAGE))
+            .is_some_and(|tag| tag.len() == 8 && tag.bytes().all(|b| TAG_ALPHABET.contains(&b)));
+        if matches
+            && let Ok(true) = host::check_store_path(&entry.path(), false, owner)
+            && let Err(error) = fs::remove_file(entry.path())
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            return Err(error.into());
+        }
+    }
+    Ok(())
+}
+
 fn new_id(db: &Connection) -> Result<TalkId, Error> {
     for _ in 0..8 {
-        let id = TalkId::parse(&format!(
-            "t{}",
-            tag(&store::entropy().map_err(|_| Error::NotSaved)?)
-        ))
-        .ok_or(Error::NotSaved)?;
+        let signs = tag(&store::entropy().map_err(|_| Error::NotSaved)?);
+        let id = TalkId::parse(&format!("t{}", &signs[..4])).ok_or(Error::NotSaved)?;
         if !store::exists(db, &id).map_err(|_| Error::NotSaved)? {
             return Ok(id);
         }

@@ -98,6 +98,10 @@ impl Home {
         Ok(Self { dir, owner })
     }
 
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
     pub fn owner(&self) -> u32 {
         self.owner
     }
@@ -309,7 +313,7 @@ fn metadata(path: &Path) -> Result<Option<Metadata>, Error> {
     }
 }
 
-pub fn check_store_path(path: &Path, directory: bool) -> Result<bool, Error> {
+pub fn check_store_path(path: &Path, directory: bool, owner: u32) -> Result<bool, Error> {
     let Some(meta) = metadata(path)? else {
         return Ok(false);
     };
@@ -318,7 +322,7 @@ pub fn check_store_path(path: &Path, directory: bool) -> Result<bool, Error> {
     } else {
         (meta.is_file() && meta.nlink() == 1, "a file", FILE_MODE)
     };
-    if !valid || !owner_mode(&meta, geteuid().as_raw(), mode) {
+    if !valid || !owner_mode(&meta, owner, mode) {
         return Err(not_private(path, what, mode));
     }
     check_access_list(path)?;
