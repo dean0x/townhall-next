@@ -174,9 +174,7 @@ impl Dispatch {
     pub async fn submit(&self, request: Request, who: Who) -> Result<Response> {
         let answer = self.writer.try_submit(request)?;
         #[cfg(debug_assertions)]
-        if super::probe::enabled("before_commit") {
-            super::probe::event("queued");
-        }
+        super::probe::event("queued");
         let answer = answer.await.map_err(|_| writer::Error::Offline)?;
         if matches!(answer, Err(writer::Error::NoTalk)) && matches!(who, Who::Code(..)) {
             return Err(Refused::Code);

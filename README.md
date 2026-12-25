@@ -26,5 +26,7 @@ cargo test --workspace --locked
 
 The program runs on macOS and Linux.
 
+The crash tests kill the process. They do not test a loss of power.
+
 ## License
 [MIT](LICENSE). To report a security problem, read [SECURITY.md](SECURITY.md).
