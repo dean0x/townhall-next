@@ -134,6 +134,8 @@ impl Play {
 
 impl Drop for Play {
     fn drop(&mut self) {
+        // A runner with a fault can start a process that is no child of the test.
+        drop(self.home.stop_on_drop());
         // A failed test must leave no stand-in. Each one leads its own group.
         for n in 1..=self.starts() {
             if let Ok(pid) = fs::read_to_string(self.stub(&format!("start-{n}/pid")))
