@@ -704,7 +704,14 @@ impl Runner<'_> {
         };
         seat.ended = Some(Instant::now());
         self.totals[seat.model].add(&report);
-        if running.act != seat.act {
+        let act = seat.act;
+        for note in &report.notes {
+            match note {
+                Some(text) => self.line(i, &format!("Codex reported: {text}")),
+                None => self.line(i, "Codex reported an error."),
+            }
+        }
+        if running.act != act {
             return Ok(());
         }
         let time = report.time.as_secs();

@@ -28,6 +28,7 @@ const OUTPUT_CAP: usize = 8 * 1024 * 1024;
 const LINE_CAP: usize = 1024 * 1024;
 const ERROR_CAP: usize = 64 * 1024;
 const ERROR_SHOWN: usize = 200;
+const NOTES: usize = 3;
 const POLL: Duration = Duration::from_millis(20);
 // A program that left the group can hold an output open.
 const DRAIN: Duration = Duration::from_secs(1);
@@ -230,6 +231,8 @@ pub enum Failure {
 
 pub struct Report {
     pub result: Result<String, Failure>,
+    /// The error items of Codex. Nothing stands for a text that can not be shown.
+    pub notes: Vec<Option<String>>,
     pub tokens: Option<u64>,
     pub price: Option<f64>,
     pub time: Duration,
@@ -326,6 +329,7 @@ fn watch(group: Group, card: String, time: Duration, halt: &Halt, form: Form) ->
         });
     Report {
         result,
+        notes: reader.notes,
         tokens: reader.tokens,
         price: reader.price,
         time: started.elapsed(),
@@ -449,6 +453,9 @@ struct Reader {
     text: String,
     answer: Option<String>,
     done: bool,
+    /// The last error text that the program gave and that can be shown.
+    error: Option<String>,
+    notes: Vec<Option<String>>,
     tokens: Option<u64>,
     price: Option<f64>,
 }
@@ -460,6 +467,8 @@ impl Reader {
             text: String::new(),
             answer: None,
             done: false,
+            error: None,
+            notes: Vec::new(),
             tokens: None,
             price: None,
         }
@@ -493,8 +502,14 @@ impl Reader {
                 self.done = true;
                 self.tokens = tokens(event.get("usage"), &["input_tokens", "output_tokens"]);
             }
-            "turn.failed" | "error" => {
-                return Err(Failure::Program("The program reported an error.".into()));
+            // Codex can repair this error itself. Only a failed turn is the end.
+            "error" => self.set_error(event.get("message")),
+            "turn.failed" => {
+                self.set_error(event.get("error").and_then(|error| error.get("message")));
+                return Err(Failure::Program(match self.reason() {
+                    Some(text) => format!("The program reported an error: {text}"),
+                    None => "The program reported an error.".into(),
+                }));
             }
             "item.started" | "item.updated" | "item.completed" => {
                 let item = event.get("item");
@@ -504,6 +519,13 @@ impl Reader {
                     "agent_message" if kind == "item.completed" => {
                         self.answer = field("text").and_then(Value::as_str).map(str::to_owned);
                     }
+                    "error" if kind == "item.completed" => {
+                        if self.notes.len() < NOTES {
+                            self.notes.push(shown(field("message")));
+                        }
+                    }
+                    // These use no tool. Nobody sees a thought or a list.
+                    "reasoning" | "todo_list" | "error" => (),
                     "agent_message" | "command_execution" => (),
                     "tool_call" => {
                         let tool = name(field("tool"));
@@ -517,6 +539,20 @@ impl Reader {
             _ => return other(&kind),
         }
         Ok(())
+    }
+
+    fn set_error(&mut self, text: Option<&Value>) {
+        if let Some(text) = shown(text) {
+            self.error = Some(text);
+        }
+    }
+
+    /// The error text of a program that gave no answer.
+    fn reason(&self) -> Option<&String> {
+        self.error
+            .as_ref()
+            .or_else(|| self.notes.iter().flatten().last())
+            .filter(|_| self.answer.is_none())
     }
 
     fn finish(&mut self, status: ExitStatus, last: &[u8]) -> Result<String, Failure> {
@@ -533,6 +569,9 @@ impl Reader {
                 || "The program ended by a signal.".into(),
                 |code| format!("The program ended with exit {code} and no full answer."),
             );
+            if let Some(text) = self.reason() {
+                return Err(Failure::Program(format!("{how} It reported: {text}")));
+            }
             let line = if self.answer.is_none() {
                 last_error(last)
             } else {
@@ -567,6 +606,9 @@ impl Reader {
             .and_then(Value::as_f64)
             .filter(|price| *price >= 0.0);
         let is = |key: &str, value: Value| result.get(key) == Some(&value);
+        if is("type", "result".into()) && is("is_error", true.into()) {
+            self.set_error(result.get("result"));
+        }
         if is("type", "result".into())
             && is("subtype", "success".into())
             && is("is_error", false.into())
@@ -588,13 +630,21 @@ fn tokens(usage: Option<&Value>, keys: &[&str]) -> Option<u64> {
 }
 
 fn last_error(line: &[u8]) -> Option<String> {
-    let line = String::from_utf8_lossy(line);
-    let line = line.trim();
-    if line.is_empty() || !is_public(line) {
+    short(&String::from_utf8_lossy(line))
+}
+
+fn shown(text: Option<&Value>) -> Option<String> {
+    short(text?.as_str()?)
+}
+
+/// Make a text of the program safe for the screen, or show nothing of it.
+fn short(text: &str) -> Option<String> {
+    let text = text.trim();
+    if text.is_empty() || !is_public(text) {
         return None;
     }
-    let short: String = line.chars().take(ERROR_SHOWN).collect();
-    Some(text::escape(&short))
+    let start: String = text.chars().take(ERROR_SHOWN).collect();
+    Some(text::escape(&start))
 }
 
 #[cfg(test)]

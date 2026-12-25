@@ -195,6 +195,9 @@ fn an_event_of_another_tool_ends_the_program() {
             json!({"id":"item_1","type":"tool_call","tool":"exec"}),
             json!({"id":"item_1","type":"command_execution","command":"ls"}),
             json!({"id":"item_1","type":"agent_message","text":"pass"}),
+            json!({"id":"item_1","type":"reasoning","text":"A thought."}),
+            json!({"id":"item_1","type":"todo_list","items":[]}),
+            json!({"id":"item_1","type":"error","message":"A warning."}),
         ] {
             assert_eq!(event(json!({"type":kind,"item":item})), Ok(()));
         }
@@ -215,6 +218,8 @@ fn an_event_of_another_tool_ends_the_program() {
             (json!({"type":"tool_call"}), "no type"),
             (json!({"type":"file_change"}), "file_change"),
             (json!({"type":"something_new"}), "something_new"),
+            (json!({"type":"Reasoning"}), "Reasoning"),
+            (json!({"type":"error_item"}), "error_item"),
             (json!({"type":7}), "no type"),
             (Value::Null, "no type"),
         ] {
@@ -225,19 +230,17 @@ fn an_event_of_another_tool_ends_the_program() {
             );
         }
     }
-    for kind in ["thread.started", "turn.started", "turn.completed"] {
+    for kind in ["thread.started", "turn.started", "turn.completed", "error"] {
         assert_eq!(event(json!({"type":kind})), Ok(()));
     }
     assert_eq!(
         event(json!({"type":"session.resumed"})),
         Err(Failure::Event("session.resumed".into()))
     );
-    for kind in ["turn.failed", "error"] {
-        assert!(matches!(
-            event(json!({"type":kind})),
-            Err(Failure::Program(_))
-        ));
-    }
+    assert_eq!(
+        event(json!({"type":"turn.failed"})),
+        Err(Failure::Program("The program reported an error.".into()))
+    );
     for line in ["", "hello", "[]", "\"turn.started\"", "{"] {
         assert_eq!(
             Reader::new(Form::Agent(Program::Codex)).line(line.as_bytes()),
@@ -331,6 +334,92 @@ echo '{"type":"turn.completed","usage":{"input_tokens":18179,"cached_input_token
         ))
     );
     assert_eq!(agent(Program::Codex, DONE).result, Err(Failure::Empty));
+
+    // An error that Codex repairs itself does not count.
+    let error = r#"
+echo '{"type":"error","message":"Reconnecting... 1/5"}'
+"#;
+    let whole = agent(Program::Codex, &format!("{error}{ANSWER}{error}{DONE}"));
+    assert_eq!(whole.result, Ok("pass".into()));
+    let items = r#"
+echo '{"type":"item.completed","item":{"type":"reasoning","text":"pass"}}'
+echo '{"type":"item.completed","item":{"type":"todo_list","items":[{"text":"pass"}]}}'
+echo '{"type":"item.completed","item":{"type":"error","message":"pass"}}'
+"#;
+    let empty = agent(Program::Codex, &format!("{items}{DONE}"));
+    assert_eq!(empty.result, Err(Failure::Empty));
+}
+
+/// The reason of a Codex that wrote these events and ended with exit 1.
+fn reason(events: &[Value]) -> String {
+    let events: String = events.iter().map(|event| format!("{event}\n")).collect();
+    let text = format!("cat <<'END'\n{events}END\necho 'Last line.' >&2\nexit 1\n");
+    match agent(Program::Codex, &text).result {
+        Err(Failure::Program(reason)) => reason,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn the_reason_has_the_error_text_of_codex() {
+    let error = |text: &str| json!({"type":"error","message":text});
+    let failed = |text: &str| json!({"type":"turn.failed","error":{"message":text}});
+    let item = |kind: &str, text: &str| json!({"type":"item.completed","item":{"type":kind,"message":text,"text":text}});
+    let key = format!("Wrong key sk-{}", "z".repeat(20));
+    let used_up = "You've hit your usage limit.";
+    let ended = "The program ended with exit 1 and no full answer.";
+    for (events, expected) in [
+        (
+            vec![item("error", "Old."), error("First."), failed(used_up)],
+            format!("The program reported an error: {used_up}"),
+        ),
+        (
+            vec![item("error", "Old."), error("First."), error(used_up)],
+            format!("{ended} It reported: {used_up}"),
+        ),
+        (
+            vec![item("error", used_up)],
+            format!("{ended} It reported: {used_up}"),
+        ),
+        (
+            vec![item("reasoning", "A thought.")],
+            format!("{ended} Its last error line: Last line."),
+        ),
+        (vec![failed(&key)], "The program reported an error.".into()),
+        (
+            vec![failed(&"x".repeat(300))],
+            format!("The program reported an error: {}", "x".repeat(200)),
+        ),
+        (
+            vec![failed("No \u{1b}[31mlogin")],
+            "The program reported an error: No \\u{1b}[31mlogin".into(),
+        ),
+        // With an answer, no text of the program appears.
+        (
+            vec![item("agent_message", "pass"), failed(used_up)],
+            "The program reported an error.".into(),
+        ),
+        (
+            vec![item("agent_message", "pass"), error(used_up)],
+            ended.into(),
+        ),
+    ] {
+        assert_eq!(reason(&events), expected);
+    }
+}
+
+#[test]
+fn a_program_gives_at_most_three_notes() {
+    let mut reader = Reader::new(Form::Agent(Program::Codex));
+    let key = format!("sk-{}", "z".repeat(20));
+    for text in ["One.", &key, "a\u{7}b", "Four."] {
+        for kind in ["item.started", "item.completed"] {
+            let event = json!({"type":kind,"item":{"type":"error","message":text}});
+            assert_eq!(reader.line(event.to_string().as_bytes()), Ok(()));
+        }
+    }
+    let expected = [Some("One.".into()), None, Some("a\\u{7}b".into())];
+    assert_eq!(reader.notes, expected);
 }
 
 #[test]
@@ -361,6 +450,32 @@ fn claude_is_done_only_with_one_right_result() {
         assert!(
             matches!(run(&wrong, "").result, Err(Failure::Program(_))),
             "{key}"
+        );
+    }
+    // Only the text of an error can appear.
+    let ended = "The program ended with exit 1 and no full answer.";
+    let key = format!("Wrong key sk-{}", "z".repeat(20));
+    for (is_error, text, expected) in [
+        (
+            true,
+            "Usage limit reached.",
+            " It reported: Usage limit reached.",
+        ),
+        (
+            true,
+            "No \u{1b}[31mlogin",
+            " It reported: No \\u{1b}[31mlogin",
+        ),
+        (true, &key, ""),
+        (false, "Usage limit reached.", ""),
+    ] {
+        let mut wrong = right.clone();
+        wrong["is_error"] = json!(is_error);
+        wrong["result"] = json!(text);
+        wrong["subtype"] = json!("other");
+        assert_eq!(
+            run(&wrong, "exit 1").result,
+            Err(Failure::Program(format!("{ended}{expected}")))
         );
     }
     let mut empty = right.clone();

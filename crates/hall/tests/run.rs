@@ -417,7 +417,15 @@ codex default: {} tokens.
 #[test]
 fn json_has_one_response_and_no_folder_stays() {
     let play = Play::new(3);
-    let out = play.run(&["--claude", "opus=1", "--claude", "small=2", "--json"]);
+    let thought = "Marker of a thought";
+    let thoughts = format!(
+        r#"before
+{{"type":"item.completed","item":{{"type":"reasoning","text":"{thought}"}}}}
+{{"type":"item.updated","item":{{"type":"todo_list","items":[{{"text":"{thought}"}}]}}}}"#
+    );
+    play.mode("s3", &thoughts);
+    let args = ["--claude", "opus=1", "--claude", "small=1"];
+    let out = play.run(&[&args[..], &["--codex", "default=1", "--json"]].concat());
     let shown = exit(&out, 0);
     assert_eq!(shown.lines().count(), 1);
     assert!(out.stderr.is_empty(), "{out:?}");
@@ -429,9 +437,16 @@ fn json_has_one_response_and_no_folder_stays() {
         json!({"exit":0, "text":format!("{0} ended. Run hall result {0}.", play.talk),
         "data":{"talk":play.talk, "starts":starts, "cap":36, "models":[
             {"program":"claude", "model":"opus", "tokens":part * 120, "price":part as f64 * 0.25},
-            {"program":"claude", "model":"small", "tokens":2 * part * 120, "price":2.0 * part as f64 * 0.25},
+            {"program":"claude", "model":"small", "tokens":part * 120, "price":part as f64 * 0.25},
+            {"program":"codex", "model":"default", "tokens":part * 1050, "price":null},
         ]}})
     );
+    let mut all = shown.to_owned();
+    all += &fs::read_to_string(play.home.path.join("serve.log")).unwrap();
+    all += text(&play.home.run(&["result", &play.talk]).stdout);
+    (1..=starts).for_each(|n| all += &play.started(n, "card"));
+    assert!(all.contains("Stub fact of s3.") && !all.contains(thought));
+
     let folder = PathBuf::from(play.started(1, "folder").trim_end());
     assert!(
         folder.starts_with(play.dir.join("tmp")),
@@ -439,7 +454,9 @@ fn json_has_one_response_and_no_folder_stays() {
         folder.display()
     );
     assert!(!folder.exists());
-    let args: Vec<_> = play.started(1, "args").lines().map(str::to_owned).collect();
+    let claude = (1..=starts).find(|&n| play.started(n, "seat") == "s1\n");
+    let args = play.started(claude.unwrap(), "args");
+    let args: Vec<_> = args.lines().collect();
     assert_eq!(args[7..9], ["--tools", ""]);
 }
 
@@ -627,6 +644,46 @@ fn a_tool_that_the_hall_does_not_know_ends_the_seat() {
 }
 
 #[test]
+fn items_without_a_tool_do_not_end_the_seat() {
+    let play = Play::new(3);
+    let item = |item: Value| json!({"type":"item.completed","item":item}).to_string();
+    let error = |text: &str| item(json!({"type":"error","message":text}));
+    let thought = "Marker of a thought";
+    for (seat, items) in [
+        ("s1", vec![item(json!({"type":"reasoning","text":thought}))]),
+        (
+            "s2",
+            vec![item(json!({"type":"todo_list","items":[{"text":thought}]}))],
+        ),
+        (
+            "s3",
+            vec![
+                error("No \u{1b}[31mcolor."),
+                error(&play.words[0]),
+                error("Third."),
+                error("Fourth."),
+            ],
+        ),
+    ] {
+        play.mode(seat, &format!("before\n{}", items.join("\n")));
+    }
+    let runner = play.start(&["--codex", "default=3"]);
+    for n in 1..=3 {
+        runner.says(&format!("s{n} codex default: Saved as e"));
+    }
+    let shown = runner.stop();
+    let notes = "s3 codex default: Codex reported: No \\u{1b}[31mcolor.
+s3 codex default: Codex reported an error.
+s3 codex default: Codex reported: Third.
+s3 codex default: Saved as e";
+    assert!(shown.contains(notes), "{shown}");
+    assert!(
+        !shown.contains(thought) && !shown.contains("Fourth"),
+        "{shown}"
+    );
+}
+
+#[test]
 fn a_refused_answer_gets_a_new_start_with_the_reason() {
     let play = Play::new(3);
     play.mode("s1.1", "text\nMarker of a wrong form.");
@@ -680,16 +737,27 @@ fn a_refused_answer_gets_a_new_start_with_the_reason() {
 #[test]
 fn a_time_limit_ends_the_agent_and_its_child_but_no_other_program() {
     let play = Play::new(3);
-    play.mode("all", "child");
+    play.mode("s1", "child");
+    // A Codex that reports errors without end gets no more time.
+    play.mode("s2", "errors");
     let other = Process(Command::new("/bin/sleep").arg("30").spawn().unwrap());
-    let mut command = play.command(&["--claude", "opus=1", "--retries", "0"]);
+    let args = ["--claude", "opus=1", "--codex", "default=1"];
+    let mut command = play.command(&[&args[..], &["--retries", "0"]].concat());
     command.env("HALL_TEST_AGENT_MS", "1500");
     let runner = Runner::new(&mut command, &play.dir);
-    play.ready(1);
-    assert!(test_kill_process(play.pid(1, "child")).is_ok());
-    runner.says("s1 claude opus: Try 1 of 1 failed. It reached its time limit after 1 s.");
-    runner.says("s1 claude opus: This seat gives no answer in this step.");
-    assert!(is_gone(play.pid(1, "pid")) && is_gone(play.pid(1, "child")));
+    play.ready(2);
+    for n in 1..=2 {
+        assert!(test_kill_process(play.pid(n, "child")).is_ok());
+    }
+    for seat in ["s1 claude opus", "s2 codex default"] {
+        runner.says(&format!(
+            "{seat}: Try 1 of 1 failed. It reached its time limit after 1 s."
+        ));
+        runner.says(&format!("{seat}: This seat gives no answer in this step."));
+    }
+    for n in 1..=2 {
+        assert!(is_gone(play.pid(n, "pid")) && is_gone(play.pid(n, "child")));
+    }
     assert!(test_kill_process(Pid::from_child(&other.0)).is_ok());
     runner.stop();
 }

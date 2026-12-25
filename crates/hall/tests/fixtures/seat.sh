@@ -79,12 +79,24 @@ case $mode in
   auto) right ;;
   text) give "$rest" ;;
   raw) printf '%s\n' "$rest"; hold ;;
+  before) printf '%s\n' "$rest"; right ;;
   fail) printf '%s\n' "$rest" >&2; exit 3 ;;
   hold) hold; right ;;
   child)
     sleep 30 &
     echo $! >"$here/child"
     hold
+    ;;
+  errors)
+    sleep 30 &
+    echo $! >"$here/child"
+    : >"$here/ready"
+    i=0
+    while [ "$i" -le 400 ]; do
+      i=$((i + 1))
+      echo '{"type":"error","message":"Reconnecting."}'
+      sleep 0.05
+    done
     ;;
   connect)
     port=$(sed -n 's/.*127\.0\.0\.1:\([0-9]*\).*/\1/p' "$here/card")
