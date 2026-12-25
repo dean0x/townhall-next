@@ -378,6 +378,15 @@ impl Talk {
     pub fn ballots_released(&self, track: TrackId) -> bool {
         self.result(track).is_some()
     }
+
+    pub(crate) fn reopen_step(&self, track: TrackId) -> Option<&Step> {
+        let number = match ended(self, track)? {
+            Outcome::TooFew => self.lap(track)?.place.step,
+            Outcome::NoRuling => vote_steps(self).ok()?[1],
+            _ => return None,
+        };
+        step(self, number)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -838,12 +847,9 @@ impl Tx<'_> {
         let Some(lap) = lap else {
             return Ok(Refusal::Closed.into());
         };
-        let late = !active || lap.close.is_some();
+        let late = lap.close.is_some();
         let definition = step(&self.talk, code.place.step).ok_or(ApplyError::Rules)?;
-        if late
-            && (definition.kind == StepKind::Vote
-                || !self.talk.closed(lap).is_some_and(|close| close.timed_out))
-        {
+        if (late && definition.kind == StepKind::Vote) || (!late && !active) {
             return Ok(Refusal::Closed.into());
         }
         let plan = self.talk.start(lap).ok_or(ApplyError::Row)?;
@@ -942,11 +948,10 @@ impl Tx<'_> {
             Ok(text) => text.as_str(),
             Err(e) => return Ok(Refusal::Answer(e).into()),
         };
-        if let Some((order, entry)) = self.talk.orders().find(|&(_, id)| {
-            self.talk
-                .entry(id)
-                .is_some_and(|row| row.body.as_deref() == Some(body))
-        }) {
+        let same = self.talk.order_with_text(body);
+        if end.is_none()
+            && let Some((order, entry)) = same
+        {
             return Ok(Reply::InForce { entry, order });
         }
         let Some(track) = self.talk.tracks.get(&input.track) else {
@@ -987,20 +992,22 @@ impl Tx<'_> {
                 return Ok(Refusal::Retire.into());
             }
         }
-        let (lines, chars) = self
-            .talk
-            .orders()
-            .filter(|(ord, _)| Some(*ord) != input.retire)
-            .fold((0, 0), |(lines, chars), (_, id)| {
-                let size = self
-                    .talk
-                    .entry(id)
-                    .and_then(|r| r.body.as_ref())
-                    .map_or(0, |s| printed_chars(s));
-                (lines + 1, chars + size)
-            });
-        if lines >= 12 || chars + printed_chars(body) > 1500 {
-            return Ok(Refusal::OrdersFull.into());
+        if same.is_none_or(|(ord, _)| Some(ord) == input.retire) {
+            let (lines, chars) = self
+                .talk
+                .orders()
+                .filter(|(ord, _)| Some(*ord) != input.retire)
+                .fold((0, 0), |(lines, chars), (_, id)| {
+                    let size = self
+                        .talk
+                        .entry(id)
+                        .and_then(|r| r.body.as_ref())
+                        .map_or(0, |s| printed_chars(s));
+                    (lines + 1, chars + size)
+                });
+            if lines >= 12 || chars + printed_chars(body) > 1500 {
+                return Ok(Refusal::OrdersFull.into());
+            }
         }
         let voided = restart.map_or(0, |s| {
             track
@@ -1495,19 +1502,26 @@ fn silent(talk: &Talk, place: Place, seat: SeatId) -> bool {
     let Some(track) = talk.tracks.get(&place.track) else {
         return false;
     };
-    let prior: Vec<_> = track
+    let key = (seat, SLOT.into());
+    let acted = |lap: &Lap| lap.latest.contains_key(&key);
+    if track
+        .laps
+        .range((place.step, 0)..(place.step, place.lap))
+        .any(|(_, lap)| acted(lap))
+    {
+        return false;
+    }
+    let prior = track
         .laps
         .range(..(place.step, 0))
         .rev()
-        .take_while(|((step, _), _)| step.checked_add(1) == Some(place.step))
-        .map(|(_, lap)| lap)
-        .collect();
-    prior
-        .iter()
-        .any(|lap| talk.start(lap).is_some_and(|s| s.eligible.contains(&seat)))
-        && !prior
-            .iter()
-            .any(|lap| lap.latest.contains_key(&(seat, SLOT.into())))
+        .find(|(_, lap)| talk.start(lap).is_some_and(|s| s.eligible.contains(&seat)));
+    prior.is_some_and(|(&(step, _), _)| {
+        !track
+            .laps
+            .range((step, 0)..=(step, u16::MAX))
+            .any(|(_, lap)| acted(lap))
+    })
 }
 
 fn make_deal(

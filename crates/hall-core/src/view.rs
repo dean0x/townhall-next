@@ -268,6 +268,10 @@ mod seal {
                 _ => None,
             }
         }
+        pub(super) fn is_text(self) -> bool {
+            matches!(self.0.row.data.value, Payload::Say(Act::Text { .. }))
+        }
+
         pub(super) fn target(self) -> Option<EntryNo> {
             match &self.0.row.data.value {
                 Payload::Say(Act::Text { target, .. }) => *target,
@@ -362,6 +366,15 @@ impl<'a> View<'a> {
 
     fn ended(&self) -> Option<Outcome> {
         self.saved_result()?.outcome
+    }
+
+    fn reopen_command(&self) -> Option<String> {
+        let step = self.talk.reopen_step(self.track)?;
+        Some(format!(
+            "hall order \"TEXT\" --talk {} --from {}",
+            self.name(),
+            step.name
+        ))
     }
 
     fn run(&self) -> Result<u32, ViewError> {
@@ -464,7 +477,10 @@ impl<'a> View<'a> {
                 text.push_str(&self.history_line(entry)?);
             }
         }
-        writeln!(text, "Run hall result {}.", self.name())?;
+        let next = self
+            .reopen_command()
+            .unwrap_or_else(|| format!("hall result {}", self.name()));
+        writeln!(text, "Run {next}.")?;
         Ok(output(0, text))
     }
 
@@ -1244,7 +1260,7 @@ impl View<'_> {
                     Refusal::NoSeat => ("No such seat.".into(), format!("hall due {}", self.name())),
                     Refusal::Closed => ("Not saved. This step is closed.".into(), next()?),
                     Refusal::Ended(outcome) => (format!("This talk ended: {}.", outcome.name()), result()),
-                    Refusal::OrderStep => ("Not saved. That step can not start again.".into(), result()),
+                    Refusal::OrderStep => ("Not saved. That step can not start again.".into(), self.reopen_command().unwrap_or_else(result)),
                     Refusal::OrdersFull => ("Not saved. The orders are full.".into(), format!("hall order TEXT --talk {} --retire ID", self.name())),
                     Refusal::Retire => ("Not saved. You can not retire that order.".into(), format!("hall why {}", self.name())),
                     Refusal::LeadRestart => ("The lead has used its restart for this step. A person can give this order.".into(), format!("hall order TEXT --talk {}", self.name())),
@@ -1274,6 +1290,8 @@ impl View<'_> {
                             " This vote does not count."
                         };
                         format!("Saved {id}: {score}.{state}")
+                    } else if entry.is_text() && !self.in_force(id) {
+                        format!("Saved as {id}. It does not count.")
                     } else if request.submitted_pass && entry.kind() != "pass" {
                         format!("The saved answer stays: {id}. The pass was not saved.")
                     } else {
@@ -1401,7 +1419,8 @@ impl View<'_> {
         } else if used.saturating_add(elapsed) >= plan.limit / 2 {
             writeln!(text, "At least half of this step's time has passed.")?;
         }
-        writeln!(text, "Run {}.", due.next)?;
+        let next = self.reopen_command().unwrap_or(due.next);
+        writeln!(text, "Run {next}.")?;
         Ok(output(0, text))
     }
 
@@ -1461,7 +1480,8 @@ impl View<'_> {
                 .map_or_else(|| "none".into(), |line| line.label.to_string());
             format!("hall rule {}-o{} {choice}", self.name(), self.run()?)
         } else {
-            format!("hall why {}", self.name())
+            self.reopen_command()
+                .unwrap_or_else(|| format!("hall why {}", self.name()))
         };
         let state = saved.outcome.map_or("no ruling yet", Outcome::name);
         let mut text = format!("{}: {state}\n", self.name());

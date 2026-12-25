@@ -283,6 +283,13 @@ impl Talk {
         self.in_force.iter().map(|(&ord, &id)| (ord, id))
     }
 
+    pub(crate) fn order_with_text(&self, body: &str) -> Option<(u32, EntryNo)> {
+        self.orders().find(|&(_, id)| {
+            self.entry(id)
+                .is_some_and(|row| row.body.as_deref() == Some(body))
+        })
+    }
+
     pub fn current(&self, track: TrackId) -> Option<(Place, &Start)> {
         let lap = self.lap(track)?;
         Some((lap.place, self.start(lap)?))
@@ -656,6 +663,10 @@ pub(crate) fn apply_saved(talk: &mut Talk, entry: Saved) -> Result<(), ApplyErro
             {
                 return Err(ApplyError::Row);
             }
+            let same = entry
+                .body
+                .as_deref()
+                .and_then(|body| talk.order_with_text(body));
             if let Some(step) = order.restart {
                 let track = talk.tracks.get_mut(&id).ok_or(ApplyError::Row)?;
                 if !track.laps.contains_key(&(step, 1)) || track.stopped {
@@ -675,7 +686,9 @@ pub(crate) fn apply_saved(talk: &mut Talk, entry: Saved) -> Result<(), ApplyErro
             if let Some(old) = order.retired {
                 talk.in_force.remove(&old);
             }
-            talk.in_force.insert(row.ord, n);
+            if same.is_none_or(|(ord, _)| Some(ord) == order.retired) {
+                talk.in_force.insert(row.ord, n);
+            }
             talk.orders.insert(row.ord, n);
         }
         (A::Rule(_), P::Rule { choice, .. })
