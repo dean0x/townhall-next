@@ -114,8 +114,13 @@ impl<'a> Talk<'a> {
     }
 
     fn act(&self, seat: usize, head: &[&str], body: &str) -> String {
-        let receipt = say(self.home, &code(self.home, self.words[seat]), head, body, 0);
-        id(&receipt).to_owned()
+        self.cast(seat, head, body).1
+    }
+
+    fn cast(&self, seat: usize, head: &[&str], body: &str) -> (String, String) {
+        let used = code(self.home, self.words[seat]);
+        let receipt = say(self.home, &used, head, body, 0);
+        (used, id(&receipt).to_owned())
     }
 
     fn pass(&self, seats: &[usize]) {
@@ -178,8 +183,9 @@ impl<'a> Talk<'a> {
             .collect()
     }
 
-    fn refusals(&self, used: &str, entry: &str, marker: &str) {
+    fn refusals(&self, used: &str, entry: &str, hidden: &[&str], run_no: u32) {
         let t = self.talk;
+        let unused = code(self.home, self.words[1]);
         for structured in [false, true] {
             let mut retry = self.home.command(&["say", used, "fact"]);
             retry.env("AI_AGENT", "1");
@@ -206,7 +212,7 @@ impl<'a> Talk<'a> {
             (vec!["order", "Change the brief.", "--talk", t], 5),
             (vec!["stop", t], 5),
             (
-                vec!["rule", &format!("{t}-o0"), "A", "--lead", self.lead],
+                vec!["rule", &format!("{t}-o{run_no}"), "A", "--lead", self.lead],
                 3,
             ),
             (
@@ -224,7 +230,7 @@ impl<'a> Talk<'a> {
             (
                 vec![
                     "say",
-                    &code(self.home, self.words[1]),
+                    &unused,
                     "score",
                     "A=5",
                     "B=3",
@@ -234,13 +240,13 @@ impl<'a> Talk<'a> {
                 ],
                 2,
             ),
-            (vec!["say", &code(self.home, self.words[1]), "wrong"], 2),
+            (vec!["say", &unused, "wrong"], 2),
         ] {
             if args[0] == "say" && args[1] == used {
                 // The used act code belongs to the writer of the sealed text.
                 both(self.home, &args, exit, &[]);
             } else {
-                both(self.home, &args, exit, &[marker]);
+                both(self.home, &args, exit, hidden);
             }
         }
     }
@@ -288,20 +294,21 @@ fn real_commands_keep_values_sealed_until_release() {
     );
 
     let fact = "Quartz first meter point";
-    let fact_id = play.act(0, &["fact"], fact);
+    let (used, fact_id) = play.cast(0, &["fact"], fact);
     play.inspect(&fact_id, fact, None);
+    play.refusals(&used, &fact_id, &[fact], 0);
     play.pass(&[1, 2]);
     let option = "Quartz extra cache option";
-    let option_id = play.act(0, &["option"], option);
+    let (used, option_id) = play.cast(0, &["option"], option);
     play.inspect(&option_id, option, None);
+    play.refusals(&used, &option_id, &[option], 0);
     play.pass(&[1, 2]);
 
     let first = "Quartz shared first reason";
     let scores = ["score", "A=2", "B=9", "C=1", "D=3"];
-    let used = code(&home, play.words[0]);
-    let old = id(&say(&home, &used, &scores, first, 0)).to_owned();
+    let (used, old) = play.cast(0, &scores, first);
     play.inspect(&old, first, Some("A=2 B=9 C=1 D=3"));
-    play.refusals(&used, &old, first);
+    play.refusals(&used, &old, &[first, "A=2 B=9 C=1 D=3"], 0);
     play.act(1, &["score", "A=4", "B=2", "C=8", "D=3"], first);
     let before = play.other_views(&old);
     let new = play.act(0, &["score", "A=9", "B=4", "C=1", "D=3"], first);
@@ -311,37 +318,12 @@ fn real_commands_keep_values_sealed_until_release() {
     play.pass(&[0, 1, 2]);
 
     let last = "Quartz last vote reason";
-    let last_id = play.act(0, &scores, last);
-    play.inspect(&last_id, last, Some("A=2 B=9 C=1 D=3"));
-    let stale = code(&home, play.words[0]);
-    play.act(1, &scores, "Quartz second last reason");
-    play.act(2, &scores, "Quartz third last reason");
-    for args in [["why", play.talk], ["result", play.talk]] {
-        let plain = run(&home, &args, 0);
-        let structured = json(&home.run(&[args[0], args[1], "--json"]), 0);
-        assert!(plain.contains("Last vote"));
-        assert!(structured["text"].as_str().unwrap().contains("Last vote"));
-    }
-    let history = run(&home, &["why", play.talk], 0);
-    for marker in [
-        fact,
-        option,
-        first,
-        last,
-        "A=2 B=9 C=1 D=3",
-        "A=9 B=4 C=1 D=3",
-    ] {
-        assert!(history.contains(marker), "No release for: {marker}");
-    }
-    play.log_lacks(&[
-        fact,
-        option,
-        first,
-        last,
-        "A=2 B=9 C=1 D=3",
-        "A=9 B=4 C=1 D=3",
-    ]);
-
+    let old_scores = ["score", "A=7", "B=0", "C=4", "D=2"];
+    let old_values = [last, "A=7 B=0 C=4 D=2"];
+    let (used, last_id) = play.cast(0, &old_scores, last);
+    play.inspect(&last_id, last, Some(old_values[1]));
+    play.refusals(&used, &last_id, &old_values, 0);
+    let stale = code(&home, play.words[1]);
     run(
         &home,
         &[
@@ -354,12 +336,39 @@ fn real_commands_keep_values_sealed_until_release() {
         ],
         0,
     );
-    both(&home, &["say", &stale, "pass"], 4, &[first, last]);
+    both(&home, &["say", &stale, "pass"], 4, &old_values);
     let restarted = "Quartz restarted vote reason";
-    let restarted_id = play.act(0, &scores, restarted);
+    let (used, restarted_id) = play.cast(0, &scores, restarted);
     play.inspect(&restarted_id, restarted, Some("A=2 B=9 C=1 D=3"));
+    play.refusals(&used, &restarted_id, &[restarted, "A=2 B=9 C=1 D=3"], 1);
     play.act(1, &scores, "Quartz second restart reason");
+    for word in &play.words[1..] {
+        both(&home, &["join", word], 0, &old_values);
+        both(&home, &["next", word], 0, &old_values);
+        both(&home, &["read", word, &last_id], 2, &old_values);
+    }
+    for (args, exit) in play.open_views(&last_id) {
+        both(&home, &args, exit, &old_values);
+    }
+    play.log_lacks(&[fact, option, first, last, restarted, old_values[1]]);
     play.act(2, &scores, "Quartz third restart reason");
+    for flag in [None, Some("--json")] {
+        let shown = super::output(home.command(&["why", play.talk]).args(flag));
+        let text = answer(&shown, 0);
+        for marker in [
+            fact,
+            option,
+            first,
+            last,
+            restarted,
+            old_values[1],
+            "A=9 B=4 C=1 D=3",
+        ] {
+            assert!(text.contains(marker), "No release for: {marker}");
+        }
+        let tally = super::output(home.command(&["result", play.talk]).args(flag));
+        assert!(answer(&tally, 0).contains("Last vote"));
+    }
     run(
         &home,
         &[
@@ -371,25 +380,138 @@ fn real_commands_keep_values_sealed_until_release() {
         ],
         0,
     );
-    for args in [
-        ["watch", "--follow", play.talk],
-        ["next", "--wait", play.words[1]],
-    ] {
-        for flag in [None, Some("--json")] {
-            let output = super::output(home.command(&args).args(flag));
-            answer(&output, 0);
+    play.log_lacks(&[
+        fact,
+        option,
+        first,
+        last,
+        restarted,
+        old_values[1],
+        "A=2 B=9 C=1 D=3",
+    ]);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_follow_and_wait_start_while_ballots_are_sealed() {
+    use crate::support::{Capture, Process, wait_until};
+    use std::os::unix::net::UnixDatagram;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    fn event(socket: &UnixDatagram, name: &str) {
+        let until = Instant::now() + Duration::from_secs(3);
+        let mut bytes = [0; 64];
+        for _ in 0..128 {
+            let left = until.saturating_duration_since(Instant::now());
+            assert!(!left.is_zero(), "No {name} event.");
+            socket
+                .set_read_timeout(Some(left))
+                .unwrap_or_else(|error| panic!("{error}"));
+            let n = socket
+                .recv(&mut bytes)
+                .unwrap_or_else(|error| panic!("No {name} event: {error}"));
+            if &bytes[..n] == name.as_bytes() {
+                return;
+            }
+        }
+        panic!("No {name} event.");
+    }
+
+    let home = Home::new();
+    let path = home.path.with_file_name("events.sock");
+    let events = UnixDatagram::bind(&path).unwrap_or_else(|error| panic!("{error}"));
+    let _server = Process(
+        home.command(&["serve", "--detached"])
+            .env("HALL_TEST_EVENTS", &path)
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap_or_else(|error| panic!("{error}")),
+    );
+    assert!(home.wait_for_answer());
+    let opened = open(&home);
+    let play = Talk::new(&home, &opened);
+    play.act(0, &["fact"], "Read the meter.");
+    play.pass(&[1, 2]);
+    play.pass(&[0, 1, 2]);
+    let marks = ["Quartz plain wait reason", "Quartz structured wait reason"];
+    let scores = ["A=7 B=2 C=4", "A=3 B=8 C=6"];
+    play.act(0, &["score", "A=7", "B=2", "C=4"], marks[0]);
+    play.act(1, &["score", "A=3", "B=8", "C=6"], marks[1]);
+    let watching = [None, Some("--json")].map(|flag| {
+        let child = Capture::start(
+            home.command(&["watch", "--follow", play.talk]).args(flag),
+            Stdio::null(),
+        );
+        event(&events, "following");
+        child
+    });
+    let waiting = [None, Some("--json")]
+        .into_iter()
+        .enumerate()
+        .map(|(seat, flag)| {
+            let child = Capture::start(
+                home.command(&["next", play.words[seat], "--wait"])
+                    .args(flag),
+                Stdio::null(),
+            );
+            event(&events, "parked");
+            child
+        })
+        .collect::<Vec<_>>();
+    assert!(watching[1].peek_stdout(|bytes| bytes.is_empty()));
+    play.act(
+        2,
+        &["score", "A=9", "B=1", "C=0"],
+        "Quartz final first reason",
+    );
+    for (seat, child) in waiting.into_iter().enumerate() {
+        let next = child.wait();
+        for marker in [marks[1 - seat], scores[1 - seat]] {
+            lacks(&raw(&next), marker, "next --wait");
+        }
+        assert!(answer(&next, 0).contains(": object"));
+        if seat == 1 {
+            sealed_keys(&json(&next, 0));
         }
     }
-    let released = home.run(&["why", play.talk, "--json"]);
-    let bytes = raw(&released);
-    for marker in [first, last, restarted] {
-        assert!(
-            bytes
-                .windows(marker.len())
-                .any(|window| window == marker.as_bytes())
+    play.pass(&[0, 1, 2]);
+    for seat in 0..3 {
+        play.act(
+            seat,
+            &["score", "A=8", "B=3", "C=5"],
+            "Quartz closing reason",
         );
     }
-    play.log_lacks(&[fact, option, first, last, restarted, "A=2 B=9 C=1 D=3"]);
+    let seen = |bytes: &[u8]| {
+        bytes
+            .windows(b"A ruling is due.".len())
+            .any(|line| line == b"A ruling is due.")
+    };
+    assert!(wait_until(|| watching[0].peek_stdout(seen)));
+    assert!(watching[1].peek_stdout(|bytes| bytes.is_empty()));
+    run(
+        &home,
+        &[
+            "rule",
+            &format!("{}-o0", play.talk),
+            "A",
+            "--lead",
+            play.lead,
+        ],
+        0,
+    );
+    let [plain, structured] = watching.map(Capture::wait);
+    let (before, after) = answer(&plain, 0)
+        .split_once("A ruling is due.")
+        .unwrap_or_else(|| panic!("No release line."));
+    assert!(before.contains("step 3"));
+    assert!(after.contains("This talk ended: RULED."));
+    assert!(string(&json(&structured, 0)["text"]).contains("This talk ended: RULED."));
+    for marker in marks.into_iter().chain(scores) {
+        lacks(before.as_bytes(), marker, "watch --follow");
+        lacks(&raw(&structured), marker, "watch --follow --json");
+    }
 }
 
 #[test]

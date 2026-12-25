@@ -443,9 +443,15 @@ async fn follow(
             Ok((mut response, ended)) => {
                 response.more = !ended;
                 if ended || response.text != previous {
+                    #[cfg(debug_assertions)]
+                    let first = previous.is_empty();
                     previous.clone_from(&response.text);
                     if !send(out, &response).await {
                         return false;
+                    }
+                    #[cfg(debug_assertions)]
+                    if first && !ended {
+                        probe::event("following");
                     }
                     if ended {
                         return true;
