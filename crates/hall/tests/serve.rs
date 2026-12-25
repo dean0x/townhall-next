@@ -238,7 +238,9 @@ fn only_the_right_door_or_the_lead_of_this_talk_can_control_it() {
 #[cfg(debug_assertions)]
 mod waits {
     use super::*;
+    use rustix::process::{Resource, getrlimit, setrlimit};
     use std::cell::RefCell;
+    use std::io::{ErrorKind, Read};
     use std::os::unix::net::UnixDatagram;
     use std::path::PathBuf;
     use support::Process;
@@ -2166,6 +2168,63 @@ mod waits {
             .unwrap_or_else(|error| panic!("{error}"));
         assert_eq!(peer.receive()["protocol"], 1);
         assert_eq!(peer.receive()["exit"], 0);
+    }
+
+    #[test]
+    fn three_hundred_clients_can_wait_for_the_replay() {
+        const CLIENTS: usize = 300;
+        // A Mac can permit only 256 open files.
+        let mut files = getrlimit(Resource::Nofile);
+        if files.current.is_some_and(|now| now < 1024) {
+            files.current = Some(1024);
+            setrlimit(Resource::Nofile, files).unwrap_or_else(|error| panic!("{error}"));
+        }
+        let home = Home::new();
+        let (probe, _process) = Probe::boot(&home, "before_replay");
+        probe.event("before_replay");
+        let path = home.path.join("hall.sock");
+        let mut peers: Vec<_> = (1..=CLIENTS)
+            .map(|n| {
+                let socket = UnixStream::connect(&path)
+                    .unwrap_or_else(|error| panic!("Client {n} of {CLIENTS}: {error}"));
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(4)))
+                    .unwrap_or_else(|error| panic!("{error}"));
+                Peer(BufReader::new(socket))
+            })
+            .collect();
+        for peer in &mut peers {
+            let socket = peer.0.get_mut();
+            socket
+                .set_nonblocking(true)
+                .unwrap_or_else(|error| panic!("{error}"));
+            let early = socket.read(&mut [0]).map_err(|error| error.kind());
+            assert_eq!(early, Err(ErrorKind::WouldBlock));
+            socket
+                .set_nonblocking(false)
+                .unwrap_or_else(|error| panic!("{error}"));
+        }
+        probe.release(b'c');
+        for peer in &mut peers {
+            assert_eq!(peer.receive()["protocol"], 1);
+        }
+        let last = &mut peers[CLIENTS - 1];
+        last.send(json!({"protocol":1}));
+        last.ok(json!({"op":"serve"}));
+    }
+
+    #[test]
+    fn a_client_gets_no_greeting_when_the_replay_fails() {
+        let home = Home::new();
+        let (probe, mut process) = Probe::boot(&home, "before_replay");
+        probe.event("before_replay");
+        let mut peer = Peer::raw(&home);
+        probe.release(b'x');
+        assert!(!process.wait().success());
+        let mut line = String::new();
+        // The end of the process closes the socket or resets it.
+        drop(peer.0.read_line(&mut line));
+        assert_eq!(line, "");
     }
 
     #[test]

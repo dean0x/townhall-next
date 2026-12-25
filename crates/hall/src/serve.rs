@@ -7,6 +7,7 @@ mod requests;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Write;
+use std::pin::pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -17,7 +18,7 @@ use tokio::io::{AsyncWrite, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::runtime::Builder;
 use tokio::sync::{Semaphore, oneshot, watch};
-use tokio::task::JoinSet;
+use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{sleep, timeout};
 
 use crate::door;
@@ -88,7 +89,11 @@ fn run_locked(home: &Home, lock: &host::Lock, log: &mut File) -> Result<(), Erro
         let hooks = probe::configure(home)?;
         #[cfg(not(debug_assertions))]
         let hooks = writer::Hooks::default();
-        // While replay takes place, the socket keeps its pending connections.
+        // The system keeps few pending connections, so the process accepts them during the replay.
+        let (start, started) = oneshot::channel();
+        let accepted = tokio::spawn(accept(listener, started));
+        #[cfg(debug_assertions)]
+        probe::before_replay(home)?;
         let store = crate::store::Store::initialize(home, lock)
             .map_err(writer::Failure::from)
             .map_err(start_error)?;
@@ -111,7 +116,11 @@ fn run_locked(home: &Home, lock: &host::Lock, log: &mut File) -> Result<(), Erro
                 })?
                 .map_err(start_error)
         });
-        accept(listener, Server::new(state, home.owner()), joined).await
+        let server = Arc::new(Server::new(state, home.owner()));
+        start.send(Started { server, joined }).map_err(|_| {
+            Error::Start("The process could not accept clients. Run hall serve.".into())
+        })?;
+        accepted.await.map_err(start_error)?
     });
     runtime.shutdown_timeout(DRAIN);
     result
@@ -134,7 +143,6 @@ struct Server {
     owner: u32,
     life: watch::Sender<Life>,
     waits: Waits,
-    connections: Arc<Semaphore>,
 }
 
 impl Server {
@@ -144,31 +152,38 @@ impl Server {
             owner,
             life: watch::channel(Life::Running).0,
             waits: Waits::default(),
-            connections: peer_slots(),
         }
     }
 }
 
-async fn accept(
-    listener: UnixListener,
-    server: Server,
-    mut joined: tokio::task::JoinHandle<Result<(), Error>>,
-) -> Result<(), Error> {
-    let server = Arc::new(server);
-    let mut life = server.life.subscribe();
+/// The process after its replay, and the end of its writer.
+struct Started {
+    server: Arc<Server>,
+    joined: JoinHandle<Result<(), Error>>,
+}
+
+/// Accept clients from the bind to the end. They wait for their greeting until the replay is done.
+async fn accept(listener: UnixListener, started: oneshot::Receiver<Started>) -> Result<(), Error> {
+    let slots = peer_slots();
+    let (ready, serving) = watch::channel(None);
     let mut peers = JoinSet::new();
     #[cfg(debug_assertions)]
     let mut file_full = probe::enabled("file_table");
-    let result = loop {
+    let mut end = pin!(async {
+        let Started { server, mut joined } = started.await.ok()?;
+        let mut life = server.life.subscribe();
+        ready.send_replace(Some(server.clone()));
+        let result = tokio::select! {
+            biased;
+            result = &mut joined => Some(result),
+            _ = life.wait_for(|life| *life != Life::Running) => None,
+        };
+        Some((server, joined, result))
+    });
+    let ended = loop {
         tokio::select! {
             biased;
-            result = &mut joined => break result.map_err(start_error).and_then(|result| result),
-            change = life.changed() => {
-                if change.is_err() || *life.borrow() != Life::Running {
-                    server.dispatch.writer.shutdown();
-                    break joined.await.map_err(start_error).and_then(|result| result);
-                }
-            }
+            ended = &mut end => break ended,
             done = peers.join_next(), if !peers.is_empty() => drop(done),
             accepted = listener.accept() => {
                 #[cfg(debug_assertions)]
@@ -176,7 +191,7 @@ async fn accept(
                     Err(rustix::io::Errno::MFILE.into())
                 } else { accepted };
                 match accepted {
-                    Ok((socket, _)) => spawn_peer(&mut peers, server.clone(), socket),
+                    Ok((socket, _)) => spawn_peer(&mut peers, &slots, serving.clone(), socket),
                     Err(_) => {
                         #[cfg(debug_assertions)]
                         let started = std::time::Instant::now();
@@ -190,6 +205,19 @@ async fn accept(
             }
         }
     };
+    // The replay failed. Its caller has the reason, and the clients that wait get no greeting.
+    let Some((server, joined, result)) = ended else {
+        return Ok(());
+    };
+    let result = match result {
+        Some(result) => result,
+        None => {
+            server.dispatch.writer.shutdown();
+            joined.await
+        }
+    }
+    .map_err(start_error)
+    .and_then(|result| result);
     drop(listener);
     server.life.send_replace(if result.is_ok() {
         Life::Stopped
@@ -216,12 +244,23 @@ fn admit(slots: &Arc<Semaphore>) -> Option<(tokio::sync::OwnedSemaphorePermit, b
     Some((permit, slots.available_permits() < RESERVED))
 }
 
-fn spawn_peer(peers: &mut JoinSet<()>, server: Arc<Server>, socket: UnixStream) {
-    let Some((permit, reserved)) = admit(&server.connections) else {
+fn spawn_peer(
+    peers: &mut JoinSet<()>,
+    slots: &Arc<Semaphore>,
+    mut serving: watch::Receiver<Option<Arc<Server>>>,
+    socket: UnixStream,
+) {
+    let Some((permit, reserved)) = admit(slots) else {
         return;
     };
     peers.spawn(async move {
-        connection(socket, &server, reserved).await;
+        let server = match serving.wait_for(Option::is_some).await {
+            Ok(server) => server.clone(),
+            Err(_) => return,
+        };
+        if let Some(server) = server {
+            connection(socket, &server, reserved).await;
+        }
         drop(permit);
     });
 }
