@@ -115,9 +115,10 @@ impl Play {
         fs::read_to_string(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
     }
 
+    /// Count the claims. They have no gap, but the folder of a claimed number can come later.
     fn starts(&self) -> usize {
         (1..)
-            .take_while(|n| self.stub(&format!("start-{n}")).exists())
+            .take_while(|n| self.stub(&format!("start-{n}.claim")).exists())
             .count()
     }
 

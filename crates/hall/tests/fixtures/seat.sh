@@ -10,11 +10,18 @@ if [ "$#" = 1 ] && [ "$1" = --version ]; then
   exit 0
 fi
 
-n=1
-until mkdir "$stub/start-$n" 2>/dev/null; do
-  n=$((n + 1))
-  [ "$n" -le 200 ] || exit 90
-done
+# Take the next free number for a name. The shell itself makes the claim file and fails when the
+# file exists, so two agents never share a number.
+claim() {
+  n=1
+  until (set -C && : >"$stub/$1-$n.claim") 2>/dev/null; do
+    n=$((n + 1))
+    [ "$n" -le 200 ] || exit 90
+  done
+  mkdir "$stub/$1-$n" || exit 90
+}
+
+claim start
 here=$stub/start-$n
 echo $$ >"$here/pid"
 printf '%s\n' "$name" "$@" >"$here/args"
@@ -24,11 +31,8 @@ cat >"$here/card"
 seat=$(sed -n 's/^You are seat \(s[0-9]*\).*/\1/p' "$here/card" | head -n 1)
 seat=${seat:-check}
 echo "$seat" >"$here/seat"
-k=1
-until mkdir "$stub/$seat-$k" 2>/dev/null; do
-  k=$((k + 1))
-  [ "$k" -le 200 ] || exit 90
-done
+claim "$seat"
+k=$n
 
 mode=auto
 rest=
