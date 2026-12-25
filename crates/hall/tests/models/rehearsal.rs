@@ -10,6 +10,10 @@ use std::time::{Duration, Instant};
 
 use rustix::process::{Pid, Signal, getpgid, kill_process, kill_process_group, test_kill_process};
 
+// It needs lsof, and not each Linux system has it.
+#[cfg(target_os = "macos")]
+mod second_agent;
+
 use crate::evidence::Log;
 use crate::stage::{Permit, Run, Stage, Talk, go_on, hide, private};
 use crate::support::{Process, make_dir, text};

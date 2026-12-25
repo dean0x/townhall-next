@@ -69,14 +69,18 @@ right() {
   fi
 }
 
-hold() {
-  : >"$here/ready"
+wait_for() {
   i=0
-  until [ -e "$stub/go" ]; do
+  until [ -e "$stub/$1" ]; do
     i=$((i + 1))
     [ "$i" -le 400 ] || exit 91
     sleep 0.05
   done
+}
+
+hold() {
+  : >"$here/ready"
+  wait_for go
 }
 
 case $mode in
@@ -99,6 +103,14 @@ case $mode in
     give 'A wrong form.'
     ;;
   late) hold; give "$rest" ;;
+  bare)
+    # Close the error output, and with it the lock of the seat, and live on.
+    : >"$here/ready"
+    wait_for bare
+    exec 2>/dev/null
+    : >"$here/bare"
+    wait_for go
+    ;;
   errors)
     sleep 30 &
     echo $! >"$here/child"
