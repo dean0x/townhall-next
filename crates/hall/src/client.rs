@@ -29,9 +29,10 @@ pub fn greet(home: &Home) -> Result<Greeting, Error> {
     runtime.block_on(async {
         let mut socket = connected(home, socket)?;
         let mut lines = Lines::new(BufReader::new(&mut socket));
-        let answer = greeting(home, &mut lines, FIRST).await?;
+        let answer = greeting(home, &mut lines, FIRST, false).await?;
         let hello = Hello {
             protocol: wire::PROTOCOL,
+            stop: None,
         };
         timeout(FIRST, wire::write(&mut socket, &hello))
             .await
@@ -82,11 +83,15 @@ fn run(
         }
         None
     };
+    let stop = matches!(request.call, Command::ServeStop {});
     let mut bytes = wire::encode(&Hello {
         protocol: wire::PROTOCOL,
+        stop: stop.then_some(wire::StopHello { door: request.door }),
     })
     .map_err(client_frame)?;
-    bytes.extend(wire::encode(&request).map_err(client_frame)?);
+    if !stop {
+        bytes.extend(wire::encode(&request).map_err(client_frame)?);
+    }
     let answer = runtime.block_on(async {
         let attempt = Attempt {
             home,
@@ -138,7 +143,8 @@ impl Attempt<'_> {
         let socket = connected(self.home, socket)?;
         let (input, mut output) = socket.into_split();
         let mut lines = Lines::new(BufReader::new(input));
-        match greeting(self.home, &mut lines, first).await {
+        let stop = matches!(self.command, Command::ServeStop {});
+        match greeting(self.home, &mut lines, first, stop).await {
             Ok(_) => (),
             Err(Error::Silent(_)) => return Ok(None),
             Err(error) => return Err(error),
@@ -148,6 +154,13 @@ impl Attempt<'_> {
             .is_ok_and(|result| result.is_ok())
         {
             return Ok(None);
+        }
+        if stop {
+            let reply = timeout(remaining(FIRST, retry_end), lines.read::<wire::StopReply>()).await;
+            return Ok(match reply {
+                Ok(Ok(Some(reply))) => Some(Response::text(reply.exit, reply.text)),
+                _ => None,
+            });
         }
         let long = matches!(self.command, Command::Next { wait: true, .. });
         let mut deadline = Some(remaining(if long { WAIT } else { FIRST }, retry_end));
@@ -175,9 +188,9 @@ impl Attempt<'_> {
     }
 
     async fn retry(&self, follow: &mut impl FnMut(&Response)) -> Result<Response, Error> {
-        let end = Instant::now() + RETRY;
+        let mut retry = Retry::new(Instant::now(), jitter(46));
+        let end = retry.end;
         sleep(jitter(1001)).await;
-        let mut delay = Duration::from_millis(5) + jitter(46);
         let mut can_start = self.command.may_start();
         for _ in 0..MAX_TRIES {
             if Instant::now() >= end {
@@ -201,8 +214,10 @@ impl Attempt<'_> {
             {
                 return Ok(answer);
             }
-            sleep(remaining(delay, Some(end))).await;
-            delay = (delay * 2).min(Duration::from_secs(1));
+            let Some(delay) = retry.delay(Instant::now()) else {
+                break;
+            };
+            sleep(delay).await;
         }
         Ok(Response::text(
             5,
@@ -212,6 +227,30 @@ impl Attempt<'_> {
                 "Not known if saved. Run the same command again. A repeat is safe."
             },
         ))
+    }
+}
+
+struct Retry {
+    end: Instant,
+    next: Duration,
+}
+
+impl Retry {
+    fn new(now: Instant, jitter: Duration) -> Self {
+        Self {
+            end: now + RETRY,
+            next: Duration::from_millis(5) + jitter,
+        }
+    }
+
+    fn delay(&mut self, now: Instant) -> Option<Duration> {
+        let left = self.end.checked_duration_since(now)?;
+        if left.is_zero() {
+            return None;
+        }
+        let delay = self.next.min(left);
+        self.next = (self.next * 2).min(Duration::from_secs(1));
+        Some(delay)
     }
 }
 
@@ -246,9 +285,10 @@ async fn greeting(
     home: &Home,
     lines: &mut Lines<impl tokio::io::AsyncBufRead + Unpin>,
     time: Duration,
+    stop: bool,
 ) -> Result<Greeting, Error> {
     match timeout(time, lines.read::<Greeting>()).await {
-        Ok(Ok(Some(greeting))) if greeting.protocol == wire::PROTOCOL => Ok(greeting),
+        Ok(Ok(Some(greeting))) if stop || greeting.protocol == wire::PROTOCOL => Ok(greeting),
         Ok(Ok(Some(_))) => Err(Error::Protocol),
         _ => Err(Error::Silent(home.log_path())),
     }

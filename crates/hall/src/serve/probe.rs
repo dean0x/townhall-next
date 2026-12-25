@@ -23,27 +23,45 @@ pub fn configure(home: &Home) -> Result<Hooks, Error> {
         return Ok(Hooks::default());
     };
     let stage = match hold.as_str() {
-        "" | "short_wait" => return Ok(Hooks::default()),
+        "" | "short_wait" | "reserve_one" | "file_table" => return Ok(Hooks::default()),
+        "before_replay" => {
+            let gate = gate(home, &sink).map_err(|_| fail())?;
+            if !hold_at(&gate, &hold) {
+                return Err(fail());
+            }
+            return Ok(Hooks::default());
+        }
         "before_commit" => CommitStage::BeforeCommit,
         "after_commit" => CommitStage::AfterCommit,
         "before_answer" => CommitStage::BeforeAnswer,
         _ => return Err(fail()),
     };
-    let gate = UnixDatagram::bind(home.dir().join(".test-writer")).map_err(|_| fail())?;
-    gate.connect(sink).map_err(|_| fail())?;
-    gate.set_read_timeout(Some(TIME)).map_err(|_| fail())?;
-    gate.set_write_timeout(Some(TIME)).map_err(|_| fail())?;
+    let gate = gate(home, &sink).map_err(|_| fail())?;
     Ok(Hooks {
         commit: Some(Box::new(move |at| {
             if at != stage {
                 return false;
             }
-            let mut command = [0];
-            gate.send(hold.as_bytes()).is_err()
-                || gate.recv(&mut command).is_err()
-                || command != *b"c"
+            !hold_at(&gate, &hold)
         })),
     })
+}
+
+fn gate(home: &Home, sink: &std::ffi::OsStr) -> std::io::Result<UnixDatagram> {
+    let gate = UnixDatagram::bind(home.dir().join(".test-writer"))?;
+    gate.connect(sink)?;
+    gate.set_read_timeout(Some(TIME))?;
+    gate.set_write_timeout(Some(TIME))?;
+    Ok(gate)
+}
+
+fn hold_at(gate: &UnixDatagram, event: &str) -> bool {
+    let mut command = [0];
+    gate.send(event.as_bytes()).is_ok() && gate.recv(&mut command).is_ok() && command == *b"c"
+}
+
+pub fn enabled(mode: &str) -> bool {
+    SINK.get().is_some() && std::env::var("HALL_TEST_HOLD").is_ok_and(|value| value == mode)
 }
 
 pub fn event(name: &str) {

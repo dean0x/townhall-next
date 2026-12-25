@@ -18,10 +18,23 @@ pub const INCOMPATIBLE: &str =
 #[serde(deny_unknown_fields)]
 pub struct Hello {
     pub protocol: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stop: Option<StopHello>,
 }
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+pub struct StopHello {
+    pub door: Source,
+}
+
+#[derive(Deserialize)]
+pub struct StopReply {
+    pub exit: u8,
+    pub text: String,
+}
+
+#[derive(Deserialize, Serialize)]
 pub struct Greeting {
     pub protocol: u32,
     pub version: String,

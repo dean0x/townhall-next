@@ -53,7 +53,9 @@ pub enum Error {
     Silent(PathBuf),
     #[error("{}", crate::wire::INCOMPATIBLE)]
     Protocol,
-    #[error("The open request file is not available. Keep the file and check hall watch.")]
+    #[error(
+        "The open request file is not available. Keep the file and check hall watch. Use --again to open a new talk."
+    )]
     RequestFile,
     #[error("The hall could not use {}: {source}", shown(.path))]
     Io { path: PathBuf, source: io::Error },

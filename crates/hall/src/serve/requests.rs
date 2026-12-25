@@ -3,7 +3,7 @@
 use std::fmt::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use hall_core::engine::{Control, Refusal, Reply};
 use hall_core::entry::{RequestId, SeatId, TalkId};
@@ -14,7 +14,7 @@ use hall_core::view::{self, Receipt, Viewer};
 use serde_json::json;
 use tokio::sync::Semaphore;
 
-use crate::door::{self, Needs};
+use crate::door::{self, Access, Needs};
 use crate::store::{self, Loaded, Store};
 use crate::wire::{Command, ReadItem, Response, Source};
 use crate::writer::{
@@ -23,7 +23,9 @@ use crate::writer::{
 
 const READERS: usize = 8;
 const CONTROL: &str = "Use a terminal or give the lead word for this talk.";
-const LEAD: &str = "Give the lead word for this talk. Run hall due TALK --words --lead WORD.";
+const READER_WAIT: Duration = Duration::from_secs(3);
+const VERIFY_LINES: usize = 20;
+const VERIFY_ID_CHARS: usize = 160;
 const WORD: &str = "Invalid seat or lead word. Check the word and run the same command again.";
 
 #[derive(Debug)]
@@ -31,7 +33,7 @@ pub enum Refused {
     Writer(writer::Error),
     Word,
     Code,
-    Door(&'static str),
+    Door(String),
 }
 
 impl From<writer::Error> for Refused {
@@ -49,7 +51,10 @@ impl Refused {
         match self {
             Self::Writer(error) => Response::text(error.exit(), error.to_string()),
             Self::Word => Response::text(2, WORD),
-            Self::Code => Response::text(2, "Not saved. Invalid act code. Run hall next WORD."),
+            Self::Code => Response::text(
+                2,
+                "Not saved. Invalid act code. Get a new card with your seat word.",
+            ),
             Self::Door(text) => Response::text(5, text),
         }
     }
@@ -83,11 +88,10 @@ impl Dispatch {
         &self,
         work: impl FnOnce(Store) -> Result<T> + Send + 'static,
     ) -> Result<T> {
-        let permit = self
-            .readers
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| writer::Error::Busy)?;
+        let permit = tokio::time::timeout(READER_WAIT, self.readers.clone().acquire_owned())
+            .await
+            .map_err(|_| writer::Error::Busy)?
+            .map_err(|_| writer::Error::Offline)?;
         let home = self.home.clone();
         let owner = self.owner;
         tokio::task::spawn_blocking(move || {
@@ -142,28 +146,37 @@ impl Dispatch {
         Ok((id, seat))
     }
 
-    async fn control(&self, id: &TalkId, source: Source, lead: Option<String>) -> Result<Control> {
-        if let Some(lead) = lead {
-            if word_prefix(&lead).is_none_or(|(talk, name)| &talk != id || name != "lead") {
-                return Err(Refused::Word);
+    async fn control(
+        &self,
+        need: Needs,
+        id: &TalkId,
+        source: Source,
+        lead: Option<String>,
+    ) -> Result<Control> {
+        let proof = if let Some(lead) = lead {
+            if word_prefix(&lead).is_some_and(|(talk, name)| &talk == id && name == "lead") {
+                let active = self.lookup(&self.snapshot(), id.clone()).await?;
+                Some(active.is_some_and(|active| valid_lead(&active.saved, &lead)))
+            } else {
+                Some(false)
             }
-            let active = self
-                .lookup(&self.snapshot(), id.clone())
-                .await?
-                .ok_or(Refused::Word)?;
-            check_lead(&active.saved, &lead)?;
-            return Ok(Control::Lead(source.into()));
+        } else {
+            None
+        };
+        match door::access(need, source, proof) {
+            Access::Lead => Ok(Control::Lead(source.into())),
+            Access::Source => Ok(Control::Terminal),
+            Access::WrongWord => Err(Refused::Word),
+            Access::Refuse => Err(Refused::Door(format!("{CONTROL} Talk: {}.", id.as_str()))),
         }
-        if door::terminal(source) {
-            return Ok(Control::Terminal);
-        }
-        Err(Refused::Door(CONTROL))
     }
 
     pub async fn submit(&self, request: Request, who: Who) -> Result<Response> {
         let answer = self.writer.try_submit(request)?;
         #[cfg(debug_assertions)]
-        super::probe::event("queued");
+        if super::probe::enabled("before_commit") {
+            super::probe::event("queued");
+        }
         let answer = answer.await.map_err(|_| writer::Error::Offline)?;
         if matches!(answer, Err(writer::Error::NoTalk)) && matches!(who, Who::Code(..)) {
             return Err(Refused::Code);
@@ -276,7 +289,7 @@ impl Dispatch {
                 lead,
             } => {
                 let talk = talk_id(&talk)?;
-                let actor = self.control(&talk, source, lead).await?;
+                let actor = self.control(need, &talk, source, lead).await?;
                 (
                     talk,
                     Call::Order {
@@ -298,7 +311,7 @@ impl Dispatch {
                 lead,
             } => {
                 let talk = talk_id(&talk)?;
-                let actor = self.control(&talk, source, lead).await?;
+                let actor = self.control(need, &talk, source, lead).await?;
                 (
                     talk,
                     Call::Rule {
@@ -318,7 +331,7 @@ impl Dispatch {
                 lead,
             } => {
                 let talk = talk_id(&talk)?;
-                let actor = self.control(&talk, source, lead).await?;
+                let actor = self.control(need, &talk, source, lead).await?;
                 (
                     talk,
                     Call::Stop {
@@ -330,22 +343,24 @@ impl Dispatch {
                 )
             }
             Command::Run { talk, lead } => {
-                self.control(&talk_id(&talk)?, source, lead).await?;
+                let talk = talk_id(&talk)?;
+                self.control(need, &talk, source, lead).await?;
                 return Ok(Response::text(
                     2,
-                    "Run is not yet possible in this version. Run hall due TALK.",
+                    format!(
+                        "Run is not yet possible in this version. Run hall due {}.",
+                        talk.as_str()
+                    ),
                 ));
             }
             Command::Due {
                 talk,
                 json,
-                words,
+                words: _,
                 lead,
             } => {
-                if need == Needs::Lead && lead.is_none() {
-                    return Err(Refused::Door(LEAD));
-                }
-                return self.due(talk_id(&talk)?, json, words, lead).await;
+                let talk = talk_id(&talk)?;
+                return self.due(talk, source, need, json, lead).await;
             }
             Command::Result { talk, json } => {
                 return self
@@ -406,15 +421,25 @@ impl Dispatch {
     async fn due(
         &self,
         id: TalkId,
+        source: Source,
+        need: Needs,
         json: bool,
-        words: bool,
         lead: Option<String>,
     ) -> Result<Response> {
         let active = self.active(id.clone()).await?;
         let saved = &active.saved;
-        if let Some(lead) = lead {
-            check_lead(saved, &lead)?;
-        }
+        let proof = lead.as_ref().map(|lead| valid_lead(saved, lead));
+        let words = match door::access(need, source, proof) {
+            Access::Lead => true,
+            Access::Source => false,
+            Access::WrongWord => return Err(Refused::Word),
+            Access::Refuse => {
+                return Err(Refused::Door(format!(
+                    "Give the lead word with --lead for hall due {} --words.",
+                    id.as_str()
+                )));
+            }
+        };
         let request = if json {
             view::Request::DueJson(())
         } else {
@@ -478,14 +503,24 @@ impl Dispatch {
         self.read(move |store| {
             let mut damaged = 0usize;
             let mut checked = 0usize;
-            store.verify(id.as_ref(), |_, result| {
+            let mut lines = Vec::new();
+            store.verify(id.as_ref(), |name, result| {
                 checked = checked.saturating_add(1);
-                damaged = damaged.saturating_add(usize::from(result.is_err()));
+                if result.is_err() {
+                    damaged = damaged.saturating_add(1);
+                    if lines.len() < VERIFY_LINES {
+                        let mut label = name.chars().take(VERIFY_ID_CHARS).collect::<String>();
+                        if label.len() < name.len() { label.push_str("..."); }
+                        lines.push(format!("{label}: damaged."));
+                    }
+                }
             }).map_err(store_error)?;
             Ok(if damaged == 0 {
                 Response::text(0, format!("Checked {checked} talks. No damage found. Run hall watch."))
             } else {
-                Response::text(1, format!("Checked {checked} talks. {damaged} have damage. Keep the store for inspection."))
+                let rest = damaged.saturating_sub(lines.len());
+                if rest != 0 { lines.push(format!("{rest} more damaged talks.")); }
+                Response::text(1, format!("Checked {checked} talks. {damaged} have damage.\n{}\nKeep the store for inspection.", lines.join("\n")))
             })
         }).await
     }
@@ -572,12 +607,8 @@ fn output(view: view::Output) -> Result<Response> {
     Ok(response)
 }
 
-fn check_lead(saved: &Loaded, lead: &str) -> Result<()> {
-    if same_word(lead, &word(saved.talk.id(), None, &saved.key)) {
-        Ok(())
-    } else {
-        Err(Refused::Word)
-    }
+fn valid_lead(saved: &Loaded, lead: &str) -> bool {
+    same_word(lead, &word(saved.talk.id(), None, &saved.key))
 }
 
 fn same_word(a: &str, b: &str) -> bool {

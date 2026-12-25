@@ -20,7 +20,7 @@ use tokio::sync::{Semaphore, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
 
-use crate::door::{self, Needs};
+use crate::door;
 use crate::host::{self, Error, Home};
 use crate::wire::{self, Command, Greeting, Hello, Lines, Request, Response, Source};
 use crate::writer::{self, Ask, Clock};
@@ -152,6 +152,8 @@ async fn accept(
     let server = Arc::new(server);
     let mut life = server.life.subscribe();
     let mut peers = JoinSet::new();
+    #[cfg(debug_assertions)]
+    let mut file_full = probe::enabled("file_table");
     let result = loop {
         tokio::select! {
             biased;
@@ -163,9 +165,23 @@ async fn accept(
                 }
             }
             done = peers.join_next(), if !peers.is_empty() => drop(done),
-            accepted = listener.accept() => match accepted {
-                Ok((socket, _)) => spawn_peer(&mut peers, server.clone(), socket),
-                Err(_) => sleep(ACCEPT_PAUSE).await,
+            accepted = listener.accept() => {
+                #[cfg(debug_assertions)]
+                let accepted = if std::mem::take(&mut file_full) {
+                    Err(rustix::io::Errno::MFILE.into())
+                } else { accepted };
+                match accepted {
+                    Ok((socket, _)) => spawn_peer(&mut peers, server.clone(), socket),
+                    Err(_) => {
+                        #[cfg(debug_assertions)]
+                        let started = std::time::Instant::now();
+                        sleep(ACCEPT_PAUSE).await;
+                        #[cfg(debug_assertions)]
+                        if probe::enabled("file_table") {
+                            probe::event(&format!("accept resumed {}", started.elapsed().as_micros()));
+                        }
+                    }
+                }
             }
         }
     };
@@ -221,6 +237,12 @@ async fn connection(socket: UnixStream, server: &Server, reserved: bool) {
     }
     let hello = timeout(FIRST_LINE, reader.read::<Hello>()).await;
     match hello {
+        Ok(Ok(Some(Hello {
+            stop: Some(stop), ..
+        }))) => {
+            stop_process(server, &mut life, &mut out, stop.door).await;
+            return;
+        }
         Ok(Ok(Some(hello))) if hello.protocol == wire::PROTOCOL => (),
         Ok(Ok(Some(_))) => {
             send(&mut out, &Response::text(5, wire::INCOMPATIBLE)).await;
@@ -249,36 +271,14 @@ async fn connection(socket: UnixStream, server: &Server, reserved: bool) {
                 _ => return,
             }
         };
-        if reserved && !request.call.priority() {
-            if !send(&mut out, &Refused::from(writer::Error::Busy).response()).await {
+        if matches!(request.call, Command::ServeStop {}) {
+            if stop_process(server, &mut life, &mut out, request.door).await {
                 return;
             }
             continue;
         }
-        if door::needs(&request.call) == Needs::Terminal {
-            if door::terminal(request.door) {
-                if server.life.send_if_modified(|life| {
-                    if *life != Life::Running {
-                        return false;
-                    }
-                    *life = Life::Draining;
-                    true
-                }) {
-                    // Close the writer gate as soon as this request is accepted.
-                    server.dispatch.writer.shutdown();
-                    #[cfg(debug_assertions)]
-                    probe::event("draining");
-                }
-                let response = stopped(&mut life).await;
-                send(&mut out, &response).await;
-                return;
-            }
-            if !send(
-                &mut out,
-                &Response::text(5, "Use a terminal to run hall serve --stop."),
-            )
-            .await
-            {
+        if reserved && !request.call.priority() {
+            if !send(&mut out, &Refused::from(writer::Error::Busy).response()).await {
                 return;
             }
             continue;
@@ -312,6 +312,35 @@ async fn connection(socket: UnixStream, server: &Server, reserved: bool) {
             return;
         }
     }
+}
+
+async fn stop_process(
+    server: &Server,
+    life: &mut watch::Receiver<Life>,
+    out: &mut (impl AsyncWrite + Unpin),
+    source: Source,
+) -> bool {
+    if door::access(door::needs(&Command::ServeStop {}), source, None) != door::Access::Source {
+        return !send(
+            out,
+            &Response::text(5, "Use a terminal to run hall serve --stop."),
+        )
+        .await;
+    }
+    if server.life.send_if_modified(|life| {
+        if *life != Life::Running {
+            return false;
+        }
+        *life = Life::Draining;
+        true
+    }) {
+        server.dispatch.writer.shutdown();
+        #[cfg(debug_assertions)]
+        probe::event("draining");
+    }
+    let response = stopped(life).await;
+    send(out, &response).await;
+    true
 }
 
 async fn stopped(life: &mut watch::Receiver<Life>) -> Response {
@@ -357,11 +386,11 @@ async fn next(server: &Server, word: &str, source: Source) -> Result<Response, R
 
     let answer = tokio::select! {
         biased;
-        _ = &mut replaced => Ok(Response::text(0, "A newer wait took this seat. Run hall next WORD --wait.")),
+        _ = &mut replaced => Ok(Response::text(0, "A newer wait took this seat. You can stop here.")),
         done = timeout(delay, ready(&mut state, &id, seat)) => match done {
             Ok(Ok(())) => dispatch.show(id, seat, source, ask).await,
             Ok(Err(error)) => Err(error),
-            Err(_) => Ok(Response::text(0, "Nothing yet. Run hall next WORD --wait.")),
+            Err(_) => Ok(Response::text(0, format!("Nothing yet. Run hall next {word} --wait."))),
         },
     };
     drop(ticket);
@@ -487,6 +516,10 @@ fn file_target(hard: Option<u64>) -> u64 {
 }
 
 fn peer_slots() -> Arc<Semaphore> {
+    #[cfg(debug_assertions)]
+    if probe::enabled("reserve_one") {
+        return Arc::new(Semaphore::new(RESERVED + 1));
+    }
     Arc::new(Semaphore::new(CONNECTIONS))
 }
 

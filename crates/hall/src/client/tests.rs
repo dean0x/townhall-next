@@ -225,3 +225,88 @@ fn an_open_keeps_its_id_until_an_answer_confirms_the_save() {
         );
     });
 }
+
+#[test]
+fn stop_uses_the_stable_hello_with_a_new_greeting() {
+    let (_dir, home) = home();
+    checked(runtime()).block_on(async {
+        let listener = checked(UnixListener::bind(home.dir().join("hall.sock")));
+        let client = tokio::task::spawn_blocking(move || {
+            call(
+                &home,
+                Request {
+                    door: Source::Terminal,
+                    call: Command::ServeStop {},
+                },
+                |_| {},
+            )
+        });
+        checked(
+            timeout(Duration::from_secs(4), async {
+                let (peer, _) = checked(listener.accept().await);
+                let mut lines = BufReader::new(peer);
+                checked(
+                    wire::write(
+                        lines.get_mut(),
+                        &serde_json::json!({"protocol":73,"version":"new","extra":0}),
+                    )
+                    .await,
+                );
+                let mut hello = Vec::new();
+                assert!(checked(lines.read_until(b'\n', &mut hello).await) > 0);
+                let hello: serde_json::Value = checked(serde_json::from_slice(&hello));
+                assert_eq!(hello["stop"]["door"], "terminal");
+                checked(
+                    wire::write(
+                        lines.get_mut(),
+                        &serde_json::json!({"exit":0,"text":"Stopped.","extra":0}),
+                    )
+                    .await,
+                );
+                assert_eq!(checked(client.await).exit, 0);
+            })
+            .await,
+        );
+    });
+}
+
+#[test]
+fn refused_contacts_double_up_to_one_second_and_stop_at_ten() {
+    let start = Instant::now();
+    assert_eq!(
+        Retry::new(start, Duration::ZERO).delay(start),
+        Some(Duration::from_millis(5))
+    );
+    let mut retry = Retry::new(start, Duration::from_millis(45));
+    let mut now = start + Duration::from_millis(1000);
+    for ms in [50, 100, 200, 400, 800, 1000, 1000] {
+        let delay = Duration::from_millis(ms);
+        assert_eq!(retry.delay(now), Some(delay));
+        now += delay;
+    }
+    let almost = start + Duration::from_millis(9981);
+    assert_eq!(retry.delay(almost), Some(Duration::from_millis(19)));
+    assert_eq!(retry.delay(start + Duration::from_secs(10)), None);
+}
+
+#[test]
+fn again_names_another_pending_file() {
+    let (dir, home) = home();
+    let args = |again| {
+        checked(wire::encode(&Command::Open {
+            id: String::new(),
+            question: "Which room?".into(),
+            options: Vec::new(),
+            seats: 3,
+            width: 1,
+            ruling: false,
+            stay: false,
+            again,
+            families: Vec::new(),
+        }))
+    };
+    let first = checked(pending::Open::hold(&home, &args(false)));
+    let again = checked(pending::Open::hold(&home, &args(true)));
+    assert_ne!(first.id, again.id);
+    assert_eq!(checked(fs::read_dir(dir.path())).count(), 2);
+}
