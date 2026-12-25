@@ -91,6 +91,14 @@ case $mode in
     echo $! >"$here/child"
     hold
     ;;
+  stray)
+    # This child leaves the group and keeps only the error output.
+    set -m
+    sleep 30 >/dev/null </dev/null &
+    echo $! >"$here/child"
+    give 'A wrong form.'
+    ;;
+  late) hold; give "$rest" ;;
   errors)
     sleep 30 &
     echo $! >"$here/child"

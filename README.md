@@ -11,7 +11,8 @@ Run `hall help` for the command list. `hall` with no arguments shows the same li
 - Give each seat its printed `hall join` command. Keep the lead word private.
 - After a seat joins, run `hall next` with its seat word. Use `hall read` for another page or an entry. Follow the `hall say` command on the card. Send answer text through standard input. A pass reads no text.
 - Use `hall due` to see which seats still have work. Use `hall watch --follow` to see changes, `hall result` to see the count, and `hall why` to see what changed. Give the talk ID to these commands.
-- Use `hall order`, `hall rule`, or `hall stop` from a terminal or with the talk's lead word. Use `hall serve --stop` from a terminal to stop the process.
+- Use `hall order`, `hall rule`, `hall silent`, or `hall stop` from a terminal or with the talk's lead word. Use `hall serve --stop` from a terminal to stop the process.
+- `hall silent TALK s3` says that seat s3 gives no answer in the present step. The step then does not wait for it. The seat can still answer until the step closes. A new order voids the act.
 - Use `hall verify` to check the store. It does not repair rows.
 
 The seat commands do not start the process. Run `hall serve` if it is not open.
@@ -27,6 +28,7 @@ hall run t4kc --claude opus=2 --codex default=1 --dir ./notes
 - Before the first start you see the seats, the largest number of starts, the vendors that get the text, and the folder.
 - Without `--dir`, the agents get no folder. With it, they can read the files of that folder.
 - Use a terminal or the lead word. Press Ctrl-C to end the agents. The same command goes on later.
+- When a seat has no try left and no process of it lives, the runner saves `silent` for it, and the step goes on.
 - `--starts` is the cap for the talk, over all runs. `--no-codex` gives the seats of Codex to the models of Claude Code.
 - The hall ends a Codex agent when it reports a tool that the hall does not know, but Codex does not report each tool that it runs inside its own tool `exec`.
 - A Codex version that is new to the hall gets one test start first.

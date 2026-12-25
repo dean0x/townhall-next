@@ -24,19 +24,27 @@ fn io(path: &Path) -> impl FnOnce(std::io::Error) -> Error + '_ {
     }
 }
 
-/// The words of the seats in their order. Nothing if the file is absent or damaged.
-pub fn words(home: &Home, talk: &str, seats: usize) -> Result<Option<Vec<String>>, Error> {
+pub struct Words {
+    pub lead: String,
+    /// The words of the seats in their order.
+    pub seats: Vec<String>,
+}
+
+/// The words of a talk. Nothing if the file is absent or damaged.
+pub fn words(home: &Home, talk: &str, seats: usize) -> Result<Option<Words>, Error> {
     let Some(text) = home.read(&format!("{talk}.words"), WORDS_CAP)? else {
         return Ok(None);
     };
-    let word = |n: usize| {
-        let form = format!("{talk}-s{n}-");
+    let word = |name: &str| {
+        let form = format!("{talk}-{name}-");
         text.lines()
-            .find_map(|line| line.strip_prefix(&format!("s{n} ")))
+            .find_map(|line| line.strip_prefix(&format!("{name} ")))
             .filter(|word| word.len() == form.len() + 8 && word.starts_with(&form))
             .map(str::to_owned)
     };
-    Ok((1..=seats).map(word).collect())
+    let lead = word("lead");
+    let seats: Option<_> = (1..=seats).map(|n| word(&format!("s{n}"))).collect();
+    Ok(lead.zip(seats).map(|(lead, seats)| Words { lead, seats }))
 }
 
 /// The saved number of starts of one talk, for all its runners. Each start is one byte.

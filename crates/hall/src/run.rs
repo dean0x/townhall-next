@@ -14,6 +14,7 @@ use std::thread::{self, sleep};
 use std::time::{Duration, Instant};
 
 use hall_core::engine::NoAnswer;
+use hall_core::entry::SeatId;
 use hall_core::text::{AnswerError, escape};
 use serde::Deserialize;
 use serde_json::json;
@@ -23,8 +24,8 @@ use crate::cli::label;
 use crate::client;
 use crate::host::{Error, Home};
 use crate::seat::{self, Failure, Form, Halt, Launch, Program, Report, Tool};
-use crate::wire::{Command, Request, Response, Source};
-use files::{Count, Work, seat_lock, words};
+use crate::wire::{At, Command, Request, Response, Source};
+use files::{Count, Words, Work, seat_lock, words};
 
 const ROUND: Duration = Duration::from_secs(1);
 // Far above the 74 hours of a talk. Most rounds take a second.
@@ -39,6 +40,7 @@ const ANSWER_CAP: usize = 128 * 1024;
 const LOCK_MOMENT: Duration = Duration::from_secs(5);
 const END_TIME: Duration = Duration::from_secs(10);
 const LOST: &str = "Not known if saved. Run the same command again.";
+const OUTDATED: &str = "An order came before this answer. The seat gets a new card.";
 
 pub struct Options {
     pub talk: String,
@@ -122,6 +124,7 @@ type Act = (u32, u16, u16);
 
 struct Running {
     act: Act,
+    order: u32,
     code: String,
     halt: Halt,
     /// This keeps other runners from the seat until the answer is saved.
@@ -134,6 +137,8 @@ struct Seat {
     word: String,
     model: usize,
     act: Act,
+    /// The newest order. A new one gives the seat its tries again.
+    order: u32,
     tries: u16,
     /// The number of failed programs for this act.
     failed: usize,
@@ -142,6 +147,8 @@ struct Seat {
     reason: Option<String>,
     /// The seat gets no more start for this act.
     silent: bool,
+    /// The hall knows that the seat gives no answer for this act.
+    told: bool,
     /// The seat gets no more start from this runner.
     barred: bool,
     running: Option<Running>,
@@ -154,11 +161,17 @@ struct Due {
     run: u32,
     step: u16,
     lap: u16,
-    seats: Vec<usize>,
-    holding: Vec<usize>,
+    seats: Vec<SeatId>,
+    holding: Vec<SeatId>,
     ruling: bool,
+    order: u32,
     no_answer: Vec<NoAnswer>,
     next: String,
+}
+
+/// The place of a seat in the list of the runner.
+fn index(seat: SeatId) -> usize {
+    usize::from(seat.get()) - 1
 }
 
 #[derive(Deserialize)]
@@ -199,6 +212,8 @@ impl Closed {
 struct Runner<'a> {
     home: &'a Home,
     talk: String,
+    /// The lead word of the talk, from its private file.
+    lead: String,
     models: Vec<Model>,
     totals: Vec<Total>,
     seats: Vec<Seat>,
@@ -281,7 +296,7 @@ fn prepare<'a>(
             ),
         ));
     }
-    let words = words(home, &talk, all)
+    let Words { lead, seats: words } = words(home, &talk, all)
         .map_err(offline)?
         .ok_or_else(|| words_damaged(&talk))?;
     let work = match &options.dir {
@@ -324,6 +339,7 @@ fn prepare<'a>(
     Ok(Runner {
         home,
         talk,
+        lead,
         totals: models.iter().map(|_| Total::default()).collect(),
         models,
         seats,
@@ -432,7 +448,11 @@ impl Runner<'_> {
                     format!("{0} {state}. Run hall result {0}.", self.talk),
                 ));
             }
-            self.turn((due.run, due.step, due.lap));
+            self.turn((due.run, due.step, due.lap), due.order);
+            if self.say_silent(&due)? {
+                // The step can be closed now, and a start for it would be lost.
+                continue;
+            }
             let at_cap = !self.start_due(&due)?;
             if at_cap && self.seats.iter().all(|seat| seat.running.is_none()) {
                 return Err(self.at_cap());
@@ -545,19 +565,65 @@ impl Runner<'_> {
         parse(reply)
     }
 
-    /// Begin a new act for each seat if the talk went on. An answer for an old one can not count.
-    fn turn(&mut self, act: Act) {
-        for seat in self.seats.iter_mut().filter(|seat| seat.act != act) {
-            if let Some(running) = &seat.running {
+    /// Begin a new act for each seat if the talk went on, or if an order came. An answer for an
+    /// old one can not count.
+    fn turn(&mut self, act: Act, order: u32) {
+        let is_old = |seat: &&mut Seat| seat.act != act || seat.order != order;
+        for seat in self.seats.iter_mut().filter(is_old) {
+            if let Some(running) = seat.running.as_ref().filter(|_| seat.act != act) {
                 running.halt.one.store(true, Ordering::Relaxed);
             }
             seat.act = act;
+            seat.order = order;
             seat.tries = 0;
             seat.failed = 0;
             seat.after = None;
             seat.reason = None;
             seat.silent = false;
+            seat.told = false;
         }
+    }
+
+    /// Tell the hall which seats give no answer for this act, so that the step does not wait for
+    /// them. Return true if a call went out.
+    fn say_silent(&mut self, due: &Due) -> Step<bool> {
+        let at = At {
+            run: due.run,
+            step: due.step,
+            lap: due.lap,
+            order: due.order,
+        };
+        let mut sent = false;
+        for &name in &due.seats {
+            let Some(seat) = self.seats.get(index(name)) else {
+                continue;
+            };
+            if !(seat.silent || seat.barred) || seat.told || seat.running.is_some() {
+                continue;
+            }
+            // A process that still has the lock can be an agent of this seat, so the step waits.
+            let Some(lock) =
+                seat_lock(self.home, &self.talk, &name.to_string()).map_err(offline)?
+            else {
+                continue;
+            };
+            let reply = self.reach(|| Command::Silent {
+                talk: self.talk.clone(),
+                seat: name,
+                at: Some(at),
+                lead: Some(self.lead.clone()),
+            })?;
+            drop(lock);
+            match reply.exit {
+                // The talk can go on or end before this act. The next round sees it.
+                0 | 3 | 6 => (),
+                2 => return Err(words_damaged(&self.talk)),
+                _ => return Err(reply),
+            }
+            self.seats[index(name)].told = true;
+            sent = true;
+        }
+        Ok(sent)
     }
 
     /// Start agents for due seats. Return false if the cap stopped one of them.
@@ -565,9 +631,8 @@ impl Runner<'_> {
         let mut order: Vec<_> = due
             .seats
             .iter()
-            .filter_map(|n| n.checked_sub(1))
-            .filter(|&i| i < self.seats.len())
-            .map(|i| (!due.holding.contains(&(i + 1)), i))
+            .map(|seat| (!due.holding.contains(seat), index(*seat)))
+            .filter(|&(_, i)| i < self.seats.len())
             .collect();
         order.sort_unstable();
         for (_, i) in order {
@@ -653,6 +718,7 @@ impl Runner<'_> {
         if let Ok(lock) = started {
             seat.running = Some(Running {
                 act: seat.act,
+                order: seat.order,
                 code,
                 halt,
                 lock,
@@ -750,16 +816,21 @@ impl Runner<'_> {
             .error
             .as_ref()
             .map_or_else(String::new, |text| format!(" It reported: {text}"));
+        // An agent that started before the newest order takes no try of this order.
+        let old = running.order != self.seats[i].order;
         match &report.result {
-            Ok(answer) if answer.len() > ANSWER_CAP => {
-                self.refuse(i, AnswerError::TooLong.to_string());
-            }
-            Ok(answer) => {
-                let said = self.say(i, &running.code, answer, &report);
+            Ok(answer) if answer.len() <= ANSWER_CAP => {
+                let said = self.say(i, &running.code, answer, &report, old);
                 drop(running.lock);
                 return said;
             }
             Err(Failure::Halted) => (),
+            Ok(_) | Err(Failure::Time | Failure::Empty | Failure::Size | Failure::Program(_))
+                if old =>
+            {
+                self.line(i, OUTDATED);
+            }
+            Ok(_) => self.refuse(i, AnswerError::TooLong.to_string()),
             Err(Failure::Time) => {
                 self.fail(
                     i,
@@ -784,7 +855,7 @@ impl Runner<'_> {
         Ok(())
     }
 
-    fn say(&mut self, i: usize, code: &str, answer: &str, report: &Report) -> Step<()> {
+    fn say(&mut self, i: usize, code: &str, answer: &str, report: &Report, old: bool) -> Step<()> {
         let reply = self.reach(|| Command::Say {
             code: code.to_owned(),
             head: Vec::new(),
@@ -803,15 +874,12 @@ impl Runner<'_> {
                 let time = report.time.as_secs();
                 self.line(i, &format!("Saved{entry}. {time} s, {}.", used.text()));
             }
-            2 => self.refuse(i, reply.text),
+            2 if !old => self.refuse(i, reply.text),
             3 | 6 => {
                 self.seats[i].silent = true;
                 self.line(i, "The step closed before this answer. It does not count.");
             }
-            4 => self.line(
-                i,
-                "An order came before this answer. The seat gets a new card.",
-            ),
+            2 | 4 => self.line(i, OUTDATED),
             _ => return Err(Response::text(5, LOST)),
         }
         Ok(())

@@ -153,11 +153,13 @@ impl Drop for Play {
         drop(self.home.stop_on_drop());
         // A failed test must leave no stand-in. Each one leads its own group.
         for n in 1..=self.starts() {
-            if let Ok(pid) = fs::read_to_string(self.stub(&format!("start-{n}/pid")))
-                && let Some(pid) = pid.trim().parse().ok().and_then(Pid::from_raw)
-                && getpgid(Some(pid)).ok() == Some(pid)
-            {
-                let _ = kill_process_group(pid, Signal::KILL);
+            for file in ["pid", "child"] {
+                if let Ok(pid) = fs::read_to_string(self.stub(&format!("start-{n}/{file}")))
+                    && let Some(pid) = pid.trim().parse().ok().and_then(Pid::from_raw)
+                    && getpgid(Some(pid)).ok() == Some(pid)
+                {
+                    let _ = kill_process_group(pid, Signal::KILL);
+                }
             }
         }
     }
@@ -650,10 +652,12 @@ fn a_tool_that_the_hall_does_not_know_ends_the_seat() {
     for n in 1..=3 {
         assert!(is_gone(play.pid(n, "pid")));
     }
-    // Two more rounds of the runner give none of the seats a start.
-    std::thread::sleep(Duration::from_millis(2200));
-    let shown = runner.stop();
-    assert!(shown.contains("Stopped. 0 agents ended."), "{shown}");
+    // No seat gets a new start, so nobody is left who can answer.
+    let (code, shown) = runner.end();
+    assert_eq!(code, Some(0), "{shown}");
+    assert!(shown.contains("Step 1 (fact) closed with no answer from s1, s2, s3."));
+    let result = play.home.run(&["result", &play.talk]);
+    assert!(exit(&result, 0).contains(&format!("{}: TOO_FEW", play.talk)));
     assert!(!shown.contains("Saved as"), "{shown}");
     assert_eq!(play.starts(), 3);
 }
@@ -730,6 +734,9 @@ fn a_refused_answer_gets_a_new_start_with_the_reason() {
     );
     play.mode("s3.1", "fail\nNo login for this program.");
     play.mode("s3.2", "fail");
+    for next in ["s1.3", "s2.4", "s3.4"] {
+        play.mode(next, "hold");
+    }
     let runner = play.start(&["--claude", "opus=3"]);
     runner.says("s1 claude opus: Try 1 of 3 failed. The hall refused the answer. The answer does not start with the right word. Write nothing before it.");
     runner.says("s1 claude opus: Saved as e");
@@ -737,11 +744,17 @@ fn a_refused_answer_gets_a_new_start_with_the_reason() {
     runner.says("s2 claude opus: This seat gives no answer in this step.");
     runner.says("s3 claude opus: Try 1 of 3 failed. The program ended with exit 3 and no full answer. Its last error line: No login for this program.");
     runner.says("s3 claude opus: Saved as e");
-    std::thread::sleep(Duration::from_millis(1200));
+    // The step does not wait for its time limit.
+    runner.says("Step 1 (fact) closed with no answer from s2.");
+    let next = || (9..=11).all(|n| play.stub(&format!("start-{n}/ready")).exists());
+    assert!(wait_until(next), "{}", runner.text());
+    let result = play.home.run(&["due", &play.talk]);
+    let line = "No answer in step 1 (fact): s2. The lead saved this for s2.\n";
+    assert!(exit(&result, 0).contains(line));
     let shown = runner.stop();
     assert!(!shown.contains("Marker"), "{shown}");
     assert!(!shown.contains("Use this first line"), "{shown}");
-    assert_eq!(play.starts(), 2 + 3 + 3, "{shown}");
+    assert_eq!(play.starts(), 2 + 3 + 3 + 3, "{shown}");
     let mut reasons = 0;
     for n in 1..=play.starts() {
         let card = play.started(n, "card");
@@ -1067,4 +1080,84 @@ fn a_codex_that_fails_the_check_starts_no_seat() {
     );
     assert!(shown.contains("goes to: Anthropic.\n"));
     assert!(!shown.to_lowercase().contains("codex"), "{shown}");
+}
+
+/// What `hall why` says. The act of a silent seat has its own line.
+fn why(play: &Play) -> String {
+    exit(&play.home.run(&["why", &play.talk]), 0).to_owned()
+}
+
+#[test]
+fn a_process_that_left_its_group_keeps_the_step_waiting() {
+    let play = Play::new(3);
+    play.mode("s3.1", "stray");
+    let runner = play.start(&["--claude", "opus=3", "--retries", "0"]);
+    for n in [1, 2] {
+        runner.says(&format!("s{n} claude opus: Saved as e"));
+    }
+    runner.says("s3 claude opus: This seat gives no answer in this step.");
+    let stray = (1..=3)
+        .find(|&n| play.stub(&format!("start-{n}/child")).exists())
+        .unwrap();
+    let stray = play.pid(stray, "child");
+    // The runner looks each second.
+    std::thread::sleep(Duration::from_millis(2500));
+    assert!(test_kill_process(stray).is_ok());
+    assert!(!why(&play).contains(" silent"), "{}", runner.text());
+    assert_eq!(play.starts(), 3);
+    kill_process(stray, Signal::KILL).unwrap();
+    runner.says("Step 1 (fact) closed with no answer from s3.");
+    let line = "silent: s3 gives no answer in step 1 (fact). Saved by: lead, agent.";
+    assert!(why(&play).contains(line));
+    runner.stop();
+}
+
+#[test]
+fn an_order_gives_a_silent_seat_its_tries_again() {
+    let play = Play::new(3);
+    play.mode("s1.1", "hold");
+    // The hall refuses this answer before it looks at the order.
+    play.mode("s2.1", &format!("late\nfact\\n{}", play.words[0]));
+    play.mode("s3.1", "text\nA wrong form.");
+    let runner = play.start(&["--claude", "opus=3", "--retries", "0"]);
+    let said = wait_until(|| why(&play).contains("silent: s3 gives no answer in step 1"));
+    assert!(said, "{}", runner.text());
+    // The step still waits for the others. One act is enough for it.
+    std::thread::sleep(Duration::from_millis(1200));
+    assert_eq!(why(&play).matches(" silent").count(), 1);
+    assert_eq!(play.starts(), 3);
+    let order = ["order", "Think of the spare key.", "--talk", &play.talk];
+    let order = [&order[..], &["--lead", &play.lead]].concat();
+    exit(&play.home.run(&order), 0);
+    runner.says("s3 claude opus: Saved as e");
+    assert!(why(&play).contains("silent (does not count): s3"));
+    // An agent with the old card uses no try of the new order, also with a wrong text.
+    play.go();
+    for n in [1, 2] {
+        runner.says(&format!(
+            "s{n} claude opus: An order came before this answer. The seat gets a new card."
+        ));
+        // Its next start answers at once.
+        runner.says(&format!("s{n} claude opus: Saved as e"));
+    }
+    let shown = runner.stop();
+    assert_eq!(shown.matches("failed").count(), 1, "{shown}");
+    assert!(!shown.contains("closed with no answer"), "{shown}");
+}
+
+#[test]
+fn the_answers_of_other_seats_come_in_after_a_seat_is_silent() {
+    let play = Play::new(3);
+    play.mode("s1.1", "hold");
+    play.mode("s2.1", "hold");
+    play.mode("s3.1", "text\nA wrong form.");
+    let runner = play.start(&["--claude", "opus=3", "--retries", "0"]);
+    let said = wait_until(|| why(&play).contains("silent: s3 gives no answer in step 1"));
+    assert!(said, "{}", runner.text());
+    play.go();
+    for n in [1, 2] {
+        runner.says(&format!("s{n} claude opus: Saved as e"));
+    }
+    runner.says("Step 1 (fact) closed with no answer from s3.");
+    runner.stop();
 }
