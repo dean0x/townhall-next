@@ -628,6 +628,44 @@ fn a_commit_with_a_lost_answer_reports_the_saved_act_and_open() {
 }
 
 #[cfg(debug_assertions)]
+#[test]
+fn recovery_does_not_confirm_a_saved_row_with_an_incomplete_checkpoint() {
+    let (_root, home) = home();
+    let mut writer = session(home.clone(), clock().0);
+    let id = opened(submit(&mut writer, opening("a", "Which road?"))).id;
+    let reader = Store::reader(&home, owner()).unwrap();
+    let snapshot = reader.db.unchecked_transaction().unwrap();
+    let rows = |db: &Connection| {
+        db.query_row("SELECT count(*) FROM entry", [], |r| r.get::<_, i64>(0))
+            .unwrap()
+    };
+    assert_eq!(rows(&snapshot), 4);
+    assert!(matches!(
+        submit(&mut writer, next(&id, 1)),
+        Ok(Answered::View(_))
+    ));
+    assert_eq!(rows(&snapshot), 4);
+
+    let jobs = [job(opening("a", "Which road?")), job(next(&id, 2))];
+    writer.hooks.commit = Some(Box::new(|stage| stage == CommitStage::BeforeCommit));
+    let (answers, recovered, _) = writer.process(&jobs).unwrap();
+    assert!(recovered);
+    assert!(matches!(
+        answers.as_slice(),
+        [Ok(Answered::Opened(_)), Err(Error::NotSaved)]
+    ));
+    assert_eq!(log_rows(&home), 5);
+
+    writer.hooks.commit = Some(Box::new(|stage| stage == CommitStage::AfterCommit));
+    assert!(matches!(
+        writer.process(&jobs),
+        Err(store::Error::Checkpoint)
+    ));
+    assert_eq!(writer.state.open[&id].saved.talk.entries().count(), 5);
+    assert_eq!(log_rows(&home), 6);
+}
+
+#[cfg(debug_assertions)]
 #[tokio::test]
 async fn a_lost_store_gives_all_waiters_exit_five() {
     let (_root, home) = home();
@@ -800,39 +838,47 @@ fn words_are_private_atomic_and_restorable_and_failure_keeps_the_receipt() {
     assert_eq!(fs::metadata(path).unwrap().mode() & 0o7777, 0o640);
 }
 
+#[test]
+fn a_saved_act_after_restart_does_not_use_offline_time() {
+    let (_root, home) = home();
+    let (first_clock, seconds) = clock();
+    let mut first = session(home.clone(), first_clock);
+    let id = opened(submit(&mut first, opening("a", "Which road?"))).id;
+    seconds.store(7, Ordering::SeqCst);
+    let request = say(&id, code(&first, &id, 1), "fact\nIt rained.");
+    assert_eq!(act(submit(&mut first, request)), saved(5));
+    drop(first);
+
+    let (mut clock, seconds) = clock();
+    seconds.store(100_000, Ordering::SeqCst);
+    clock.wall = Box::new(|| UNIX_EPOCH + Duration::from_millis(100_000_007));
+    let mut second = session(home, clock);
+    let request = code_for_second(&second, &id);
+    assert_eq!(act(submit(&mut second, request)), saved(6));
+    assert_eq!(
+        second.state.open[&id].saved.talk.time_used(MAIN).unwrap().0,
+        Duration::from_secs(7)
+    );
+}
+
 #[cfg(debug_assertions)]
 #[tokio::test]
-async fn a_step_limit_commits_without_a_request_and_offline_time_does_not_count() {
+async fn a_step_limit_commits_without_a_request() {
     let (_root, home) = home();
     let mut first = session(home.clone(), clock().0);
     let id = opened(submit(&mut first, opening("a", "Which road?"))).id;
     drop(first);
     let (clock, seconds) = clock();
-    seconds.store(100_000, Ordering::SeqCst);
-    let advance = seconds.clone();
     let hooks = Hooks {
         commit: Some(Box::new(move |stage| {
             if stage == CommitStage::BeforeAnswer {
-                advance.store(101_000, Ordering::SeqCst);
+                seconds.store(1_000, Ordering::SeqCst);
             }
             false
         })),
     };
     let (writer, thread) = start(home.clone(), owner(), clock, ample, hooks).unwrap();
     let mut state = writer.subscribe();
-    assert_eq!(
-        state.borrow().open[&id]
-            .saved
-            .talk
-            .time_used(MAIN)
-            .unwrap()
-            .0,
-        Duration::ZERO
-    );
-    assert_eq!(
-        state.borrow().open[&id].elapsed(Instant::now()),
-        Duration::ZERO
-    );
     let answer = writer.try_submit(opening("a", "Which road?")).unwrap();
     assert_eq!(
         opened(
@@ -898,6 +944,96 @@ fn request_batches_end_at_each_hard_limit() {
         );
         assert_eq!(batch.len(), 1);
     }
+}
+
+fn fill_places(session: &mut Session, count: usize) {
+    let jobs = (0..count)
+        .map(|n| job(opening(&format!("place-{n}"), &format!("Path number {n}?"))))
+        .collect::<Vec<_>>();
+    let (answers, recovered, _) = session.process(&jobs).unwrap();
+    assert!(!recovered);
+    assert!(
+        answers
+            .into_iter()
+            .all(|a| matches!(a, Ok(Answered::Opened(_))))
+    );
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn recovery_checks_full_and_duplicate_refusals_against_saved_talks() {
+    let (_root, home) = home();
+    let mut session = session(home, clock().0);
+    let existing = opened(submit(&mut session, opening("old", "Which road?"))).id;
+    fill_places(&mut session, 198);
+    let jobs = [
+        job(opening("new", "Which route?")),
+        job(opening("duplicate-new", " Which ROUTE !!")),
+        job(opening("duplicate-old", "Which road?")),
+        job(opening("over", "Which trail?")),
+    ];
+    session.hooks.commit = Some(Box::new(|stage| stage == CommitStage::BeforeCommit));
+    let (answers, recovered, _) = session.process(&jobs).unwrap();
+    assert!(recovered);
+    assert!(
+        matches!(answers.as_slice(), [Err(Error::NotSaved), Err(Error::NotSaved), Err(Error::Duplicate(id)), Err(Error::NotSaved)] if id == &existing)
+    );
+    assert_eq!(session.state.open.len(), 199);
+
+    session.hooks.commit = Some(Box::new(|stage| stage == CommitStage::AfterCommit));
+    let (answers, recovered, _) = session.process(&jobs).unwrap();
+    assert!(recovered);
+    assert!(
+        matches!(answers.as_slice(), [Ok(Answered::Opened(new)), Err(Error::Duplicate(id)), Err(Error::Duplicate(old)), Err(Error::Full)] if id == &new.id && old == &existing)
+    );
+    assert_eq!(session.state.open.len(), 200);
+}
+
+#[test]
+fn an_order_cannot_reopen_a_talk_when_all_places_are_in_use() {
+    let (_root, home) = home();
+    let (clock, seconds) = clock();
+    let mut session = session(home, clock);
+    let id = too_few(&mut session, &seconds);
+    fill_places(&mut session, 200);
+    let before = log_rows(&session.home);
+    assert!(matches!(
+        submit(&mut session, reopen(&id, "fact")),
+        Err(Error::Full)
+    ));
+    assert_eq!(log_rows(&session.home), before);
+    assert_eq!(session.state.open.len(), 200);
+    assert!(
+        session
+            .store
+            .as_ref()
+            .unwrap()
+            .replay(&id)
+            .unwrap()
+            .unwrap()
+            .ended
+    );
+}
+
+#[test]
+fn the_writer_refuses_a_store_with_two_hundred_and_one_open_rows() {
+    let (_root, home) = home();
+    let (first_clock, seconds) = clock();
+    let mut writer = session(home.clone(), first_clock);
+    let id = too_few(&mut writer, &seconds);
+    fill_places(&mut writer, 200);
+    let store = writer.store.take().unwrap();
+    assert_eq!(
+        store
+            .db
+            .execute("UPDATE talk SET ended=0 WHERE id=?1", [id.as_str()])
+            .unwrap(),
+        1
+    );
+    assert!(matches!(
+        Session::load(home, owner(), store, clock().0, ample, Hooks::default()),
+        Err(store::Error::Damage)
+    ));
 }
 
 #[test]

@@ -201,6 +201,24 @@ pub struct Snapshot {
     pub offline: bool,
 }
 
+impl Snapshot {
+    fn is_full(&self) -> bool {
+        self.open.len() + self.damaged.len() + self.invalid_open >= MAX_OPEN as usize
+    }
+
+    fn duplicate(&self, question: &str) -> Option<&TalkId> {
+        let question = engine::normal_form(question);
+        self.open.iter().find_map(|(id, active)| {
+            let talk = &active.saved.talk;
+            talk.question()
+                .and_then(|n| talk.entry(n))
+                .and_then(|row| row.body.as_deref())
+                .is_some_and(|text| engine::normal_form(text) == question)
+                .then_some(id)
+        })
+    }
+}
+
 struct Job {
     request: Request,
     size: usize,
@@ -316,6 +334,7 @@ impl From<store::Error> for Failure {
             store::Error::Newer => "The writer found a newer store. Update hall.",
             store::Error::Schema => "The writer found an unknown store. Check HALL_HOME.",
             store::Error::Journal => "The writer could not use the WAL. Run hall verify.",
+            store::Error::Checkpoint => "The store could not finish a checkpoint. Run hall verify.",
             store::Error::Damage => "The writer could not replay a saved talk. Run hall verify.",
             store::Error::Random => "The writer could not get random bytes. Run hall serve.",
         })
@@ -681,7 +700,7 @@ impl Session {
         let mut projected = self.state.clone();
         // Keep the new cache apart from the committed cache until the batch commits.
         let mut ended = self.ended.clone();
-        let mut touched = BTreeSet::new();
+        let mut touched = BTreeMap::new();
         let mut failed_stops = BTreeSet::new();
         let mut pending = Vec::with_capacity(jobs.len());
         let mut changed = false;
@@ -701,15 +720,16 @@ impl Session {
                     let value = self
                         .prepare(&tx, &projected, &mut ended, &job.request, low)
                         .and_then(|work| {
-                            if work.drafts.is_empty() {
+                            let Some(first) = work.drafts.first() else {
                                 return Ok(pending_answer(work, false));
-                            }
+                            };
                             let id = work.active.saved.talk.id().clone();
                             let is_stop = work
                                 .drafts
                                 .iter()
                                 .any(|row| matches!(row.draft.row.action, Action::Stop(_)));
-                            touched.insert(id.clone());
+                            // A repeated receipt can name a row from an earlier batch.
+                            touched.entry(id.clone()).or_insert(first.n);
                             let saved = save(&mut tx, &work);
                             abort = saved.is_err();
                             if !matches!(saved, Ok(true)) {
@@ -758,17 +778,20 @@ impl Session {
                 .map(|p| p.and_then(|p| deliver(&self.home, self.owner, p.active, p.reply)))
                 .collect()
         } else {
-            for id in &touched {
+            for id in touched.keys() {
                 self.ended.remove(id);
             }
             drop(store);
             store = Store::open(&self.home, self.owner)?;
             changed = false;
+            let mut state = self.state.clone();
             let mut recovered = BTreeMap::new();
-            for id in &touched {
+            let mut saved_rows = false;
+            for (id, first) in &touched {
                 let old = self.state.open.get(id);
                 let active = match store.replay(id) {
                     Ok(Some(saved)) => {
+                        saved_rows |= saved.talk.entry(*first).is_some();
                         let projected = projected.open.get(id);
                         let same = old.is_some_and(|old| old.saved.talk == saved.talk);
                         changed |= !same && (old.is_some() || !saved.ended);
@@ -785,15 +808,19 @@ impl Session {
                     }
                     Ok(None) if old.is_none() => None,
                     Ok(None) | Err(_) => {
-                        changed |= self.state.damaged.insert(id.clone());
+                        changed |= state.damaged.insert(id.clone());
                         None
                     }
                 };
                 if let Some(active) = &active {
                     recovered.insert(id.clone(), active.clone());
                 }
-                set_active(&mut self.state, id, active);
+                set_active(&mut state, id, active);
             }
+            if saved_rows {
+                store.checkpoint()?;
+            }
+            self.state = state;
             pending
                 .into_iter()
                 .zip(jobs)
@@ -804,14 +831,25 @@ impl Session {
                         (_, Request::Talk { id, .. }) => Some(id),
                         _ => None,
                     };
-                    if target
-                        .is_some_and(|id| touched.contains(id) && self.state.damaged.contains(id))
-                    {
+                    if target.is_some_and(|id| {
+                        touched.contains_key(id) && self.state.damaged.contains(id)
+                    }) {
                         return Err(Error::Damaged);
                     }
-                    let p = p?;
+                    let p = match (p, &job.request) {
+                        (Err(Error::Duplicate(_)), Request::Open(open)) => {
+                            return Err(self
+                                .state
+                                .duplicate(&open.question)
+                                .map_or(Error::NotSaved, |id| Error::Duplicate(id.clone())));
+                        }
+                        (Err(Error::Full), _) if !self.state.is_full() => {
+                            return Err(Error::NotSaved);
+                        }
+                        (other, _) => other?,
+                    };
                     let id = p.active.saved.talk.id();
-                    let active = if touched.contains(id) {
+                    let active = if touched.contains_key(id) {
                         recovered.get(id)
                     } else {
                         Some(&p.active)
@@ -899,7 +937,7 @@ impl Session {
         if !work.active.saved.ended
             && !work.drafts.is_empty()
             && !state.open.contains_key(work.active.saved.talk.id())
-            && state.open.len() + state.damaged.len() + state.invalid_open >= MAX_OPEN as usize
+            && state.is_full()
         {
             return Err(Error::Full);
         }
@@ -954,21 +992,12 @@ impl Session {
         let active = if let Some(id) = found {
             self.lookup(db, state, ended, &id)?
         } else {
-            if !open.again {
-                let question = engine::normal_form(open.question.as_str());
-                for active in state.open.values() {
-                    let talk = &active.saved.talk;
-                    if talk
-                        .question()
-                        .and_then(|n| talk.entry(n))
-                        .and_then(|row| row.body.as_deref())
-                        .is_some_and(|text| engine::normal_form(text) == question)
-                    {
-                        return Err(Error::Duplicate(talk.id().clone()));
-                    }
-                }
+            if !open.again
+                && let Some(id) = state.duplicate(&open.question)
+            {
+                return Err(Error::Duplicate(id.clone()));
             }
-            if state.open.len() + state.damaged.len() + state.invalid_open >= MAX_OPEN as usize {
+            if state.is_full() {
                 return Err(Error::Full);
             }
             let id = new_id(db)?;

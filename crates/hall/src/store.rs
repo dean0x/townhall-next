@@ -69,6 +69,8 @@ pub enum Error {
     Schema,
     #[error("The store is not in WAL mode. Run hall verify.")]
     Journal,
+    #[error("The store could not finish a checkpoint. Run hall verify.")]
+    Checkpoint,
     #[error("This talk has damaged rows. Run hall verify.")]
     Damage,
     #[error("The hall could not get random bytes. Run the same command again.")]
@@ -215,6 +217,22 @@ impl Store {
             return Err(Error::Schema);
         }
         Ok(Self { db })
+    }
+
+    pub fn checkpoint(&self) -> Result<(), Error> {
+        let (busy, frames, saved) =
+            self.db
+                .query_row("PRAGMA main.wal_checkpoint(FULL)", [], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
+                })?;
+        if busy != 0 || frames < 0 || saved != frames {
+            return Err(Error::Checkpoint);
+        }
+        Ok(())
     }
 
     pub fn replay(&self, id: &TalkId) -> Result<Option<Loaded>, Error> {
