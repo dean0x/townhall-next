@@ -450,9 +450,14 @@ impl Runner<'_> {
             text.push_str("The agents get no folder.");
         }
         if has(Program::Codex) {
-            text.push_str(
-                "\nA Codex agent can read files outside this folder. What it reads can go to OpenAI and to the other agents.\nYour private AGENTS.md reaches it.\nTo run without Codex, add --no-codex to the same command.",
-            );
+            let more = if self.work.is_given() {
+                ", also outside this folder"
+            } else {
+                ""
+            };
+            text.push_str(&format!(
+                "\nA Codex agent can read each file that your user can read{more}. What it reads can go to OpenAI and to the other agents.\nYour private AGENTS.md reaches it.\nTo run without Codex, add --no-codex to the same command."
+            ));
         }
         (self.show)(&text);
     }

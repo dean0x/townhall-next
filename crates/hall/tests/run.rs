@@ -317,7 +317,7 @@ s2: claude opus
 s3: codex default
 The text of this talk goes to: Anthropic, OpenAI.
 Folder that the agents can read: {folder}
-A Codex agent can read files outside this folder. What it reads can go to OpenAI and to the other agents.
+A Codex agent can read each file that your user can read, also outside this folder. What it reads can go to OpenAI and to the other agents.
 Your private AGENTS.md reaches it.
 To run without Codex, add --no-codex to the same command.
 "
@@ -805,7 +805,22 @@ fn a_new_codex_version_passes_one_check() {
         assert_eq!(out.status.code(), Some(1), "{out:?}");
         text(&out.stdout).to_owned() + text(&out.stderr)
     };
-    assert!(!run("1").contains("is new to the hall"));
+    let shown = run("1");
+    assert!(!shown.contains("is new to the hall"));
+    let screen = format!(
+        "Talk {}, 3 seats.
+Starts: at most 1, 0 used.
+s1: codex gpt-9
+This runner does not carry s2, s3.
+The text of this talk goes to: OpenAI.
+The agents get no folder.
+A Codex agent can read each file that your user can read. What it reads can go to OpenAI and to the other agents.
+Your private AGENTS.md reaches it.
+To run without Codex, add --no-codex to the same command.
+s1 codex gpt-9: ",
+        play.talk
+    );
+    assert!(shown.starts_with(&screen), "{shown}");
     assert_eq!((play.starts(), play.started(1, "seat")), (1, "s1\n".into()));
 
     play.version("codex-cli 0.179.0");
