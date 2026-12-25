@@ -1,3 +1,5 @@
+#[path = "commands/seal.rs"]
+mod seal;
 mod support;
 #[path = "commands/terminal.rs"]
 mod terminal;
@@ -29,13 +31,20 @@ fn json(out: &Output, exit: i32) -> Value {
 }
 
 fn say(home: &Home, code: &str, head: &[&str], body: &str, exit: i32) -> String {
+    answer(
+        &say_output(home.command(&["say", code]).args(head), body),
+        exit,
+    )
+    .to_owned()
+}
+
+fn say_output(command: &mut std::process::Command, body: &str) -> Output {
     let mut input = tempfile::tempfile().unwrap_or_else(|error| panic!("{error}"));
     input
         .write_all(body.as_bytes())
         .unwrap_or_else(|error| panic!("{error}"));
     input.rewind().unwrap_or_else(|error| panic!("{error}"));
-    let out = support::output_with_input(home.command(&["say", code]).args(head), input.into());
-    answer(&out, exit).to_owned()
+    support::output_with_input(command, input.into())
 }
 
 fn run(home: &Home, args: &[&str], exit: i32) -> String {
