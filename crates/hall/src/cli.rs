@@ -595,7 +595,7 @@ fn say(args: &Args<'_>, input: &mut impl Read, terminal: bool) -> Result<Command
 
 fn body(input: &mut impl Read, terminal: bool, head: &[&str]) -> Result<String, String> {
     if terminal {
-        return if text::cli_body_optional(head) {
+        return if text::body_optional(head) {
             Ok(String::new())
         } else {
             Err("Put the answer text on standard input. Use a pipe or a here-document.".into())

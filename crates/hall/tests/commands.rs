@@ -1,4 +1,6 @@
 mod support;
+#[path = "commands/terminal.rs"]
+mod terminal;
 
 use std::ffi::OsString;
 use std::io::{Seek, Write};
@@ -348,6 +350,17 @@ fn a_talk_runs_from_open_to_the_ruling() {
     assert!(run(&home, &["why", talk, "e1"], 0).contains("cache"));
     assert!(run(&home, &["watch", "--follow", talk], 0).contains(talk));
     assert!(run(&home, &["verify", talk], 0).contains("Checked 1 talk"));
+}
+
+#[test]
+fn stopping_an_absent_process_does_not_create_the_home() {
+    let home = Home::new();
+    let _stop = home.stop_on_drop();
+    assert_eq!(
+        run(&home, &["serve", "--stop"], 5),
+        "The hall is not open. There is nothing to stop.\n"
+    );
+    assert!(!home.path.exists());
 }
 
 #[test]

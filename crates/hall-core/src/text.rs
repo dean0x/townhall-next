@@ -334,8 +334,8 @@ pub enum AnswerInput<'a> {
 
 pub struct CheckedAnswer<'a>(AnswerInput<'a>);
 
-/// A pass or a ballot can be sent without reading from a terminal.
-pub fn cli_body_optional(head: &[&str]) -> bool {
+/// A pass or a pure score needs no text.
+pub fn body_optional(head: &[&str]) -> bool {
     matches!(
         parse_answer(head.iter().copied(), "", true),
         Ok(Answer::Pass | Answer::Score { .. })

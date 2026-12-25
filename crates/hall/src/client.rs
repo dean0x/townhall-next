@@ -57,10 +57,10 @@ fn run(
 ) -> Result<Response, Error> {
     let runtime = runtime()?;
     let Some(socket) = initial(home, request.call.may_start())? else {
-        let text = if request.call.is_read() {
-            "Nothing shown. Run hall serve."
-        } else {
-            "Nothing was saved. Run hall serve."
+        let text = match &request.call {
+            Command::ServeStop {} => "The hall is not open. There is nothing to stop.",
+            call if call.is_read() => "Nothing shown. Run hall serve.",
+            _ => "Nothing was saved. Run hall serve.",
         };
         return Ok(Response::text(5, text));
     };
