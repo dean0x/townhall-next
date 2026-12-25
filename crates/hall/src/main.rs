@@ -4,6 +4,8 @@ mod cli;
 mod client;
 mod door;
 mod host;
+#[cfg(test)]
+mod seat;
 mod serve;
 mod store;
 mod wire;
