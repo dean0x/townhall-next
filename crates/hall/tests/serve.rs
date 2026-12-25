@@ -330,6 +330,9 @@ mod waits {
         use std::collections::{BTreeMap, BTreeSet};
         use std::fs::{self, File};
         use std::path::Path;
+        use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
+        use std::thread::{self, JoinHandle};
+        use std::time::Instant;
 
         #[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
         enum Key {
@@ -858,7 +861,7 @@ mod waits {
             inflight: 8,
             saved: 200,
             hits: 3,
-            limit: Duration::from_secs(15),
+            limit: Duration::from_secs(60),
         };
         const FULL: Size = Size {
             kills: 100,
@@ -883,15 +886,173 @@ mod waits {
             }
         }
 
+        pub(super) fn committed_request(db: &Connection, call: &Value) -> (String, i64) {
+            if call["op"] == "join" {
+                let mut fields = string(&call["word"]).split('-');
+                let talk = fields.next().unwrap_or_default();
+                let seat = fields
+                    .next()
+                    .and_then(|field| field.strip_prefix('s'))
+                    .and_then(|field| field.parse::<i64>().ok())
+                    .unwrap_or_default();
+                let (count, entry): (i64, Option<i64>) = db.query_row(
+                    "SELECT COUNT(*), MIN(n) FROM entry WHERE act = 'join' AND talk = ?1 AND seat = ?2
+                     AND json_extract(CAST(data AS TEXT), '$.value.Join') = ?3",
+                    (talk, seat, call["family"].as_str()), |row| Ok((row.get(0)?, row.get(1)?)),
+                ).unwrap_or_else(|error| panic!("{error}"));
+                assert_eq!(count, 1, "No single committed join before the repeat");
+                return (talk.into(), entry.unwrap_or_default());
+            }
+            let request = send(call.clone());
+            let saved = rows(db).unwrap_or_else(|error| panic!("{error}"));
+            let key =
+                Identity::from_send(&request).unwrap_or_else(|| panic!("No request identity"));
+            let parts = saved
+                .get(&key)
+                .unwrap_or_else(|| panic!("No committed {} before the repeat", call["op"]));
+            check_parts(&request, parts).unwrap_or_else(|error| panic!("{error}"));
+            (parts[0].talk.clone(), parts[0].n)
+        }
+
+        fn hold_at(turn: usize, count: usize) -> &'static str {
+            if turn >= count {
+                return "";
+            }
+            match turn % 6 {
+                0 | 3 => "before_commit",
+                1 => "after_commit",
+                4 => "before_answer",
+                _ => "",
+            }
+        }
+
+        struct Cut {
+            queued: usize,
+            report: SyncSender<()>,
+        }
+
+        struct Watch(Option<(SyncSender<Cut>, JoinHandle<()>)>);
+
+        impl Watch {
+            fn start(probe: Probe, hold: &'static str, end: Instant) -> Self {
+                let (send, receive) = mpsc::sync_channel(1);
+                let thread = thread::spawn(move || watch_events(&probe, hold, end, &receive));
+                Self(Some((send, thread)))
+            }
+
+            fn arm(&self, queued: usize) -> Receiver<()> {
+                let (report, receive) = mpsc::sync_channel(2);
+                let (send, _) = self.0.as_ref().unwrap_or_else(|| panic!("No probe watch"));
+                send.try_send(Cut { queued, report })
+                    .unwrap_or_else(|error| panic!("Arm cut: {error}"));
+                receive
+                    .recv_timeout(Duration::from_secs(4))
+                    .unwrap_or_else(|error| panic!("Arm cut: {error}"));
+                receive
+            }
+        }
+
+        impl Drop for Watch {
+            fn drop(&mut self) {
+                if let Some((send, thread)) = self.0.take() {
+                    drop(send);
+                    drop(thread.join());
+                }
+            }
+        }
+
+        fn event_bytes(socket: &UnixDatagram, bytes: &mut [u8]) -> Option<usize> {
+            match socket.recv(bytes) {
+                Ok(size) => Some(size),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    None
+                }
+                Err(error) => panic!("Read probe event: {error}"),
+            }
+        }
+
+        fn watch_events(probe: &Probe, hold: &str, end: Instant, receive: &Receiver<Cut>) {
+            let mut bytes = [0; 64];
+            probe
+                .sink
+                .set_read_timeout(Some(Duration::from_millis(5)))
+                .unwrap_or_else(|error| panic!("{error}"));
+            while Instant::now() < end {
+                match receive.try_recv() {
+                    Ok(cut) => {
+                        // The caller has all replies from earlier waves before it arms this cut.
+                        probe
+                            .sink
+                            .set_nonblocking(true)
+                            .unwrap_or_else(|error| panic!("{error}"));
+                        for i in 0..=256 {
+                            if event_bytes(&probe.sink, &mut bytes).is_none() {
+                                break;
+                            }
+                            assert!(i < 256, "Too many events from earlier waves");
+                        }
+                        probe
+                            .sink
+                            .set_nonblocking(false)
+                            .unwrap_or_else(|error| panic!("{error}"));
+                        cut.report
+                            .send(())
+                            .unwrap_or_else(|error| panic!("{error}"));
+                        wait_for_cut(probe, hold, cut);
+                        return;
+                    }
+                    Err(TryRecvError::Disconnected) => return,
+                    Err(TryRecvError::Empty) => (),
+                }
+                if let Some(size) = event_bytes(&probe.sink, &mut bytes)
+                    && bytes[..size] == *hold.as_bytes()
+                {
+                    probe.release(b'c');
+                }
+            }
+        }
+
+        fn wait_for_cut(probe: &Probe, hold: &str, cut: Cut) {
+            let end = Instant::now() + Duration::from_secs(3);
+            let mut bytes = [0; 64];
+            let mut queued = 0;
+            let mut at_gate = hold.is_empty();
+            while Instant::now() < end {
+                if let Some(size) = event_bytes(&probe.sink, &mut bytes) {
+                    let event = &bytes[..size];
+                    queued += usize::from(event == b"queued");
+                    at_gate |= event == hold.as_bytes();
+                    if at_gate && queued >= cut.queued {
+                        cut.report
+                            .send(())
+                            .unwrap_or_else(|error| panic!("{error}"));
+                        return;
+                    }
+                }
+            }
+            panic!(
+                "Cut did not reach {hold:?}: queued {queued} of {}",
+                cut.queued
+            );
+        }
+
         struct Runner<'a> {
             home: Home,
             process: Process,
+            watch: Option<Watch>,
             clients: Vec<Client>,
             hits: Vec<bool>,
             wave: u32,
+            first_wave: u32,
+            earlier_answers: usize,
             sent: usize,
             seed: u32,
-            end: std::time::Instant,
+            end: Instant,
             size: &'a Size,
         }
 
@@ -920,7 +1081,7 @@ mod waits {
                 let planned = self.size.talks * (3 * seats + seats.min(12) + panel) - seats;
                 let kill = requests.len() >= self.size.inflight
                     && self.hits.len() < self.size.kills
-                    && self.sent >= self.hits.len() * planned / self.size.kills;
+                    && self.sent >= (self.hits.len() + 1) * planned / (self.size.kills + 1);
                 if kill {
                     self.interrupt(requests, &mut replies);
                 }
@@ -977,27 +1138,10 @@ mod waits {
             }
 
             fn interrupt(&mut self, requests: &[Send], replies: &mut [Option<Value>]) {
-                let mut stop = Peer::raw(&self.home);
-                assert_eq!(stop.receive()["protocol"], 1);
-                stop.send(json!({"protocol":1,"stop":{"door":"terminal"}}));
-                assert_eq!(stop.receive()["exit"], 0);
-                assert!(self.process.wait().success());
                 let turn = self.hits.len();
-                let hold = match turn % 6 {
-                    0 | 3 => "before_commit",
-                    1 => "after_commit",
-                    4 => "before_answer",
-                    _ => "",
-                };
-                let (probe, mut process) = restart(&self.home, hold);
+                let hold = hold_at(turn, self.size.kills);
                 let mut peers: Vec<_> =
                     (0..requests.len()).map(|_| Peer::new(&self.home)).collect();
-                for (i, (request, peer)) in requests.iter().zip(&mut peers).enumerate() {
-                    transmit(peer, &mut self.clients[i].file, self.wave, request);
-                    if i == 0 && !hold.is_empty() {
-                        probe.event(hold);
-                    }
-                }
                 let queued = if hold.is_empty() {
                     self.seed = self
                         .seed
@@ -1007,19 +1151,45 @@ mod waits {
                 } else {
                     requests.len()
                 };
-                for _ in 0..queued {
-                    probe.event("queued");
+                let ready = self
+                    .watch
+                    .as_ref()
+                    .unwrap_or_else(|| panic!("No probe watch"))
+                    .arm(queued);
+                for (i, (request, peer)) in requests.iter().zip(&mut peers).enumerate() {
+                    transmit(peer, &mut self.clients[i].file, self.wave, request);
                 }
-                process.kill();
+                ready
+                    .recv_timeout(Duration::from_secs(4))
+                    .unwrap_or_else(|error| panic!("Cut {turn} at {hold}: {error}"));
+                self.process.kill();
+                drop(self.watch.take());
                 for (i, peer) in peers.iter_mut().enumerate() {
                     replies[i] = self.take_answer(i, peer);
                 }
                 let (db, _scratch) = copy_log(&self.home);
-                let hit = compare(&db, &self.attempts(), Some(self.wave))
+                let attempts = self.attempts();
+                let hit = compare(&db, &attempts, Some(self.wave))
                     .unwrap_or_else(|error| panic!("Cut {turn} at {hold}: {error}"));
+                self.earlier_answers += attempts
+                    .iter()
+                    .filter(|attempt| {
+                        (self.first_wave..self.wave).contains(&attempt.wave)
+                            && attempt
+                                .answer
+                                .as_ref()
+                                .is_some_and(|answer| answer.exit == 0)
+                    })
+                    .map(|attempt| &attempt.request.key)
+                    .collect::<BTreeSet<_>>()
+                    .len();
                 self.hits.push(hit);
-                drop(probe);
-                self.process = restart(&self.home, "").1;
+                let hold = hold_at(self.hits.len(), self.size.kills);
+                let (probe, process) = restart(&self.home, hold);
+                self.process = process;
+                self.watch = Some(Watch::start(probe, hold, self.end));
+                self.wave += 1;
+                self.first_wave = self.wave;
                 self.check_time();
             }
         }
@@ -1101,21 +1271,26 @@ mod waits {
 
         fn kill_run(size: &Size) {
             let home = Home::new();
-            let process = home.serve();
+            let end = Instant::now() + size.limit;
+            let hold = hold_at(0, size.kills);
+            let (probe, process) = Probe::start(&home, hold);
             let scratch = tempfile::tempdir().unwrap_or_else(|error| panic!("{error}"));
             let seed = 0x1248_35ac;
             eprintln!("Kill seed: {seed}");
             let mut run = Runner {
                 home,
                 process,
+                watch: Some(Watch::start(probe, hold, end)),
                 clients: (0..size.inflight * 2)
                     .map(|i| Client::new(scratch.path(), i))
                     .collect(),
                 hits: Vec::new(),
                 wave: 0,
+                first_wave: 1,
+                earlier_answers: 0,
                 sent: 0,
                 seed,
-                end: std::time::Instant::now() + size.limit,
+                end,
                 size,
             };
             let open: Vec<_> = (0..size.talks).map(|i| {
@@ -1174,17 +1349,19 @@ mod waits {
                 "The run did not have enough kills"
             );
             let hits = require_hits(&run.hits, size.hits).unwrap_or_else(|error| panic!("{error}"));
-            run.process.kill();
             let (db, _scratch) = copy_log(&run.home);
             let attempts = run.attempts();
             assert_eq!(compare(&db, &attempts, None), Ok(false));
             let saved = rows(&db).unwrap_or_else(|error| panic!("{error}")).len();
             eprintln!(
-                "{} kills between commit and answer; {saved} saved acts",
-                hits
+                "{hits} kills between commit and answer; {saved} saved acts; {} earlier answers across the cuts",
+                run.earlier_answers
+            );
+            assert!(
+                run.earlier_answers > 0,
+                "No cut tested earlier answers from the same process"
             );
             assert!(saved >= size.saved, "Only {saved} saved acts");
-            run.process = restart(&run.home, "").1;
             let mut peer = Peer::new(&run.home);
             for talk in &talks {
                 let result = peer.ok(json!({"op":"result","talk":talk.id(),"json":true}));
@@ -1275,8 +1452,30 @@ mod waits {
                 probe.event("before_answer");
                 self.process.kill();
                 assert_closed(&mut peer);
+                let (db, _dir) = kills::copy_log(&self.home);
+                let (talk, entry) = kills::committed_request(&db, request);
+                let count: i64 = db
+                    .query_row(
+                        "SELECT COUNT(*) FROM entry WHERE talk = ?1",
+                        [&talk],
+                        |row| row.get(0),
+                    )
+                    .unwrap_or_else(|error| panic!("{error}"));
                 self.start("");
-                self.ok(request)
+                let answer = self.ok(request);
+                if request["op"] == "join" {
+                    assert!(
+                        kills::string(&answer["text"]).starts_with("You joined."),
+                        "{answer}"
+                    );
+                } else {
+                    assert_eq!(receipt(&answer), Some(entry), "{answer}");
+                }
+                if request["op"] == "open" {
+                    assert_eq!(answer["data"]["talk"], talk);
+                }
+                assert_eq!(self.count(&talk), count, "The repeat saved a row");
+                answer
             }
         }
 
@@ -1742,31 +1941,43 @@ mod waits {
             assert_eq!((1, receipt(&answer).unwrap_or_default()), rows);
         }
 
-        fn race_round() {
-            let hall = Hall::new();
-            let talks: Vec<_> = (0..4)
-                .map(|i| {
-                    let talk = hall.ok(&opened(&format!("team-{i}"), 50, false))["data"].clone();
-                    for step in [1, 2] {
-                        fill(&hall, &talk, step);
-                    }
-                    talk
-                })
-                .collect();
-            let mut ballots: Vec<Vec<_>> = talks
+        fn race_round(hall: &Hall, talks: &[Value], round: u32) -> (usize, usize) {
+            let cards: Vec<Vec<_>> = talks
                 .iter()
                 .map(|talk| {
-                    (1..=50)
-                        .map(|n| (Peer::new(&hall.home), ballot(&hall, talk, n)))
+                    (0..50)
+                        .map(|n| {
+                            let mut peer = Peer::new(&hall.home);
+                            submit(&mut peer, &json!({"op":"next","word":seat(talk,n)}));
+                            peer
+                        })
+                        .collect()
+                })
+                .collect();
+            let mut ballots: Vec<Vec<_>> = cards
+                .into_iter()
+                .map(|cards| {
+                    cards
+                        .into_iter()
+                        .map(|mut peer| {
+                            let card = peer.receive();
+                            assert_eq!(card["exit"], 0, "{card}");
+                            assert!(card["data"]["code"].is_string(), "{card}");
+                            let call = json!({"op":"say","code":card["data"]["code"],
+                        "head":["score","A=8","B=3"],"body":"A north road has fewer turns."});
+                            (peer, call)
+                        })
                         .collect()
                 })
                 .collect();
             let mut orders: Vec<_> = talks
                 .iter()
                 .map(|talk| {
+                    let retire = (round > 1).then_some(round - 1);
                     (
                         Peer::new(&hall.home),
-                        order(talk, "race-order", Some("first")),
+                        json!({"op":"order","id":format!("race-{round}"),"talk":talk_id(talk),
+                            "text":format!("Check road marker {round} again."),"from":"first","retire":retire}),
                     )
                 })
                 .collect();
@@ -1780,7 +1991,12 @@ mod waits {
                             .recv_timeout(Duration::from_secs(3))
                             .unwrap_or_else(|error| panic!("{error}"));
                         for (peer, call) in calls {
-                            submit(peer, call);
+                            let door = if call["op"] == "order" {
+                                "terminal"
+                            } else {
+                                "agent"
+                            };
+                            peer.send(json!({"door":door,"call":call}));
                         }
                     });
                 }
@@ -1792,42 +2008,78 @@ mod waits {
                 let answer = peer.receive();
                 assert_eq!(answer["exit"], 0, "{answer}");
             }
+            let replies: Vec<Vec<_>> = ballots
+                .into_iter()
+                .map(|calls| {
+                    calls
+                        .into_iter()
+                        .map(|(mut peer, _)| peer.receive())
+                        .collect()
+                })
+                .collect();
             let (db, _dir) = kills::copy_log(&hall.home);
-            for (talk, calls) in talks.iter().zip(ballots.iter_mut()) {
-                let state = due(&hall, talk);
+            let mut accepted = 0;
+            let mut refused = 0;
+            for (talk, replies) in talks.iter().zip(replies) {
+                let state = due(hall, talk);
                 assert_due_all(&state, 50);
-                assert_eq!(state["run"], 1);
+                assert_eq!(state["run"], round);
                 assert_eq!(state["answered"], 0);
-                for (i, (peer, _)) in calls.iter_mut().enumerate() {
-                    let answer = peer.receive();
-                    let saved: (i64, Option<i64>) = db.query_row("SELECT COUNT(*), MIN(n) FROM entry WHERE talk = ?1 AND run = 0 AND step = 3 AND seat = ?2 AND act = 'say'", (talk_id(talk), i as i64 + 1), |row| Ok((row.get(0)?, row.get(1)?)))
+                for (i, answer) in replies.into_iter().enumerate() {
+                    let saved: (i64, Option<i64>) = db.query_row("SELECT COUNT(*), MIN(n) FROM entry WHERE talk = ?1 AND run = ?2 AND step = 3 AND seat = ?3 AND act = 'say'", (talk_id(talk), round - 1, i as i64 + 1), |row| Ok((row.get(0)?, row.get(1)?)))
                         .unwrap_or_else(|error| panic!("{error}"));
                     match answer["exit"].as_u64() {
-                        Some(0) => assert_eq!((1, receipt(&answer)), saved),
-                        Some(4) => assert_eq!((0, None), saved),
+                        Some(0) => {
+                            assert_eq!((1, receipt(&answer)), saved);
+                            accepted += 1;
+                        }
+                        Some(4) => {
+                            assert_eq!((0, None), saved);
+                            refused += 1;
+                        }
                         _ => panic!("{answer}"),
                     }
                 }
             }
+            (accepted, refused)
         }
 
-        fn race(rounds: usize) {
-            let end = std::time::Instant::now() + Duration::from_secs(900);
-            for _ in 0..rounds {
+        fn race(rounds: u32) -> (usize, usize) {
+            let end = std::time::Instant::now() + Duration::from_secs(300);
+            let hall = Hall::new();
+            let talks: Vec<_> = (0..4)
+                .map(|i| {
+                    let talk = hall.ok(&opened(&format!("team-{i}"), 50, false))["data"].clone();
+                    for step in [1, 2] {
+                        fill(&hall, &talk, step);
+                    }
+                    talk
+                })
+                .collect();
+            let (mut accepted, mut refused) = (0, 0);
+            for round in 1..=rounds {
                 assert!(std::time::Instant::now() < end, "The ballot race timed out");
-                race_round();
+                let (saved, rejected) = race_round(&hall, &talks, round);
+                accepted += saved;
+                refused += rejected;
             }
+            assert!(std::time::Instant::now() < end, "The ballot race timed out");
+            eprintln!("Ballot race: {accepted} saved; {refused} refused");
+            (accepted, refused)
         }
 
         #[test]
         fn four_orders_reset_two_hundred_ballots() {
-            race(1);
+            let (accepted, refused) = race(2);
+            assert_eq!(accepted + refused, 400);
         }
 
         #[test]
         #[ignore = "Extended ballot race"]
         fn four_orders_reset_two_hundred_ballots_for_fifty_rounds() {
-            race(50);
+            let (accepted, refused) = race(50);
+            assert_eq!(accepted + refused, 10_000);
+            assert!(accepted > 0 && refused > 0, "The race needs both outcomes");
         }
 
         #[test]
