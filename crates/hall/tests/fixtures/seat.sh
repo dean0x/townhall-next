@@ -6,6 +6,8 @@ set -u
 stub=$HOME/stub
 name=${0##*/}
 if [ "$#" = 1 ] && [ "$1" = --version ]; then
+  # With the file once, only the first call gives a version.
+  if [ -e "$stub/once" ]; then cat "$stub/version" && rm "$stub/version"; exit; fi
   # A work folder can select its own version, as with a version manager.
   if [ -e codex.version ]; then cat codex.version; else cat "$stub/version"; fi
   exit

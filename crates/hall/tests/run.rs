@@ -148,6 +148,13 @@ impl Play {
     fn pid(&self, n: usize, file: &str) -> Pid {
         Pid::from_raw(self.started(n, file).trim().parse().unwrap()).unwrap()
     }
+
+    /// Open a file of the talk in the home, as `-s1.lock`.
+    fn file(&self, end: &str) -> fs::File {
+        let path = self.home.path.join(format!("{}{end}", self.talk));
+        let mut options = fs::File::options();
+        options.read(true).write(true).open(path).unwrap()
+    }
 }
 
 impl Drop for Play {
@@ -226,6 +233,15 @@ fn is_reaped(pid: Pid) -> bool {
 
 fn is_gone(pid: Pid) -> bool {
     wait_until(|| test_kill_process(pid).is_err())
+}
+
+/// Look at the lock of a seat, and give it back at once.
+fn is_free(lock: &fs::File) -> bool {
+    let free = lock.try_lock().is_ok();
+    if free {
+        lock.unlock().unwrap();
+    }
+    free
 }
 
 fn exit(out: &Output, exit: i32) -> &str {
@@ -1462,30 +1478,15 @@ fn a_seat_that_voted_gets_no_second_agent_from_a_runner_with_an_old_look() {
     for seat in ["s1", "s3"] {
         first.says(&format!("{seat} claude opus: Try 1 of 3 failed."));
     }
-    let open = |name: &str| {
-        let path = play.home.path.join(format!("{}{name}", play.talk));
-        fs::File::options()
-            .read(true)
-            .write(true)
-            .open(path)
-            .unwrap()
-    };
-    let seat = open("-s1.lock");
-    let is_free = || {
-        let free = seat.try_lock().is_ok();
-        if free {
-            seat.unlock().unwrap();
-        }
-        free
-    };
-    assert!(wait_until(is_free));
-    let count = open(".starts");
+    let seat = play.file("-s1.lock");
+    assert!(wait_until(|| is_free(&seat)));
+    let count = play.file(".starts");
     count.lock().unwrap();
 
     // The second runner reads that all seats owe a vote. It takes the lock of s1 first and then
     // waits for the number of starts.
     let second = play.start(&args);
-    assert!(wait_until(|| !is_free()), "{}", second.text());
+    assert!(wait_until(|| !is_free(&seat)), "{}", second.text());
     play.go();
     let saved = wait_until(|| first.text().matches("s2 claude opus: Saved as e").count() == 3);
     assert!(saved, "{}", first.text());
@@ -1619,6 +1620,48 @@ web: done\napp: none\nagent: none\nnetwork: none",
     }
     // Both checks count for the cap, and no call for a version does.
     assert!(shown.contains("\nStarts: 4 of 36.\n"), "{shown}");
+}
+
+#[test]
+fn the_other_seats_answer_before_a_codex_with_no_version_ends_the_runner() {
+    let play = Play::new(3);
+    play.mode("s1", "hold");
+    fs::write(play.stub("once"), "").unwrap();
+    let args = ["--claude", "opus=1", "--codex", "default=1"];
+    let runner = play.start(&[&args[..], &["--retries", "1"]].concat());
+    runner.says("s2 codex default: This seat has no try left in this step.");
+    let lock = play.file("-s2.lock");
+    assert!(wait_until(|| is_free(&lock)), "{}", runner.text());
+    play.go();
+    let (code, shown) = runner.end();
+    assert_eq!(code, Some(1), "{shown}");
+    for n in 1..=2 {
+        let line = format!(
+            "s2 codex default: Try {n} of 2 failed. The check of this Codex could not run. The program ended with exit 1 and no full answer. Its last error line: "
+        );
+        assert_eq!(shown.matches(&line).count(), 1, "{shown}");
+    }
+    let saved = shown.find("s1 claude opus: Saved as e");
+    assert!(saved.is_some_and(|saved| saved < shown.find("\nNo agent of codex").unwrap()));
+    assert!(shown.contains("\nNo agent of codex could work: s2.\n"));
+    assert!(!shown.contains("Or add --no-codex"), "{shown}");
+    // A call for a version is no start.
+    assert!(shown.contains("\nStarts: 1 of 36.\n"), "{shown}");
+}
+
+#[test]
+fn a_test_start_with_a_fault_during_the_run_is_a_failed_try() {
+    let play = Play::new(3);
+    play.mode("s1", "update\ncodex-cli 0.179.0");
+    play.mode("check", "fail\nYour login ended.");
+    let args = ["--codex", "default=2", "--width", "1", "--retries", "0"];
+    let (code, shown) = play.start(&args).end();
+    assert_eq!(code, Some(1), "{shown}");
+    assert!(shown.contains("s1 codex default: Saved as e"), "{shown}");
+    let line = "\ns2 codex default: Try 1 of 1 failed. The check of Codex 0.179.0 could not run. The program ended with exit 3 and no full answer. Its last error line: Your login ended.\n";
+    assert!(shown.contains(line), "{shown}");
+    assert!(shown.contains("\nNo agent of codex could work: s2.\n"));
+    assert!(shown.contains("\nStarts: 2 of 36.\n"), "{shown}");
 }
 
 #[test]

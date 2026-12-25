@@ -25,6 +25,7 @@ use crate::client;
 use crate::host::{self, Error, Home};
 use crate::seat::{self, Failure, Form, Halt, Launch, Program, Report, Tool};
 use crate::wire::{At, Command, Request, Response, Source};
+use check::Unchecked;
 use files::{Count, Words, Work, seat_lock, words};
 
 const ROUND: Duration = Duration::from_secs(1);
@@ -475,8 +476,18 @@ impl Runner<'_> {
             Response::text(5, "The hall could not watch for a stop. No agent started.")
         })?;
         self.show_plan();
-        if !self.check_codex()? {
-            return Err(self.at_cap());
+        match self.check_codex() {
+            Ok(true) => (),
+            Ok(false) => return Err(self.at_cap()),
+            Err(Unchecked::End(end)) => return Err(end),
+            Err(Unchecked::Fault(reason)) => {
+                return Err(Response::text(
+                    1,
+                    format!(
+                        "{reason}\nRepair the program, then run the same command again. Or add --no-codex to it."
+                    ),
+                ));
+            }
         }
         self.join()?;
         for _ in 0..ROUNDS {
@@ -822,8 +833,17 @@ If too few other seats answered, hall silent ends the talk."
             return Ok(true);
         };
         let program = self.models[self.seats[i].model].tool.program;
-        if program == Program::Codex && !self.check_codex()? {
-            return Ok(false);
+        if program == Program::Codex {
+            match self.check_codex() {
+                Ok(true) => (),
+                Ok(false) => return Ok(false),
+                Err(Unchecked::End(end)) => return Err(end),
+                // Other seats can have agents that work, so only this seat loses a try.
+                Err(Unchecked::Fault(reason)) => {
+                    self.fail(i, &reason, Cause::Program);
+                    return Ok(true);
+                }
+            }
         }
         // The card comes after the lock, so it shows what an earlier agent of the seat did. It also
         // comes after the check, because that can take minutes of the step.

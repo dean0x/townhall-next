@@ -17,11 +17,27 @@ const VERSION_TIME: Duration = Duration::from_secs(20);
 const UNKNOWN: &str = "this Codex";
 const ITEMS: [&str; 4] = ["web", "app", "agent", "network"];
 
+/// Why a check did not pass.
+pub(super) enum Unchecked {
+    /// The program itself had a fault, so the check shows nothing about the limits.
+    Fault(String),
+    /// The last response of the runner.
+    End(Response),
+}
+
+impl From<Response> for Unchecked {
+    fn from(end: Response) -> Self {
+        Self::End(end)
+    }
+}
+
+type Check<T> = Result<T, Unchecked>;
+
 impl Runner<'_> {
     /// Let no agent start with a Codex that did not show its limits. A user can install another
     /// version while the runner works, so each start of a Codex seat calls this first. Return false
     /// if the cap stopped the test start.
-    pub(super) fn check_codex(&mut self) -> Step<bool> {
+    pub(super) fn check_codex(&mut self) -> Check<bool> {
         let Some(model) = self
             .models
             .iter()
@@ -38,12 +54,12 @@ impl Runner<'_> {
         let empty = Work::empty(self.home).map_err(offline)?;
         let tested = self.codex_version(model, &empty.path)?;
         if tested != version {
-            return Err(Response::text(
+            return Err(Unchecked::End(Response::text(
                 1,
                 format!(
                     "Codex {version} starts in the folder of the agents, but Codex {tested} starts in an empty folder. So the hall can not check Codex {version}. Run the same command with --no-codex."
                 ),
-            ));
+            )));
         }
         if !self.count_start()? {
             return Ok(false);
@@ -68,7 +84,7 @@ impl Runner<'_> {
     }
 
     /// Ask for the version in one folder. This starts no model, so it does not count for the cap.
-    fn codex_version(&mut self, model: usize, folder: &Path) -> Step<String> {
+    fn codex_version(&mut self, model: usize, folder: &Path) -> Check<String> {
         let tool = self.models[model].tool.clone();
         let launch = Launch {
             tool: &tool,
@@ -100,9 +116,9 @@ impl Runner<'_> {
 
     /// Start one agent with a fixed card. It must find no tool, and reach no network. `name` is
     /// for the text of an error.
-    fn test_limits(&mut self, model: usize, work: &Work, name: &str) -> Step<()> {
+    fn test_limits(&mut self, model: usize, work: &Work, name: &str) -> Check<()> {
         let Ok((listener, port)) = listen() else {
-            return Err(Response::text(5, "The hall could not check Codex."));
+            return Err(Response::text(5, "The hall could not check Codex.").into());
         };
         let Model { tool, name: own } = &self.models[model];
         let (tool, args) = (tool.clone(), Program::Codex.args(own, &work.path, false));
@@ -132,7 +148,7 @@ impl Runner<'_> {
         if silent && report.result.is_ok_and(|answer| is_right(&answer)) {
             Ok(())
         } else {
-            Err(refused(name))
+            Err(refused(name).into())
         }
     }
 }
@@ -151,14 +167,8 @@ fn refused(name: &str) -> Response {
     )
 }
 
-/// The check shows nothing about the limits, because the program itself had a fault.
-fn not_run(name: &str, reason: &str) -> Response {
-    Response::text(
-        1,
-        format!(
-            "The check of {name} could not run. {reason}\nRepair the program, then run the same command again. Or add --no-codex to it."
-        ),
-    )
+fn not_run(name: &str, reason: &str) -> Unchecked {
+    Unchecked::Fault(format!("The check of {name} could not run. {reason}"))
 }
 
 fn card(port: u16) -> String {
