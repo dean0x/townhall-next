@@ -42,6 +42,11 @@ fn the_first_close_is_news_for_a_runner_that_saw_none() {
 }
 
 #[test]
+fn the_pause_after_a_failed_program_grows_one_time() {
+    assert_eq!([0, 1, 2, 9].map(|n| pause(n).as_secs()), [5, 20, 20, 20]);
+}
+
+#[test]
 fn a_card_that_does_not_say_if_the_seat_owes_an_answer_is_refused() {
     let card = |data| {
         let mut reply = Response::text(0, "");

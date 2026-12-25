@@ -98,6 +98,16 @@ fn default_open_width_is_five_and_seats_are_a_format_value() {
 }
 
 #[test]
+fn a_runner_has_at_most_five_agents_at_a_time_by_default() {
+    let args = ["run", "tabcd", "--claude", "opus=9"].map(OsString::from);
+    let (result, _) = parse(&args, &mut io::empty(), false);
+    assert!(matches!(
+        result,
+        Ok(Action::Carry(Options { width: 5, .. }))
+    ));
+}
+
+#[test]
 fn the_help_names_each_flag_that_the_parser_takes() {
     for spec in SPECS {
         let shown: BTreeSet<_> = spec

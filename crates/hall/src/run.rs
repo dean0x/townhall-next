@@ -480,7 +480,7 @@ impl Runner<'_> {
             Ok(true) => (),
             Ok(false) => return Err(self.at_cap()),
             Err(Unchecked::End(end)) => return Err(end),
-            Err(Unchecked::Fault(reason)) => {
+            Err(Unchecked::Fault(reason) | Unchecked::Hang(reason)) => {
                 return Err(Response::text(
                     1,
                     format!(
@@ -784,6 +784,7 @@ If too few other seats answered, hall silent ends the talk."
             .filter(|&(_, i)| i < self.seats.len())
             .collect();
         order.sort_unstable();
+        let mut hang = None;
         for (_, i) in order {
             let running = self.seats.iter().filter(|seat| seat.running.is_some());
             if running.count() >= self.width {
@@ -795,7 +796,7 @@ If too few other seats answered, hall silent ends the talk."
                 continue;
             }
             self.go_on()?;
-            if !self.start(i)? {
+            if !self.start(i, &mut hang)? {
                 return Ok(false);
             }
         }
@@ -825,8 +826,10 @@ If too few other seats answered, hall silent ends the talk."
         Ok(lock)
     }
 
-    /// Start the agent of one seat, if the seat is free and has something to do.
-    fn start(&mut self, i: usize) -> Step<bool> {
+    /// Start the agent of one seat, if the seat is free and has something to do. `hang` is the
+    /// reason of a Codex that hung in this round. The answers of other seats wait during a hang, so
+    /// one hang counts for each Codex seat of the round.
+    fn start(&mut self, i: usize, hang: &mut Option<String>) -> Step<bool> {
         let name = &self.seats[i].name;
         let text = format!("An agent of the earlier runner still works on {name}.");
         let Some(lock) = self.lock(i, Some(text))? else {
@@ -834,13 +837,22 @@ If too few other seats answered, hall silent ends the talk."
         };
         let program = self.models[self.seats[i].model].tool.program;
         if program == Program::Codex {
-            match self.check_codex() {
+            let checked = match hang.take() {
+                Some(reason) => Err(Unchecked::Hang(reason)),
+                None => self.check_codex(),
+            };
+            match checked {
                 Ok(true) => (),
                 Ok(false) => return Ok(false),
                 Err(Unchecked::End(end)) => return Err(end),
                 // Other seats can have agents that work, so only this seat loses a try.
                 Err(Unchecked::Fault(reason)) => {
                     self.fail(i, &reason, Cause::Program);
+                    return Ok(true);
+                }
+                Err(Unchecked::Hang(reason)) => {
+                    self.fail(i, &reason, Cause::Program);
+                    *hang = Some(reason);
                     return Ok(true);
                 }
             }

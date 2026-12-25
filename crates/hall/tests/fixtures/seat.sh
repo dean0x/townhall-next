@@ -5,13 +5,6 @@
 set -u
 stub=$HOME/stub
 name=${0##*/}
-if [ "$#" = 1 ] && [ "$1" = --version ]; then
-  # With the file once, only the first call gives a version.
-  if [ -e "$stub/once" ]; then cat "$stub/version" && rm "$stub/version"; exit; fi
-  # A work folder can select its own version, as with a version manager.
-  if [ -e codex.version ]; then cat codex.version; else cat "$stub/version"; fi
-  exit
-fi
 
 # Take the next free number for a name. The shell itself makes the claim file and fails when the
 # file exists, so two agents never share a number.
@@ -23,6 +16,32 @@ claim() {
   done
   mkdir "$stub/$1-$n" || exit 90
 }
+
+wait_for() {
+  i=0
+  until [ -e "$stub/$1" ]; do
+    i=$((i + 1))
+    [ "$i" -le 400 ] || exit 91
+    sleep 0.05
+  done
+}
+
+if [ "$#" = 1 ] && [ "$1" = --version ]; then
+  # The file slow has the number of calls that do not wait.
+  if [ -e "$stub/slow" ]; then
+    read -r quick <"$stub/slow"
+    claim version
+    if [ "$n" -gt "$quick" ]; then
+      : >"$stub/version-$n/ready"
+      wait_for version-go
+    fi
+  fi
+  # With the file once, only the first call gives a version.
+  if [ -e "$stub/once" ]; then cat "$stub/version" && rm "$stub/version"; exit; fi
+  # A work folder can select its own version, as with a version manager.
+  if [ -e codex.version ]; then cat codex.version; else cat "$stub/version"; fi
+  exit
+fi
 
 claim start
 here=$stub/start-$n
@@ -73,15 +92,6 @@ right() {
   fi
 }
 
-wait_for() {
-  i=0
-  until [ -e "$stub/$1" ]; do
-    i=$((i + 1))
-    [ "$i" -le 400 ] || exit 91
-    sleep 0.05
-  done
-}
-
 hold() {
   : >"$here/ready"
   wait_for go
@@ -106,6 +116,13 @@ case $mode in
     sleep 30 >/dev/null </dev/null &
     echo $! >"$here/child"
     give 'A wrong form.'
+    ;;
+  open)
+    # This child leaves the group and keeps only the answer output.
+    set -m
+    sleep 30 2>/dev/null </dev/null &
+    echo $! >"$here/child"
+    right
     ;;
   late) hold; give "$rest" ;;
   update) printf '%s\n' "$rest" >"$stub/version"; right ;;

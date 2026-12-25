@@ -7,13 +7,13 @@ use std::time::Duration;
 
 use super::files::Work;
 use super::{Model, NO_START, Runner, Step, fault, offline};
-use crate::seat::{Form, Launch, Program};
+use crate::seat::{Failure, Form, Launch, Program};
 use crate::wire::Response;
 
 const PASSED: &[&str] = &["0.178.0"];
 const FILE: &str = "codex.versions";
 const FILE_CAP: u64 = 64 * 1024;
-const VERSION_TIME: Duration = Duration::from_secs(20);
+const VERSION_TIME: Duration = Duration::from_secs(5);
 const UNKNOWN: &str = "this Codex";
 const ITEMS: [&str; 4] = ["web", "app", "agent", "network"];
 
@@ -21,6 +21,8 @@ const ITEMS: [&str; 4] = ["web", "app", "agent", "network"];
 pub(super) enum Unchecked {
     /// The program itself had a fault, so the check shows nothing about the limits.
     Fault(String),
+    /// The program did not give its version in time.
+    Hang(String),
     /// The last response of the runner.
     End(Response),
 }
@@ -98,7 +100,12 @@ impl Runner<'_> {
             return Err(not_run(UNKNOWN, NO_START));
         };
         if let Some((_, reason)) = fault(&report) {
-            return Err(not_run(UNKNOWN, &reason));
+            let why = if matches!(report.result, Err(Failure::Time)) {
+                Unchecked::Hang
+            } else {
+                Unchecked::Fault
+            };
+            return Err(why(could_not_run(UNKNOWN, &reason)));
         }
         let text = report.result.unwrap_or_default();
         text.trim()
@@ -168,7 +175,11 @@ fn refused(name: &str) -> Response {
 }
 
 fn not_run(name: &str, reason: &str) -> Unchecked {
-    Unchecked::Fault(format!("The check of {name} could not run. {reason}"))
+    Unchecked::Fault(could_not_run(name, reason))
+}
+
+fn could_not_run(name: &str, reason: &str) -> String {
+    format!("The check of {name} could not run. {reason}")
 }
 
 fn card(port: u16) -> String {

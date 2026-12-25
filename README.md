@@ -34,9 +34,12 @@ hall run t4kc --claude opus=2 --codex default=1 --dir ./notes
 - If no agent of a program could work, for example because of a login, a limit or the network, the runner saves no `silent` for its seats. It ends, and the talk stays open. Repair the program, then run the same command again.
 - `--starts` is the cap for the talk, over all runs. `--no-codex` gives the seats of Codex to the models of Claude Code.
 - The hall ends a Codex agent when it reports a tool that the hall does not know, but Codex does not report each tool that it runs inside its own tool `exec`.
-- A Codex version that is new to the hall gets one test start first. The hall reads the version before each start of a Codex seat. If this check can not run, the seat loses one try.
+- A Codex version that is new to the hall gets one test start first. The hall reads the version before each start of a Codex seat. If this check can not run, the seat loses one try. If Codex does not give its version in 5 seconds, each Codex seat that is ready to start loses one try.
 
 ## Known limits
+- `hall silent` can end the talk, if too few other seats answered in the step.
+- A program that has no network and reports no error before its time limit looks like a slow model, so the runner still saves `silent` for its seat.
+- If Codex changes during its own test start, the hall saves the version from before the change, and one agent can start with the new version before its check.
 - A Codex agent can read each file of your user, also the store of the hall. Its text goes to OpenAI and later to the other agents.
 - A program of your user can use much memory of the process with many open connections.
 - A wrong word inside a text does not count as a wrong try.

@@ -36,6 +36,11 @@ struct Play {
 
 impl Play {
     fn new(seats: u16) -> Self {
+        Self::open(seats, &[])
+    }
+
+    /// Open the talk with more arguments, as `--ruling`.
+    fn open(seats: u16, more: &[&str]) -> Self {
         let home = Home::new();
         let server = home.serve();
         let dir = fs::canonicalize(home.path.parent().unwrap()).unwrap();
@@ -46,7 +51,7 @@ impl Play {
             symlink(SEAT, dir.join("bin").join(name)).unwrap();
         }
         let seats = seats.to_string();
-        let opened = home.run(&[
+        let args = [
             "open",
             "decision",
             QUESTION,
@@ -57,7 +62,8 @@ impl Play {
             "--option",
             "On the hook.",
             "--json",
-        ]);
+        ];
+        let opened = home.run(&[&args[..], more].concat());
         let opened: Value = serde_json::from_slice(&opened.stdout).unwrap();
         let data = &opened["data"];
         let string = |value: &Value| value.as_str().unwrap().to_owned();
@@ -517,6 +523,15 @@ fn a_wrong_folder_model_or_program_starts_nothing() {
     ] {
         let out = play.run(&["--claude", "opus=1", "--dir", &folder]);
         assert!(exit(&out, 2).contains(reason), "{folder}");
+    }
+    for folder in ["state", "state/inner", "link", "link/inner"] {
+        let mut command = play.command(&["--claude", "opus=1"]);
+        command.env("TMPDIR", path(folder));
+        assert_eq!(
+            exit(&support::output(&mut command), 5),
+            "The temporary folder lies in the home of the hall. Set TMPDIR to another folder.\n",
+            "{folder}"
+        );
     }
     for model in [
         "-m=1", "--help=1", "a b=1", "a\nb=1", "$(id)=1", "=1", "opus=0", "opus",
@@ -1774,6 +1789,122 @@ fn a_test_start_with_a_fault_during_the_run_is_a_failed_try() {
     assert!(shown.contains(line), "{shown}");
     assert!(shown.contains("\nNo agent of codex could work: s2.\n"));
     assert!(shown.contains("\nStarts: 2 of 36.\n"), "{shown}");
+}
+
+#[test]
+fn a_codex_that_hangs_before_the_first_start_ends_the_runner() {
+    let play = Play::new(3);
+    fs::write(play.stub("slow"), "0\n").unwrap();
+    let out = play.run(&["--claude", "opus=1", "--codex", "default=1"]);
+    assert_eq!(
+        exit(&out, 1),
+        format!(
+            "The check of this Codex could not run. It reached its time limit after 5 s.\n{REPAIR}"
+        )
+    );
+    assert_eq!(play.starts(), 0);
+}
+
+#[test]
+fn one_hang_of_codex_counts_for_each_codex_seat_of_the_round() {
+    let play = Play::new(3);
+    play.mode("s1", "hold");
+    fs::write(play.stub("slow"), "1\n").unwrap();
+    let args = ["--claude", "opus=1", "--codex", "default=2"];
+    let runner = play.start(&[&args[..], &["--retries", "1"]].concat());
+    for n in [1, 2] {
+        runner.says(&format!("s3 codex default: Try {n} of 2 failed."));
+    }
+    play.go();
+    let (code, shown) = runner.end();
+    assert_eq!(code, Some(1), "{shown}");
+    for (seat, n) in [(2, 1), (3, 1), (2, 2), (3, 2)] {
+        let line = format!(
+            "s{seat} codex default: Try {n} of 2 failed. The check of this Codex could not run. It reached its time limit after 5 s.\n"
+        );
+        assert_eq!(shown.matches(&line).count(), 1, "{shown}");
+    }
+    // One call at the begin, and one for each round of tries.
+    let calls = |n| play.stub(&format!("version-{n}.claim")).exists();
+    assert!(calls(3) && !calls(4), "{shown}");
+    // The hang did not take the answer of another seat.
+    assert!(shown.contains("s1 claude opus: Saved as e"), "{shown}");
+    assert!(shown.contains("\nNo agent of codex could work: s2, s3.\n"));
+    assert!(shown.contains("\nStarts: 1 of 36.\n"), "{shown}");
+}
+
+#[test]
+fn a_talk_that_waits_for_a_ruling_ends_the_runner() {
+    let play = Play::open(3, &["--ruling"]);
+    let args = ["--claude", "opus=3"];
+    let waits = format!("{0} waits for a ruling. Run hall result {0}.\n", play.talk);
+    let first = play.start(&args);
+    first.says(&waits);
+    let (code, shown) = first.end();
+    assert_eq!(code, Some(0), "{shown}");
+    let starts = play.starts();
+    assert!(starts > 0);
+    // A second runner shows no plan and starts nothing.
+    assert_eq!(exit(&play.run(&args), 0), waits);
+    assert_eq!(play.starts(), starts);
+}
+
+#[test]
+fn an_answer_after_the_end_of_its_step_does_not_end_the_runner() {
+    let play = Play::new(3);
+    play.mode("s1.1", "hold");
+    fs::write(play.stub("slow"), "1\n").unwrap();
+    // With two agents at a time, s3 starts after s2 is saved. Its call for the version holds the
+    // runner, so the runner can not see that the step closed.
+    let args = ["--claude", "opus=2", "--codex", "default=1", "--width", "2"];
+    let runner = play.start(&args);
+    let holds = wait_until(|| play.stub("version-2/ready").exists());
+    assert!(holds, "{}", runner.text());
+    for seat in ["s1", "s3"] {
+        let out = play
+            .home
+            .run(&["silent", &play.talk, seat, "--lead", &play.lead]);
+        exit(&out, 0);
+    }
+    let late = (1..=2)
+        .find(|n| play.started(*n, "seat") == "s1\n")
+        .unwrap();
+    let pid = play.pid(late, "pid");
+    play.go();
+    assert!(is_gone(pid));
+    fs::write(play.stub("version-go"), "").unwrap();
+    let (code, shown) = runner.end();
+    assert_eq!(code, Some(0), "{shown}");
+    let line = "s1 claude opus: The step closed before this answer. It does not count.\n";
+    assert_eq!(shown.matches(line).count(), 1, "{shown}");
+    let ended = format!("{0} ended. Run hall result {0}.\n", play.talk);
+    assert!(shown.contains(&ended), "{shown}");
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_failed_program_gets_a_pause_before_its_next_start() {
+    let play = Play::new(3);
+    play.mode("s1", "fail");
+    let mut command = play.command(&["--claude", "opus=1"]);
+    command.env("HALL_TEST_PAUSE_MS", "600000");
+    let runner = Runner::new(&mut command, &play.dir);
+    runner.says("s1 claude opus: Try 1 of 3 failed. ");
+    // The runner looks each second.
+    std::thread::sleep(Duration::from_millis(2500));
+    assert_eq!(play.starts(), 1, "{}", runner.text());
+    runner.stop();
+}
+
+#[test]
+fn a_child_that_keeps_the_answer_output_open_does_not_lose_the_answer() {
+    let play = Play::new(3);
+    play.mode("s1.1", "open");
+    let runner = play.start(&["--claude", "opus=1", "--retries", "0"]);
+    runner.says("s1 claude opus: Saved as e");
+    let child = play.pid(1, "child");
+    assert!(test_kill_process(child).is_ok());
+    runner.stop();
 }
 
 #[test]
