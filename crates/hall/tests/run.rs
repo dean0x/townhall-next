@@ -6,6 +6,8 @@ mod support;
 use std::collections::BTreeSet;
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
+#[cfg(debug_assertions)]
+use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::Duration;
@@ -994,25 +996,53 @@ fn a_launcher_that_closes_its_files_does_not_free_the_seat() {
     }
 }
 
+#[cfg(debug_assertions)]
 #[test]
-fn no_second_agent_starts_before_the_answer_of_the_first_is_saved() {
-    let play = Play::new(3);
-    play.mode("all", "hold");
-    let args = ["--claude", "opus=1"];
-    let first = play.start(&args);
-    play.ready(1);
-    let second = play.start(&args);
-    second.says("An agent of the earlier runner still works on s1.");
-    // The agent ends, but its runner can not send the answer yet.
-    first.signal(Signal::STOP);
-    play.go();
-    // The second runner asks each second.
-    std::thread::sleep(Duration::from_millis(2200));
-    assert_eq!(play.starts(), 1);
-    first.signal(Signal::CONT);
-    first.says("s1 claude opus: Saved as e");
-    first.stop();
-    second.stop();
+fn a_seat_stays_locked_until_the_answer_of_its_agent_is_saved() {
+    let mut play = Play::new(3);
+    // This process asks the test before each commit, and waits 3 s for the sign.
+    play.server.kill();
+    let events = play.dir.join("events.sock");
+    let sink = UnixDatagram::bind(&events).unwrap();
+    sink.set_read_timeout(Some(support::WAIT)).unwrap();
+    let mut process = play.home.command(&["serve", "--detached"]);
+    process
+        .stdin(Stdio::null())
+        .env("HALL_TEST_EVENTS", &events)
+        .env("HALL_TEST_HOLD", "before_commit");
+    play.server = Process(process.spawn().unwrap());
+    assert!(play.home.wait_for_answer());
+
+    // The runner shows this error item after the thread that watched the agent gave its report,
+    // and before it sends the answer.
+    let note = r#"{"type":"item.completed","item":{"type":"error","message":"Slow network."}}"#;
+    play.mode("s1", &format!("before\n{note}"));
+    let runner = play.start(&["--codex", "default=1"]);
+    let gate = play.home.path.join(".test-writer");
+    let release = || sink.send_to(b"c", &gate).unwrap();
+    let mut held = false;
+    for _ in 0..64 {
+        let mut event = [0; 64];
+        let size = sink.recv(&mut event).unwrap();
+        if &event[..size] != b"before_commit" {
+            continue;
+        }
+        held = runner.text().contains("Codex reported: Slow network.");
+        if held {
+            break;
+        }
+        release();
+    }
+    assert!(held, "{}", runner.text());
+    // The agent and its thread are gone, so only the runner itself can have the lock.
+    assert!(is_reaped(play.pid(1, "pid")));
+    let lock = play.file("-s1.lock");
+    assert!(!is_free(&lock), "The seat is free before the commit.");
+    assert!(!runner.text().contains("Saved as"), "{}", runner.text());
+    release();
+    runner.says("s1 codex default: Saved as e");
+    assert!(wait_until(|| is_free(&lock)));
+    runner.stop();
     assert_eq!(play.starts(), 1);
 }
 
