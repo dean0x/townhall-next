@@ -161,3 +161,51 @@ pub(crate) fn deal(
     }
     cards
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{EntryNo, Fact, SeatId, common};
+
+    fn entry(n: u64) -> EntryNo {
+        let Some(id) = EntryNo::new(n) else {
+            panic!("Invalid entry number")
+        };
+        id
+    }
+
+    #[test]
+    fn common_facts_follow_supporter_marks_then_total_marks_then_lot() {
+        let (Some(member), Some(other)) = (SeatId::new(1), SeatId::new(2)) else {
+            panic!("Invalid seat")
+        };
+        let ordered: Vec<_> = (1..=11).map(entry).collect();
+        let stats = [
+            (0, [0, 0, 0]),
+            (0, [0, 0, 0]),
+            (0, [0, 0, 0]),
+            (99, [33, 33, 33]),
+            (4, [4, 0, 0]),
+            (3, [3, 0, 0]),
+            (4, [0, 4, 0]),
+            (4, [0, 0, 4]),
+            (12, [0, 0, 0]),
+            (8, [0, 0, 0]),
+            (8, [0, 0, 0]),
+        ];
+        let facts: Vec<_> = ordered
+            .iter()
+            .zip(stats)
+            .map(|(&id, (marks, by_top))| Fact {
+                id,
+                author: if id == entry(4) { member } else { other },
+                joined: id,
+                marks,
+                by_top,
+            })
+            .collect();
+        assert_eq!(
+            common(&facts, &ordered, &[member]),
+            [1, 2, 5, 7, 8, 9, 10].map(entry)
+        );
+    }
+}

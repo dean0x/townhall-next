@@ -9,11 +9,11 @@ use hall_core::text::AnswerInput;
 pub const KEY: [u8; 32] = [7; 32];
 
 pub fn seat(n: u16) -> SeatId {
-    SeatId::new(n).unwrap()
+    SeatId::new(n).unwrap_or_else(|| panic!("Invalid seat number {n}"))
 }
 
 pub fn rid(text: &str) -> RequestId {
-    RequestId::new(text.into()).unwrap()
+    RequestId::new(text.into()).unwrap_or_else(|| panic!("Invalid request ID"))
 }
 
 pub fn replay(talk: &Talk) -> Talk {
@@ -25,7 +25,8 @@ pub fn replay(talk: &Talk) -> Talk {
             hash: row.body.as_ref().map(|_| [1; 32]),
             sum: [2; 32],
         };
-        hall_core::talk::apply(&mut state, entry, row.body.clone()).unwrap();
+        hall_core::talk::apply(&mut state, entry, row.body.clone())
+            .unwrap_or_else(|err| panic!("Replay failed at {}: {err}", row.n));
     }
     assert!(talk == &state, "Replay differs from the live talk");
     state
@@ -42,8 +43,8 @@ impl Play {
     pub fn open(seats: u16, ruling: bool, seed: u16) -> Self {
         let mut play = Self {
             talk: Talk::new(
-                TalkId::parse("t9m1").unwrap(),
-                Format::builtin("decision").unwrap(),
+                TalkId::parse("t9m1").unwrap_or_else(|| panic!("Invalid talk ID")),
+                Format::builtin("decision").unwrap_or_else(|err| panic!("Invalid format: {err:?}")),
             ),
             wall: 21,
             seed: [0; 32],
@@ -75,9 +76,11 @@ impl Play {
             key: &KEY,
             seed: &self.seed,
         };
-        let decision = decide(&self.talk, input, &env).unwrap();
+        let decision =
+            decide(&self.talk, input, &env).unwrap_or_else(|err| panic!("Decision failed: {err}"));
         for row in decision.drafts {
-            row.apply(&mut self.talk).unwrap();
+            row.apply(&mut self.talk)
+                .unwrap_or_else(|err| panic!("Draft failed: {err}"));
         }
         decision.reply
     }
@@ -85,9 +88,8 @@ impl Play {
     pub fn code(&self, n: u16) -> String {
         self.talk
             .card(MAIN, seat(n), &KEY, false)
-            .unwrap()
-            .code
-            .unwrap()
+            .and_then(|card| card.code)
+            .unwrap_or_else(|| panic!("No act code for seat {n}"))
     }
 
     pub fn say(&mut self, code: &str, answer: &str) -> Reply {
@@ -106,8 +108,12 @@ impl Play {
     }
 
     pub fn show(&mut self, n: u16, ids: Vec<EntryNo>) {
+        let (place, _) = self
+            .talk
+            .current(MAIN)
+            .unwrap_or_else(|| panic!("No current step"));
         let reply = self.send(Input::Shown {
-            place: self.talk.current(MAIN).unwrap().0,
+            place,
             order: self.talk.newest_order(),
             seat: seat(n),
             shown: Shown {
@@ -122,7 +128,11 @@ impl Play {
     }
 
     pub fn pass_due(&mut self) {
-        for s in self.talk.due(MAIN).unwrap().seats {
+        let due = self
+            .talk
+            .due(MAIN)
+            .unwrap_or_else(|| panic!("No current step"));
+        for s in due.seats {
             self.cast(s.get(), "pass");
         }
     }

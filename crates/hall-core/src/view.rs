@@ -859,7 +859,11 @@ impl View<'_> {
     }
 
     fn facts(&self, blocks: &mut Vec<Block>, card: &Card<'_>) -> Result<(), ViewError> {
-        let selected: BTreeSet<_> = card.facts.iter().copied().collect();
+        let roster = self.talk.roster().ok_or(ViewError::Row)?;
+        let exclude_author = match self.viewer {
+            Viewer::Seat(seat) if roster.seats.len() > 12 => Some(seat),
+            _ => None,
+        };
         let priority: BTreeSet<_> = card
             .plan
             .facts
@@ -895,7 +899,11 @@ impl View<'_> {
                 let mut block = Block::entry(title, entry)?;
                 if let Some(group) = groups.iter().find(|group| group.contains(&id)) {
                     block.ids.extend(group.iter().copied().filter(|&other| {
-                        other != id && selected.contains(&other) && self.entry(other).is_some()
+                        other != id
+                            && self.entry(other).is_some_and(|entry| {
+                                entry.kind() == "fact"
+                                    && exclude_author.is_none_or(|seat| entry.seat() != Some(seat))
+                            })
                     }));
                     if block.ids.len() > 1 {
                         writeln!(

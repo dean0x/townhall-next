@@ -1613,7 +1613,12 @@ fn make_deal(
             .filter_map(|&id| ballot(talk, id))
         {
             let position = count::preference(ballot).and_then(|o| top.iter().position(|&v| v == o));
-            for fact in facts.iter_mut().filter(|f| ballot.because.contains(&f.id)) {
+            let heads: BTreeSet<_> = facts
+                .iter()
+                .filter(|fact| ballot.because.contains(&fact.id))
+                .map(|fact| fact.joined)
+                .collect();
+            for fact in facts.iter_mut().filter(|fact| heads.contains(&fact.joined)) {
                 fact.marks += 1;
                 if let Some(i) = position {
                     fact.by_top[i] += 1;
@@ -1921,5 +1926,25 @@ fn facts_not_shown(talk: &Talk, id: TrackId) -> usize {
         .flatten()
         .copied()
         .collect();
-    facts.difference(&shown).count()
+    let mut unseen: BTreeSet<_> = facts.difference(&shown).copied().collect();
+    let mut missed = 0;
+    for group in track
+        .laps
+        .values()
+        .filter_map(|lap| talk.closed(lap))
+        .flat_map(|close| &close.joined)
+    {
+        let before = unseen.len();
+        for id in group {
+            unseen.remove(id);
+        }
+        if unseen.len() < before
+            && !group
+                .iter()
+                .any(|id| facts.contains(id) && shown.contains(id))
+        {
+            missed += 1;
+        }
+    }
+    missed + unseen.len()
 }
