@@ -194,6 +194,7 @@ fn join_script(c: char) -> Option<u8> {
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
+    iter::Peekable,
 };
 
 use crate::entry::{Author, EntryNo};
@@ -239,16 +240,10 @@ impl<'a> Text<'a> {
     }
 
     pub fn check_limit(self, max: usize) -> Result<(), AnswerError> {
-        let mut left = max;
-        for (n, line) in self.0.split('\n').enumerate() {
-            let new_line = usize::from(n != 0);
-            left = left.checked_sub(new_line).ok_or(AnswerError::TooLong)?;
-            if line.chars().take(left.saturating_add(1)).count() > left {
-                return Err(AnswerError::TooLong);
-            }
-            left = left
-                .checked_sub(escape(line).chars().count())
-                .ok_or(AnswerError::TooLong)?;
+        let lines = self.0.split('\n').map(|line| escape(line).chars().count());
+        let size = lines.sum::<usize>() + self.0.matches('\n').count();
+        if size > max {
+            return Err(AnswerError::TooLong { size, max });
         }
         Ok(())
     }
@@ -387,17 +382,17 @@ impl<'a> CheckedAnswer<'a> {
             AnswerInput::Cli { head, body } => {
                 let mut left = MAX_BYTES
                     .checked_sub(body.len())
-                    .ok_or(AnswerError::TooLong)?;
+                    .ok_or(AnswerError::TooBig)?;
                 for arg in head {
                     left = left
                         .checked_sub(arg.len().saturating_add(1))
-                        .ok_or(AnswerError::TooLong)?;
+                        .ok_or(AnswerError::TooBig)?;
                 }
                 parse_answer(head.iter().copied(), body, true)
             }
             AnswerInput::Relay(source) => {
                 if source.len() > MAX_BYTES {
-                    return Err(AnswerError::TooLong);
+                    return Err(AnswerError::TooBig);
                 }
                 let (head, body) = first_line(source);
                 parse_answer(head.split_ascii_whitespace(), body, false)
@@ -406,13 +401,15 @@ impl<'a> CheckedAnswer<'a> {
     }
 }
 
-fn opening<'a>(mut tokens: impl Iterator<Item = &'a str>) -> (&'a str, Rest) {
+fn opening<'a>(tokens: impl Iterator<Item = &'a str>) -> (&'a str, Rest) {
+    let mut tokens = tokens.peekable();
     let word = tokens.next().unwrap_or_default();
     let mut rest = Rest::Nothing;
     while let Some(token) = tokens.next() {
         if token.starts_with("--") {
-            // A space cut this list. The parser names its flag.
-            if tokens.next().is_some_and(|value| value.ends_with(',')) {
+            let value = flag_value(token, &mut tokens);
+            // This list is not whole. The parser names its flag.
+            if value.ends_with(',') {
                 break;
             }
         } else if token.contains('=') {
@@ -426,6 +423,22 @@ fn opening<'a>(mut tokens: impl Iterator<Item = &'a str>) -> (&'a str, Rest) {
     (word, rest)
 }
 
+/// Read the value of a flag. A list of facts can have spaces around its commas.
+fn flag_value<'a>(flag: &str, tokens: &mut Peekable<impl Iterator<Item = &'a str>>) -> String {
+    let mut value = tokens.next().unwrap_or_default().to_owned();
+    if flag == "--because" {
+        while let Some(more) = tokens.next_if(|next| goes_on(&value, next)) {
+            value.push_str(more);
+        }
+    }
+    value
+}
+
+/// Whether the next word belongs to this list of facts.
+pub fn goes_on(list: &str, next: &str) -> bool {
+    !next.starts_with("--") && (list.ends_with(',') || next.starts_with(','))
+}
+
 #[derive(Default)]
 struct Head<'a> {
     to: Option<Target>,
@@ -433,14 +446,15 @@ struct Head<'a> {
     words: Vec<&'a str>,
 }
 
-fn read_head<'a>(mut tokens: impl Iterator<Item = &'a str>) -> Result<Head<'a>, AnswerError> {
+fn read_head<'a>(tokens: impl Iterator<Item = &'a str>) -> Result<Head<'a>, AnswerError> {
+    let mut tokens = tokens.peekable();
     let mut head = Head::default();
     while let Some(token) = tokens.next() {
         if template_token(token) {
             return Err(AnswerError::Template);
         }
         if token.starts_with("--") {
-            set_flag(&mut head, token, tokens.next().unwrap_or_default())?;
+            set_flag(&mut head, token, &flag_value(token, &mut tokens))?;
         } else {
             head.words.push(token);
         }
@@ -728,7 +742,12 @@ pub enum AnswerError {
     Template,
     Form(Fault),
     TooManyLines,
-    TooLong,
+    /// The size counts the escaped form, because the hall shows that form.
+    TooLong {
+        size: usize,
+        max: usize,
+    },
+    TooBig,
 }
 
 impl From<Fault> for AnswerError {
@@ -752,8 +771,12 @@ impl fmt::Display for AnswerError {
             Self::TooManyLines => {
                 f.write_str("Use at most 8 lines for each text. Send the answer again.")
             }
-            Self::TooLong => {
-                f.write_str("This text is too long after escapes. Shorten it and send it again.")
+            Self::TooLong { size, max } => write!(
+                f,
+                "This text counts as {size} characters. The limit is {max}. Shorten it and send it again."
+            ),
+            Self::TooBig => {
+                f.write_str("This answer is much too long. Shorten it and send it again.")
             }
         }
     }

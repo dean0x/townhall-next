@@ -148,7 +148,9 @@ fn a_refused_vote_names_its_wrong_part() {
             ("score A=8 B=3 North is level.", SAME_LINE),
             ("score A=8 B=3 --to A\nNorth is level.", TO),
             ("score A=8 B=3 --because e99\nNorth is level.", BECAUSE),
-            ("score A=8 B=3 --because e4, e5\nNorth is level.", BECAUSE),
+            ("score A=8 B=3 --because e4,\nNorth is level.", BECAUSE),
+            ("score A=8 B=3 --because e4, North\nIt is level.", BECAUSE),
+            ("score A=8 B=3 --because e4 e5\nNorth is level.", SAME_LINE),
             (
                 "score A=8 B=3 --because e4,e5,e6,e7\nNorth is level.",
                 "The part --because has too many facts. Name at most 3.",
@@ -265,7 +267,7 @@ fn a_refusal_without_a_wrong_form_has_no_line_to_copy() {
     let long = format!("score A=8 B=3\n{}", "n".repeat(301));
     assert_eq!(
         relay(&mut play, 1, &long),
-        "This text is too long after escapes. Shorten it and send it again."
+        "This text counts as 301 characters. The limit is 300. Shorten it and send it again."
     );
     let reply = play.say("t9m1-s1-x", "pass");
     let out = render(

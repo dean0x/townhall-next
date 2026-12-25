@@ -41,9 +41,11 @@ enum Flag {
     Switch,
     Value,
     Repeat,
+    /// One value that can have spaces around its commas.
+    List,
 }
 
-use Flag::{Repeat, Switch, Value};
+use Flag::{List, Repeat, Switch, Value};
 
 struct Spec {
     name: Name,
@@ -95,7 +97,7 @@ const SPECS: &[Spec] = &[
         Name::Say,
         "say",
         "<act-code> <kind> [A=5 B=8] [--to <id>] [--because <id,id>]",
-        &[("--to", Value), ("--because", Value)],
+        &[("--to", Value), ("--because", List)],
     ),
     Spec::new(
         Name::Open,
@@ -337,9 +339,10 @@ struct Args<'a> {
 
 fn fields<'a>(
     spec: &Spec,
-    mut words: impl Iterator<Item = Option<&'a str>>,
+    words: impl Iterator<Item = Option<&'a str>>,
     json: &mut bool,
 ) -> Result<Args<'a>, Response> {
+    let mut words = words.peekable();
     let mut args = Args::default();
     let mut flags = true;
     while let Some(word) = words.next() {
@@ -374,13 +377,22 @@ fn fields<'a>(
         }
         let value = match kind {
             Switch => "",
-            Value | Repeat => words
+            Value | Repeat | List => words
                 .next()
                 .flatten()
                 .filter(|arg| *arg != "--")
                 .ok_or_else(|| spec.wrong(&format!("Give a UTF-8 value for {word}.")))?,
         };
         found.push(value);
+        if matches!(kind, List) {
+            let mut last = value;
+            while let Some(more) =
+                words.next_if(|word| word.is_some_and(|word| text::goes_on(last, word)))
+            {
+                last = more.unwrap_or_default();
+                found.push(last);
+            }
+        }
     }
     Ok(args)
 }
@@ -659,8 +671,9 @@ fn say(args: &Args<'_>, input: &mut impl Read, terminal: bool) -> Result<Command
         return Err("Put answer flags before --.".into());
     }
     for flag in ["--to", "--because"] {
-        if let Some(value) = args.value(flag) {
-            head.extend([flag, value]);
+        if args.has(flag) {
+            head.push(flag);
+            head.extend(args.values(flag));
         }
     }
     let body = body(input, terminal, &head)?;

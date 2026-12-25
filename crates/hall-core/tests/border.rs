@@ -33,7 +33,10 @@ fn hostile_text_cannot_start_a_command_or_remove_a_mark() {
 #[test]
 fn text_limits_count_the_escaped_form_and_at_most_eight_lines() {
     assert!(Text::parse("a\t界", 7).is_ok());
-    assert_eq!(Text::parse("a\t界", 6), Err(AnswerError::TooLong));
+    assert_eq!(
+        Text::parse("a\t界", 6),
+        Err(AnswerError::TooLong { size: 7, max: 6 })
+    );
     assert_eq!(
         Text::parse("a\nb\nc\nd\ne\nf\ng\nh\ni", 100),
         Err(AnswerError::TooManyLines)
@@ -49,6 +52,14 @@ fn both_doors_accept_the_same_score_and_pass() {
             "Good source.\n"
         )
     );
+    let exact = relay("answer --because e4,e5,e6 --to e9\nGood source.");
+    assert!(exact.is_ok());
+    for list in ["e4, e5, e6", "e4 ,e5 , e6"] {
+        let line = format!("answer --because {list} --to e9");
+        assert_eq!(relay(&format!("{line}\nGood source.")), exact);
+        let head: Vec<_> = line.split(' ').collect();
+        assert_eq!(cli(&head, "Good source."), exact);
+    }
     assert!(matches!(
         relay("score A=8 B=3\nGood source."),
         Ok(Answer::Score { .. })
@@ -288,7 +299,7 @@ fn ballot_form_does_not_depend_on_the_kind_name() {
 #[test]
 fn the_size_limit_does_not_override_a_secret_refusal() {
     let big = "x".repeat(1024 * 1024 + 1);
-    assert_eq!(relay(&big), Err(AnswerError::TooLong));
+    assert_eq!(relay(&big), Err(AnswerError::TooBig));
     let private_marker = ["-----BEGIN ", "PRIVATE KEY-----"].concat();
     let input = format!("{big}\n{private_marker}");
     assert!(matches!(relay(&input), Err(AnswerError::Secret(_))));

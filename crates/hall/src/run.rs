@@ -1032,7 +1032,7 @@ If too few other seats answered, hall silent ends the talk."
                 if let Ok(answer) = &report.result {
                     self.keep(i, answer);
                 }
-                self.refuse(i, AnswerError::TooLong.to_string());
+                self.refuse(i, AnswerError::TooBig.to_string());
             }
             Err(Failure::Event(kind)) => {
                 self.seats[i].barred = true;

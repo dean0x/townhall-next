@@ -45,6 +45,18 @@ fn text_answers_refuse_terminal_input_without_reading() {
 }
 
 #[test]
+fn a_list_of_facts_can_have_spaces_after_its_commas() {
+    let line = "say code score --because e4, e5 , e6 A=8 B=3";
+    let args: Vec<_> = line.split(' ').map(OsString::from).collect();
+    let (result, _) = parse(&args, &mut io::empty(), false);
+    let Ok(Action::Send(Command::Say { head, .. })) = result else {
+        panic!("The command is refused.");
+    };
+    let right = ["score", "A=8", "B=3", "--because", "e4,", "e5", ",", "e6"];
+    assert_eq!(head, right);
+}
+
+#[test]
 fn a_pipe_is_read_for_a_score_but_not_for_a_pass() {
     let mut input = Cursor::new(b"This option costs less.");
     assert_eq!(body(&mut input, false, &["pass"]).as_deref(), Ok(""));
