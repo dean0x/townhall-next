@@ -28,6 +28,7 @@ echo $$ >"$here/pid"
 printf '%s\n' "$name" "$@" >"$here/args"
 env | sed 's/=.*//' | sort >"$here/env"
 pwd -P >"$here/folder"
+ulimit -S -n >"$here/files"
 cat >"$here/card"
 seat=$(sed -n 's/^You are seat \(s[0-9]*\).*/\1/p' "$here/card" | head -n 1)
 seat=${seat:-check}

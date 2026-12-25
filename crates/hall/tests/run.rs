@@ -10,7 +10,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::Duration;
 
-use rustix::process::{Pid, Signal, getpgid, kill_process, kill_process_group, test_kill_process};
+use rustix::process::{
+    Pid, Resource, Signal, getpgid, getrlimit, kill_process, kill_process_group, test_kill_process,
+};
 use serde_json::{Value, json};
 use support::{Home, Process, text, wait_until};
 
@@ -18,6 +20,7 @@ const QUESTION: &str = "Where is the key? --model evil $(touch marker) `id`";
 const SEAT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/seat.sh");
 
 const LAUNCHER: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/launcher.sh");
+const FEW_FILES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/few-files.sh");
 
 /// One open talk, a process and a folder with the stand-ins.
 struct Play {
@@ -1616,4 +1619,24 @@ web: done\napp: none\nagent: none\nnetwork: none",
     }
     // Both checks count for the cap, and no call for a version does.
     assert!(shown.contains("\nStarts: 4 of 36.\n"), "{shown}");
+}
+
+#[test]
+fn a_runner_with_a_small_limit_of_open_files_raises_it() {
+    let play = Play::new(3);
+    let hall = play.command(&["--claude", "opus=3"]);
+    let mut command = Command::new(FEW_FILES);
+    command
+        .env_clear()
+        .envs(
+            hall.get_envs()
+                .filter_map(|(name, value)| Some((name, value?))),
+        )
+        .arg(hall.get_program())
+        .args(hall.get_args());
+    let out = support::output(&mut command);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    // An agent gets the limit of its runner.
+    let hard = getrlimit(Resource::Nofile).maximum.unwrap_or(u64::MAX);
+    assert_eq!(play.started(1, "files").trim(), hard.min(8192).to_string());
 }

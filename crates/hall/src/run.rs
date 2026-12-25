@@ -22,7 +22,7 @@ use tokio::signal::unix::{SignalKind, signal};
 
 use crate::cli::label;
 use crate::client;
-use crate::host::{Error, Home};
+use crate::host::{self, Error, Home};
 use crate::seat::{self, Failure, Form, Halt, Launch, Program, Report, Tool};
 use crate::wire::{At, Command, Request, Response, Source};
 use files::{Count, Words, Work, seat_lock, words};
@@ -314,6 +314,12 @@ fn prepare<'a>(
     options: Options,
     show: &'a mut dyn FnMut(&str),
 ) -> Step<Runner<'a>> {
+    host::raise_file_limit().map_err(|_| {
+        Response::text(
+            5,
+            "The hall could not raise its limit of open files. No agent started.",
+        )
+    })?;
     let talk = options.talk;
     let call = Command::Run {
         talk: talk.clone(),

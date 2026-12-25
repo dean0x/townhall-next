@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use hall_core::entry::{SeatId, TalkId};
 use hall_core::talk::MAIN;
-use rustix::process::{Resource, getrlimit, setrlimit, setsid};
+use rustix::process::setsid;
 use tokio::io::{AsyncWrite, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::runtime::Builder;
@@ -30,7 +30,6 @@ use requests::{Dispatch, Refused};
 const CONNECTIONS: usize = 4096;
 const RESERVED: usize = 32;
 const BAD_WORDS: usize = 5;
-const FILES: u64 = 8192;
 const FIRST_LINE: Duration = Duration::from_secs(3);
 const IDLE: Duration = Duration::from_secs(15);
 const NEXT_WAIT: Duration = Duration::from_secs(100);
@@ -73,9 +72,7 @@ pub fn run(home: &Home) -> Result<(), Error> {
 fn run_locked(home: &Home, lock: &host::Lock, log: &mut File) -> Result<(), Error> {
     setsid().map_err(start_error)?;
     std::env::set_current_dir("/").map_err(start_error)?;
-    let mut files = getrlimit(Resource::Nofile);
-    files.current = Some(file_target(files.maximum));
-    setrlimit(Resource::Nofile, files).map_err(start_error)?;
+    host::raise_file_limit().map_err(start_error)?;
     let socket = home.bind(lock)?;
     let runtime = Builder::new_multi_thread()
         .worker_threads(2)
@@ -640,10 +637,6 @@ fn note(log: &mut File, text: &str) {
     drop(writeln!(log, "{text}"));
 }
 
-fn file_target(hard: Option<u64>) -> u64 {
-    hard.map_or(FILES, |maximum| maximum.min(FILES))
-}
-
 fn peer_slots() -> Arc<Semaphore> {
     #[cfg(debug_assertions)]
     if probe::enabled("reserve_one") {
@@ -748,12 +741,5 @@ mod tests {
         assert!(admit(&slots).is_none());
         drop(permits);
         assert!(admit(&slots).is_some());
-    }
-
-    #[test]
-    fn the_file_limit_respects_the_hard_limit() {
-        for (hard, wanted) in [(Some(8191), 8191), (Some(8193), 8192), (None, 8192)] {
-            assert_eq!(file_target(hard), wanted);
-        }
     }
 }

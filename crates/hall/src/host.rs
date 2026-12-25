@@ -16,13 +16,15 @@ use std::time::{Duration, Instant};
 use hall_core::text::escape;
 use rustix::fs::{Mode, OFlags};
 use rustix::io::Errno;
-use rustix::process::{geteuid, umask};
+use rustix::process::{Resource, geteuid, getrlimit, setrlimit, umask};
 use thiserror::Error;
 
 const DIR_MODE: u32 = 0o700;
 const FILE_MODE: u32 = 0o600;
 const SOCKET: &str = "hall.sock";
 const LOG: &str = "serve.log";
+
+const FILES: u64 = 8192;
 
 const START_TIME: Duration = Duration::from_secs(10);
 const START_STEP: Duration = Duration::from_millis(25);
@@ -353,6 +355,22 @@ pub fn keep_new_files_private() {
     umask(Mode::from_bits_truncate(0o177));
 }
 
+/// A plain terminal on a Mac permits only 256 open files. That is too few for many clients, and
+/// for a runner with many agents. A program that starts after this gets the same limit.
+pub fn raise_file_limit() -> io::Result<()> {
+    let mut files = getrlimit(Resource::Nofile);
+    let target = file_target(files.maximum);
+    if files.current.is_some_and(|now| now < target) {
+        files.current = Some(target);
+        setrlimit(Resource::Nofile, files)?;
+    }
+    Ok(())
+}
+
+fn file_target(hard: Option<u64>) -> u64 {
+    hard.map_or(FILES, |maximum| maximum.min(FILES))
+}
+
 fn not_private(path: &Path, what: &'static str, mode: u32) -> Error {
     Error::NotPrivate {
         path: path.to_path_buf(),
@@ -518,6 +536,13 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let home = Home::new(&temp.path().join("state"), geteuid().as_raw()).unwrap();
         (temp, home)
+    }
+
+    #[test]
+    fn the_file_limit_respects_the_hard_limit() {
+        for (hard, wanted) in [(Some(8191), 8191), (Some(8193), 8192), (None, 8192)] {
+            assert_eq!(file_target(hard), wanted);
+        }
     }
 
     #[cfg(target_os = "macos")]
