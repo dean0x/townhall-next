@@ -291,3 +291,55 @@ fn a_file_of_the_wrong_expected_owner_is_refused_before_any_write() {
         fs::remove_file(path).unwrap();
     }
 }
+
+#[test]
+fn a_later_shown_row_keeps_a_talk_ended() {
+    let (_root, home) = home();
+    let mut store = Store::open(&home, owner()).unwrap();
+    let id = sample(&mut store.db, "tended", "open");
+    let mut saved = store.replay(&id).unwrap().unwrap();
+    let env = Env {
+        at: 123_457,
+        since_last: Duration::ZERO,
+        key: &saved.key,
+        seed: &[42; 32],
+    };
+    let stop = engine::decide(
+        &saved.talk,
+        Input::Stop(engine::Stop {
+            id: RequestId::new("stop".into()).unwrap(),
+            track: MAIN,
+            actor: engine::Control::Terminal,
+            reason: None,
+        }),
+        &env,
+    )
+    .unwrap();
+    let mut sum = follow(&store.db, &id).unwrap();
+    for row in &stop.drafts {
+        sum = append(&store.db, row, &sum).unwrap();
+        row.apply(&mut saved.talk).unwrap();
+    }
+    assert!(store.replay(&id).unwrap().unwrap().ended);
+    let (place, _) = saved.talk.current(MAIN).unwrap();
+    let show = engine::decide(
+        &saved.talk,
+        Input::Shown {
+            place,
+            order: 0,
+            seat: SeatId::new(1).unwrap(),
+            shown: talk::Shown {
+                page: 1,
+                ids: Vec::new(),
+                act_card: false,
+                version: RULES,
+            },
+            door: Door::Cli,
+        },
+        &env,
+    )
+    .unwrap();
+    assert_eq!(show.drafts.len(), 1);
+    append(&store.db, &show.drafts[0], &sum).unwrap();
+    assert!(store.replay(&id).unwrap().unwrap().ended);
+}
