@@ -99,6 +99,75 @@ fn concurrent_starts(home: &Home) {
     assert_eq!(home.server_pid(), Some(pid));
 }
 
+#[cfg(debug_assertions)]
+#[test]
+fn a_start_retries_after_an_older_process_ends_its_drain() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::{UnixDatagram, UnixStream};
+    use std::time::Duration;
+
+    let home = Home::new();
+    let _stop = home.stop_on_drop();
+    let mut old = home.serve();
+    let peer = || {
+        let peer = UnixStream::connect(home.path.join("hall.sock"))
+            .unwrap_or_else(|error| panic!("{error}"));
+        peer.set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap_or_else(|error| panic!("{error}"));
+        peer.set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap_or_else(|error| panic!("{error}"));
+        let mut peer = BufReader::new(peer);
+        let mut greeting = String::new();
+        assert!(
+            peer.read_line(&mut greeting)
+                .unwrap_or_else(|error| panic!("{error}"))
+                > 0
+        );
+        peer
+    };
+    let held = peer();
+    let mut stop = peer();
+    writeln!(
+        stop.get_mut(),
+        r#"{{"protocol":1,"stop":{{"door":"terminal"}}}}"#
+    )
+    .unwrap_or_else(|error| panic!("{error}"));
+    let mut reply = String::new();
+    stop.read_line(&mut reply)
+        .unwrap_or_else(|error| panic!("{error}"));
+    let reply: serde_json::Value =
+        serde_json::from_str(&reply).unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(reply["exit"], 0);
+
+    let event_path = home.path.with_file_name("starts.sock");
+    let events = UnixDatagram::bind(&event_path).unwrap_or_else(|error| panic!("{error}"));
+    events
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap_or_else(|error| panic!("{error}"));
+    let mut start = Process(
+        home.command(&["serve"])
+            .env("HALL_TEST_START_EVENTS", &event_path)
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap_or_else(|error| panic!("{error}")),
+    );
+    let mut event = [0; 16];
+    let len = events
+        .recv(&mut event)
+        .unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(&event[..len], b"start deferred");
+    assert!(
+        old.0
+            .try_wait()
+            .unwrap_or_else(|error| panic!("{error}"))
+            .is_none()
+    );
+    drop(held);
+    assert!(old.wait().success());
+    assert!(start.wait().success());
+    assert!(home.greeting().is_some());
+}
+
 #[test]
 fn a_new_process_replaces_the_socket_of_a_dead_one() {
     let home = Home::new();

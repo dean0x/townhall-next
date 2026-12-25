@@ -26,6 +26,8 @@ const LOG: &str = "serve.log";
 
 const START_TIME: Duration = Duration::from_secs(10);
 const START_STEP: Duration = Duration::from_millis(25);
+const START_RETRY: Duration = Duration::from_millis(250);
+const START_POLLS: u128 = 1 + START_TIME.as_millis() / START_STEP.as_millis();
 const START_TEXT: u64 = 4096;
 
 #[derive(Debug, Error)]
@@ -234,24 +236,38 @@ impl Home {
 
     pub fn start_until(&self, end: Instant) -> Result<UnixStream, Error> {
         let program = env::current_exe().map_err(at(Path::new("hall")))?;
-        let mut child = Command::new(&program)
+        let mut command = Command::new(&program);
+        command
             .args(["serve", "--detached"])
             .env_clear()
             .env("HALL_HOME", &self.dir)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(at(&program))?;
-        while Instant::now() < end {
+            .stderr(Stdio::piped());
+        let mut child: Option<Child> = None;
+        let mut next_start = Instant::now();
+        for _ in 0..START_POLLS {
+            if Instant::now() >= end {
+                break;
+            }
+            if let Some(running) = &mut child
+                && let Some(status) = running.try_wait().map_err(at(&program))?
+            {
+                if !status.success() {
+                    return Err(Error::Start(last_words(running)));
+                }
+                // The lock holder can be in its drain, with no listener.
+                child = None;
+                next_start = Instant::now() + START_RETRY;
+                #[cfg(debug_assertions)]
+                start_deferred();
+            }
             if let Some(socket) = self.connect()? {
                 return Ok(socket);
             }
-            // A process that ends well found another one that holds the lock.
-            if let Some(status) = child.try_wait().map_err(at(&program))?
-                && !status.success()
-            {
-                return Err(Error::Start(last_words(&mut child)));
+            let now = Instant::now();
+            if child.is_none() && now >= next_start && now < end {
+                child = Some(command.spawn().map_err(at(&program))?);
             }
             std::thread::sleep(
                 end.saturating_duration_since(Instant::now())
@@ -343,6 +359,18 @@ pub fn check_store_path(path: &Path, directory: bool, owner: u32) -> Result<bool
 
 fn owner_mode(meta: &Metadata, owner: u32, mode: u32) -> bool {
     meta.uid() == owner && meta.permissions().mode() & 0o7777 == mode
+}
+
+#[cfg(debug_assertions)]
+fn start_deferred() {
+    use std::os::unix::net::UnixDatagram;
+
+    if let Some(sink) = env::var_os("HALL_TEST_START_EVENTS")
+        && let Ok(socket) = UnixDatagram::unbound()
+        && socket.set_nonblocking(true).is_ok()
+    {
+        drop(socket.send_to(b"start deferred", sink));
+    }
 }
 
 fn last_words(child: &mut Child) -> String {
