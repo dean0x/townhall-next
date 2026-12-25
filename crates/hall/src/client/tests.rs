@@ -23,7 +23,7 @@ fn home() -> (tempfile::TempDir, Home) {
 }
 
 #[test]
-fn only_a_long_wait_has_a_longer_reply_limit() {
+fn each_command_has_its_reply_limit() {
     for (wait, seconds) in [(false, 15), (true, 110)] {
         let command = Command::Next {
             word: String::new(),
@@ -32,6 +32,8 @@ fn only_a_long_wait_has_a_longer_reply_limit() {
         assert_eq!(reply_timeout(&command), Duration::from_secs(seconds));
     }
     assert_eq!(reply_timeout(&Command::Serve {}), Duration::from_secs(15));
+    let verify = Command::Verify { talk: None };
+    assert_eq!(reply_timeout(&verify), Duration::from_secs(120));
 }
 
 #[test]

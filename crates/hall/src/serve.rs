@@ -625,7 +625,7 @@ mod tests {
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
             .unwrap_or_else(|error| panic!("{error}"));
         let owner = rustix::process::geteuid().as_raw();
-        let (writer, join) = writer::start(
+        let (writer, join) = writer::start_for_test(
             dir.path().to_path_buf(),
             owner,
             Clock::default(),

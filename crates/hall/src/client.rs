@@ -18,6 +18,8 @@ const NO_PROCESS_TO_STOP: &str = "The hall is not open. There is nothing to stop
 const RETRY: Duration = Duration::from_secs(10);
 const FIRST: Duration = Duration::from_secs(15);
 pub(super) const WAIT: Duration = Duration::from_secs(110);
+// A full check reads each row of the store.
+const VERIFY: Duration = Duration::from_secs(120);
 const MAX_TRIES: usize = 64;
 const MAX_FRAMES: usize = 100_000;
 
@@ -271,10 +273,10 @@ impl Retry {
 }
 
 fn reply_timeout(command: &Command) -> Duration {
-    if matches!(command, Command::Next { wait: true, .. }) {
-        WAIT
-    } else {
-        FIRST
+    match command {
+        Command::Next { wait: true, .. } => WAIT,
+        Command::Verify { .. } => VERIFY,
+        _ => FIRST,
     }
 }
 
