@@ -589,7 +589,12 @@ fn the_end_of_a_program_ends_its_children_but_its_lock_stays_with_the_caller() {
             "sleep 60 &\necho $! >child.new\nmv child.new child\n{end}"
         ));
         let path = script.file("lock");
-        let lock = File::create(&path).unwrap();
+        let lock = File::options()
+            .read(true)
+            .append(true)
+            .create(true)
+            .open(&path)
+            .unwrap();
         lock.try_lock().unwrap();
         let time = if n == 1 { Duration::from_secs(1) } else { TIME };
         let (report, lock) = script.start(Form::Text, time, Some(lock));
@@ -621,5 +626,26 @@ fn the_end_of_a_program_ends_its_children_but_its_lock_stays_with_the_caller() {
         assert!(ended.try_recv().is_err(), "{n}");
         other.halt.one.store(true, Ordering::Relaxed);
         assert!(ended.recv_timeout(TIME).is_ok());
+    }
+}
+
+#[test]
+fn the_error_output_in_a_lock_file_has_a_limit_and_leaves_no_text() {
+    let full = "yes 0123456789 >&2\n";
+    let last = Failure::Program(
+        "The program ended with exit 3 and no full answer. Its last error line: Last.".into(),
+    );
+    for (body, expected) in [
+        ("echo First. >&2\necho Last. >&2\necho >&2\nexit 3\n", last),
+        (full, Failure::Size),
+    ] {
+        let script = Script::new(body);
+        let path = script.file("lock");
+        fs::write(&path, "Text of an earlier program.\n").unwrap();
+        let lock = File::options().read(true).append(true).open(&path).unwrap();
+        let (report, _lock) = script.start(Form::Agent(Program::Claude), TIME, Some(lock));
+        let report = report.recv_timeout(TIME).unwrap();
+        assert_eq!(report.result, Err(expected));
+        assert_eq!(fs::metadata(&path).unwrap().len(), 0);
     }
 }

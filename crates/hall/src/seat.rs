@@ -5,7 +5,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io;
 use std::os::fd::OwnedFd;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{FileExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
@@ -17,7 +17,6 @@ use std::time::{Duration, Instant};
 
 use hall_core::integrity::forms;
 use hall_core::text::{self, Field};
-use rustix::io::{FdFlags, fcntl_setfd};
 use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, waitid};
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -241,13 +240,21 @@ pub struct Report {
 }
 
 /// Start one program and give its end to `done`. The program and the caller then both hold the
-/// lock. Only one thread can call this, because the lock is open for a child at this moment.
+/// lock. The lock file is the error output of the program: a launcher can close each other file
+/// before the real program starts, but it hands on this one.
 pub fn start(
     launch: Launch<'_>,
     lock: Option<File>,
     halt: Halt,
     done: impl FnOnce(Report) + Send + 'static,
 ) -> io::Result<Option<File>> {
+    let (errors, saved) = match &lock {
+        Some(lock) => {
+            lock.set_len(0)?;
+            (lock.try_clone()?.into(), Some(lock.try_clone()?))
+        }
+        None => (Stdio::piped(), None),
+    };
     let mut command = Command::new(&launch.tool.path);
     command
         .args(&launch.args)
@@ -257,7 +264,7 @@ pub fn start(
         .process_group(0)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(errors);
     let Launch {
         card, time, form, ..
     } = launch;
@@ -265,22 +272,13 @@ pub fn start(
     let (send, receive) = mpsc::sync_channel::<Group>(1);
     std::thread::Builder::new().spawn(move || {
         if let Ok(group) = receive.recv() {
-            done(watch(group, card, time, &halt, form));
+            done(watch(group, saved, card, time, &halt, form));
         }
     })?;
-    if let Some(lock) = &lock {
-        fcntl_setfd(lock, FdFlags::empty())?;
-    }
-    let child = command.spawn();
-    let closed = lock
-        .as_ref()
-        .map_or(Ok(()), |lock| fcntl_setfd(lock, FdFlags::CLOEXEC));
     let group = Group {
-        child: child?,
+        child: command.spawn()?,
         reaped: false,
     };
-    // A lock that stays open can reach another program. Then the group ends here.
-    closed?;
     send.send(group)
         .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
     Ok(lock)
@@ -319,7 +317,15 @@ impl Drop for Group {
     }
 }
 
-fn watch(group: Group, card: String, time: Duration, halt: &Halt, form: Form) -> Report {
+/// `saved` is the file of the error output, if this is no pipe.
+fn watch(
+    group: Group,
+    saved: Option<File>,
+    card: String,
+    time: Duration,
+    halt: &Halt,
+    form: Form,
+) -> Report {
     let started = Instant::now();
     let mut reader = Reader::new(form);
     let result = tokio::runtime::Builder::new_current_thread()
@@ -327,7 +333,14 @@ fn watch(group: Group, card: String, time: Duration, halt: &Halt, form: Form) ->
         .build()
         .map_err(|_| Failure::Program("The hall could not read the program.".into()))
         .and_then(|runtime| {
-            runtime.block_on(follow(group, &card, started + time, halt, &mut reader))
+            runtime.block_on(follow(
+                group,
+                saved,
+                &card,
+                started + time,
+                halt,
+                &mut reader,
+            ))
         });
     Report {
         result,
@@ -341,6 +354,7 @@ fn watch(group: Group, card: String, time: Duration, halt: &Halt, form: Form) ->
 
 async fn follow(
     mut group: Group,
+    saved: Option<File>,
     card: &str,
     end: Instant,
     halt: &Halt,
@@ -358,21 +372,27 @@ async fn follow(
             tokio::try_join!(
                 feed(input.map(Into::into), card),
                 lines(output.map(Into::into), OUTPUT_CAP, |line| reader.line(line)),
-                lines(errors.map(Into::into), ERROR_CAP, |line| {
-                    if !line.trim_ascii().is_empty() {
-                        last = line.to_vec();
-                    }
-                    Ok(())
-                }),
+                async {
+                    let Some(errors) = errors else {
+                        return Ok(());
+                    };
+                    lines(Some(errors.into()), ERROR_CAP, |line| {
+                        if !line.trim_ascii().is_empty() {
+                            last = line.to_vec();
+                        }
+                        Ok(())
+                    })
+                    .await
+                },
             )
         });
         let ended = tokio::select! {
             biased;
             read = &mut streams => match read {
-                Ok(_) => exit(pid, end, halt).await.map(|()| true),
+                Ok(_) => exit(pid, end, halt, saved.as_ref()).await.map(|()| true),
                 Err(failure) => Err(failure),
             },
-            ended = exit(pid, end, halt) => ended.map(|()| false),
+            ended = exit(pid, end, halt, saved.as_ref()) => ended.map(|()| false),
         };
         // The program ended or must end. Then no program that it left can go on.
         group.kill();
@@ -387,12 +407,30 @@ async fn follow(
     let status = group
         .reap()
         .map_err(|_| Failure::Program("The hall lost the program.".into()));
+    let errors = saved.map_or(Ok(last), |file| take_errors(&file));
     read?;
-    reader.finish(status?, &last)
+    reader.finish(status?, &errors?)
+}
+
+/// Read the last line of the error output and leave the file empty.
+fn take_errors(file: &File) -> Result<Vec<u8>, Failure> {
+    let broken = |_| Failure::Program("The hall could not read the program.".into());
+    let size = file.metadata().map_err(broken)?.len();
+    let size = usize::try_from(size).map_err(|_| Failure::Size)?;
+    let mut text = vec![0; size.min(ERROR_CAP)];
+    let read = file.read_exact_at(&mut text, 0);
+    file.set_len(0).and(read).map_err(broken)?;
+    if size > ERROR_CAP {
+        return Err(Failure::Size);
+    }
+    let last = text
+        .split(|&byte| byte == b'\n')
+        .rfind(|line| !line.trim_ascii().is_empty());
+    Ok(last.unwrap_or_default().to_vec())
 }
 
 /// Wait for the end of the program and leave it unreaped.
-async fn exit(pid: Pid, end: Instant, halt: &Halt) -> Result<(), Failure> {
+async fn exit(pid: Pid, end: Instant, halt: &Halt, errors: Option<&File>) -> Result<(), Failure> {
     let options = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT | WaitIdOptions::NOHANG;
     while Instant::now() < end {
         if halt.is_set() {
@@ -400,6 +438,13 @@ async fn exit(pid: Pid, end: Instant, halt: &Halt) -> Result<(), Failure> {
         }
         if !matches!(waitid(WaitId::Pid(pid), options), Ok(None)) {
             return Ok(());
+        }
+        // A pipe has its own limit. A file has none.
+        if errors
+            .and_then(|file| file.metadata().ok())
+            .is_some_and(|meta| meta.len() > ERROR_CAP as u64)
+        {
+            return Err(Failure::Size);
         }
         sleep(POLL).await;
     }

@@ -17,6 +17,8 @@ use support::{Home, Process, text, wait_until};
 const QUESTION: &str = "Where is the key? --model evil $(touch marker) `id`";
 const SEAT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/seat.sh");
 
+const LAUNCHER: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/launcher.sh");
+
 /// One open talk, a process and a folder with the stand-ins.
 struct Play {
     home: Home,
@@ -69,6 +71,18 @@ impl Play {
         };
         play.version("codex-cli 0.178.0");
         play
+    }
+
+    /// Put a launcher before codex, as its real package does.
+    fn launcher(&self, as_child: bool) {
+        let real = self.dir.join("real");
+        support::make_dir(&real, 0o700);
+        let codex = self.dir.join("bin/codex");
+        fs::rename(&codex, real.join("codex")).unwrap();
+        symlink(LAUNCHER, codex).unwrap();
+        if as_child {
+            fs::write(real.join("as-child"), "").unwrap();
+        }
     }
 
     fn version(&self, text: &str) {
@@ -836,6 +850,36 @@ fn a_second_runner_starts_no_second_agent_and_the_cap_holds_over_both() {
     assert!(shown.contains("Starts: at most 7, 5 used."));
     assert!(shown.contains("--starts 16."));
     assert_eq!(play.starts(), 7);
+}
+
+#[test]
+fn a_launcher_that_closes_its_files_does_not_free_the_seat() {
+    for as_child in [false, true] {
+        let play = Play::new(3);
+        play.launcher(as_child);
+        play.mode("all", "hold");
+        let args = ["--codex", "default=1"];
+        let mut first = play.start(&args);
+        play.ready(1);
+        first.process.kill();
+        if as_child {
+            // Only the real program is left, and it never had another file of the runner.
+            let launcher = fs::read_to_string(play.dir.join("real/launcher")).unwrap();
+            let launcher = Pid::from_raw(launcher.trim().parse().unwrap()).unwrap();
+            kill_process(launcher, Signal::KILL).unwrap();
+            assert!(is_gone(launcher));
+        }
+        let second = play.start(&args);
+        // The second runner asks each second.
+        std::thread::sleep(Duration::from_millis(2500));
+        assert!(test_kill_process(play.pid(1, "pid")).is_ok());
+        assert_eq!(play.starts(), 1, "{}", second.text());
+        second.says("An agent of the earlier runner still works on s1.");
+        play.go();
+        second.says("s1 codex default: Saved as e");
+        second.stop();
+        assert_eq!(play.starts(), 2);
+    }
 }
 
 #[test]
