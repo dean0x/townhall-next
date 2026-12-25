@@ -1,0 +1,205 @@
+#![allow(clippy::unwrap_used)]
+
+pub mod support;
+
+use std::time::Duration;
+
+use hall_core::engine::{Control, Input, Open, Reply, Rule, Say};
+use hall_core::entry::{Door, TalkId};
+use hall_core::talk::{MAIN, Outcome, Talk};
+use hall_core::text::{AnswerInput, OptionId};
+use hall_core::view::{CliCard, Output, Receipt, Request, SeatCard, Viewer, render};
+use support::{KEY, Play, rid, seat};
+
+const BALLOT: &str = "score A=8 B=3\nNorth is level.";
+
+fn reach_first(play: &mut Play) {
+    play.cast(1, "fact\nThe map shows a gate.");
+    play.cast(2, "fact\nThe guide shows a bridge.");
+    play.pass_due();
+    play.pass_due();
+    assert_eq!(play.talk.current(MAIN).unwrap().0.step, 3);
+}
+
+fn cast_ballots(play: &mut Play) {
+    for n in 1..=3 {
+        play.cast(n, BALLOT);
+    }
+}
+
+fn card(play: &Play, wait: bool) -> Output {
+    let seat = seat(1);
+    let request = Request::CliCard(CliCard {
+        seat: SeatCard {
+            seat,
+            key: &KEY,
+            wait,
+            elapsed: Duration::ZERO,
+        },
+        word: "card-word",
+        end: "endcard",
+        page: 1,
+    });
+    render(&play.talk, MAIN, Viewer::Seat(seat), request).unwrap()
+}
+
+#[test]
+fn five_workers_give_fifty_seats_thirty_minutes_for_facts() {
+    let small = Play::open(3, false, 1);
+    assert_eq!(small.talk.current(MAIN).unwrap().1.limit.as_secs(), 900);
+
+    let mut play = Play::open(50, false, 1);
+    let (place, plan) = play.talk.current(MAIN).unwrap();
+    assert_eq!(plan.limit.as_secs(), 1_800);
+    play.cast(2, "fact\nThe guide shows a bridge.");
+    let reply = play.send_at(
+        Input::Say(Say {
+            code: &play.code(1),
+            answer: AnswerInput::Relay("fact\nThe map shows a gate."),
+            door: Door::Relay,
+        }),
+        1_799,
+    );
+    assert!(matches!(reply, Reply::Saved(_)));
+    assert!(play.talk.close_for(place).is_none());
+    assert_eq!(play.talk.current(MAIN).unwrap().0, place);
+
+    play.send_at(Input::Limit(MAIN), 1);
+    assert!(play.talk.close_for(place).unwrap().timed_out);
+    assert_eq!(play.talk.current(MAIN).unwrap().0.step, 2);
+}
+
+#[test]
+fn the_printed_ruling_command_uses_the_run_even_after_an_order() {
+    let mut play = Play::open(3, true, 1);
+    assert!(matches!(
+        play.order(None),
+        Reply::Ordered {
+            order: 1,
+            restart: None,
+            ..
+        }
+    ));
+    reach_first(&mut play);
+    cast_ballots(&mut play);
+    play.pass_due();
+    cast_ballots(&mut play);
+
+    let result = render(&play.talk, MAIN, Viewer::Person, Request::Result(())).unwrap();
+    assert_eq!(result.exit, 0);
+    let line = result
+        .text
+        .lines()
+        .find(|line| line.starts_with("Run hall rule "))
+        .unwrap();
+    let command = line
+        .strip_prefix("Run hall rule ")
+        .unwrap()
+        .strip_suffix('.')
+        .unwrap();
+    let (target, choice) = command.split_once(' ').unwrap();
+    let (talk, run) = target.rsplit_once("-o").unwrap();
+    assert_eq!(&TalkId::parse(talk).unwrap(), play.talk.id());
+    let [letter] = choice.as_bytes() else {
+        panic!("The printed choice is not one letter");
+    };
+    let choice = OptionId::new(*letter).unwrap();
+
+    let reply = play.send(Input::Rule(Rule {
+        id: rid("rule"),
+        track: MAIN,
+        actor: Control::Terminal,
+        run: run.parse().unwrap(),
+        choice: Some(choice),
+        reason: "Use the level path.",
+    }));
+    let Reply::Saved(entry) = reply else {
+        panic!("The printed ruling command did not save a ruling");
+    };
+    let result = play.talk.result(MAIN).unwrap();
+    assert_eq!(result.outcome, Some(Outcome::Ruled));
+    assert_eq!(result.ruling, Some((entry, Some(choice))));
+    assert_eq!(line, "Run hall rule t9m1-o0 A.");
+}
+
+#[test]
+fn a_seat_with_a_saved_vote_can_stop_or_request_a_change() {
+    let mut play = Play::open(3, false, 1);
+    reach_first(&mut play);
+    let message = "You have voted. You can stop here.";
+    assert!(!card(&play, true).text.contains(message));
+    play.cast(1, BALLOT);
+
+    let waiting = card(&play, true);
+    assert!(waiting.text.lines().any(|line| line == message));
+    assert!(!waiting.text.contains("hall say "));
+    let change = card(&play, false);
+    assert!(change.text.lines().any(|line| line == message));
+    assert!(change.text.contains("hall say "));
+}
+
+#[test]
+fn a_seat_is_told_when_its_first_vote_does_not_count() {
+    let mut play = Play::open(3, false, 1);
+    reach_first(&mut play);
+    cast_ballots(&mut play);
+    play.pass_due();
+    let message = "Your first vote does not count.";
+    let before = card(&play, false);
+    assert!(before.text.contains("YOUR FIRST VOTE "));
+    assert!(!before.text.contains(message));
+
+    assert!(matches!(
+        play.order(None),
+        Reply::Ordered {
+            restart: Some(5),
+            ..
+        }
+    ));
+    let after = card(&play, false);
+    assert!(after.text.lines().any(|line| line == message));
+    assert!(!after.text.contains("YOUR FIRST VOTE "));
+}
+
+#[test]
+fn a_saved_cli_answer_says_to_stop_or_wait_as_requested_at_open() {
+    for (stay, expected) in [
+        (false, "Stop here."),
+        (true, "Run hall next card-word --wait."),
+    ] {
+        let mut play = Play::open(3, false, 1);
+        play.talk = Talk::new(play.talk.id().clone(), play.talk.format().clone());
+        assert!(matches!(
+            play.send(Input::Open(Open {
+                id: rid("open"),
+                question: "Where does the path go?",
+                options: &["North", "South"],
+                seats: 3,
+                width: 5,
+                ruling: false,
+                stay,
+                again: false,
+                door: Door::Terminal,
+            })),
+            Reply::Saved(_)
+        ));
+        let reply = play.send(Input::Say(Say {
+            code: &play.code(1),
+            answer: AnswerInput::Cli {
+                head: &["fact"],
+                body: "The map shows a gate.",
+            },
+            door: Door::Terminal,
+        }));
+        assert!(matches!(reply, Reply::Saved(_)));
+        let receipt = Request::Receipt(Receipt {
+            reply,
+            word: Some("card-word"),
+            submitted_pass: false,
+        });
+
+        let out = render(&play.talk, MAIN, Viewer::Seat(seat(1)), receipt).unwrap();
+        assert_eq!(out.exit, 0);
+        assert_eq!(out.text.lines().last(), Some(expected));
+    }
+}

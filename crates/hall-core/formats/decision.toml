@@ -1,0 +1,75 @@
+format  = "decision"
+version = 1
+purpose = "Choose one option. Keep the reasons and the view against it."
+limit   = "74h"
+laps    = 2
+
+[roles.member]
+seats     = [3, 50]
+panel     = 5
+all_up_to = 7
+
+[roles.decider]
+seats = [0, 1]       # 1 only with: open --ruling
+
+[[step]]
+name  = "fact"
+kind  = "collect"
+who   = "member"
+brief = "Write what you know about this question and others may not know. Give the source of each fact. Do not give an opinion yet."
+say   = [{ kind = "fact", max = 3, chars = 300 }]
+close = { when = "all", need = 2, limit = "15m", short = "stop" }
+
+[[step]]
+name  = "option"
+kind  = "collect"
+who   = "member:12"
+brief = "Propose one way to answer the question. Say what to do and what it costs. If your way is in the list, pass."
+show  = ["option", "fact"]
+say   = [{ kind = "option", max = 1, chars = 400 }]
+close = { when = "all", need = 2, given = true, limit = "15m", short = "stop" }
+
+[[step]]
+name  = "first"
+kind  = "vote"
+who   = "member"
+brief = "Give each option a number from 0 to 10. 10 is the best. Name up to 3 facts that moved you most. Give your reason in one or two sentences."
+show  = ["option", "fact"]
+say   = [{ kind = "score", form = "score", on = "option", range = [0, 10], because = { kind = "fact", max = 3 }, reason = 300 }]
+close = { when = "all", need = 2, limit = "10m", short = "stop" }
+
+[[step]]
+name  = "object"
+kind  = "discuss"
+who   = "member:panel"
+brief = [
+  "Say what is wrong with an option, or pass.",
+  "Answer the objections that are given to you. Say it if an objection is right.",
+]
+show  = ["objection", "answer", "option", "fact"]
+say   = [
+  { lap = 1, kind = "objection", effect = "against", to = "option", max = 2, chars = 300, because = { kind = "fact", max = 1 } },
+  { lap = 2, kind = "answer", effect = "answer", to = "objection", max = "debts", chars = 300, because = { kind = "fact", max = 1 } },
+]
+close = { when = "all", need = 0, limit = "10m", short = "go_on" }
+again = { to = "object", while = "new" }
+
+[[step]]
+name  = "last"
+same  = "first"
+brief = "Read the objections and the answers. Then give each option a number from 0 to 10 again. 10 is the best. You can keep your first vote or change it."
+show  = ["objection", "answer", "option", "fact"]
+close = { when = "all", need = "half", limit = "10m", short = "stop" }
+
+[[step]]
+name  = "ruling"
+kind  = "vote"
+who   = "decider"
+brief = "Read the count and the view against it. Choose one option, or none. Give your reason."
+say   = [{ kind = "pick", form = "pick", on = "option", reason = 300 }]
+close = { when = "all", need = 1, limit = "72h", short = "go_on" }
+
+[result]
+count = "points"
+shift = ["first", "last"]      # the second one is the counted step
+lists = ["against", "open_objections", "facts_not_shown"]
