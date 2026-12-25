@@ -312,8 +312,14 @@ mod waits {
     fn the_stop_hello_works_at_the_reserve() {
         let home = Home::new();
         let (_, mut process) = Probe::start(&home, "reserve_one");
-        let mut normal = Peer::new(&home);
-        normal.ok(json!({"op":"serve"}));
+        // The start check can hold the only normal slot until the process sees it close.
+        let mut normal = None;
+        assert!(support::wait_until(|| {
+            let mut peer = Peer::new(&home);
+            let open = peer.call("agent", json!({"op":"serve"}))["exit"] == 0;
+            normal = open.then_some(peer);
+            open
+        }));
         let mut reserved = Peer::new(&home);
         assert_eq!(reserved.call("agent", json!({"op":"serve"}))["exit"], 5);
         let mut stop = Peer::raw(&home);
@@ -321,6 +327,7 @@ mod waits {
         stop.send(json!({"protocol":73,"stop":{"door":"terminal"}}));
         assert_eq!(stop.receive()["exit"], 0);
         assert!(process.wait().success());
+        drop(normal);
     }
 
     #[test]
