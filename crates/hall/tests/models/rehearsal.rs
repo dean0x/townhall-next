@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -40,6 +40,14 @@ const END: Duration = Duration::from_secs(15);
 const ROUND: Duration = Duration::from_millis(100);
 /// Wait this long for a first ballot before the order. Then the order also voids a vote.
 const BALLOT: Duration = Duration::from_secs(5);
+/// Each of these lines belongs to one start.
+const REPORTS: [&str; 5] = [
+    ": Saved as e",
+    " failed. ",
+    "The step closed before this answer.",
+    "An order came before this answer.",
+    "The hall ended this agent,",
+];
 const WAITS: &str = "An agent of the earlier runner still works on ";
 
 /// The runner under test, in its own group. Its agents have groups of their own.
@@ -82,11 +90,8 @@ impl Runner {
     }
 
     fn children(&self) -> HashSet<Pid> {
-        let out = Command::new("pgrep")
-            .args(["-P", &self.pid().as_raw_nonzero().to_string()])
-            .output()
-            .unwrap();
-        text(&out.stdout).lines().filter_map(pid).collect()
+        let out = tool("pgrep", &["-P", &self.pid().as_raw_nonzero().to_string()]);
+        text(&out.unwrap().stdout).lines().filter_map(pid).collect()
     }
 }
 
@@ -106,6 +111,14 @@ impl Drop for Runner {
             agents.into_iter().for_each(end_group);
         }
     }
+}
+
+/// Run a program of the system.
+fn tool(name: &str, args: &[&str]) -> std::io::Result<Output> {
+    Command::new(name)
+        .args(args)
+        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+        .output()
 }
 
 fn pid(text: &str) -> Option<Pid> {
@@ -132,10 +145,8 @@ fn locks(talk: &Talk, pids: &HashSet<Pid>) -> HashMap<Pid, String> {
         .iter()
         .map(|pid| pid.as_raw_nonzero().to_string())
         .collect();
-    let out = Command::new("lsof")
-        .args(["-w", "-n", "-P", "-F", "pn", "-a", "-p", &list.join(",")])
-        .output()
-        .unwrap();
+    let args = ["-w", "-n", "-P", "-F", "pn", "-a", "-p", &list.join(",")];
+    let out = tool("lsof", &args).unwrap();
     let form = format!("/{}-", talk.id);
     let mut found = HashMap::new();
     let mut now = None;
@@ -236,13 +247,14 @@ impl Orphans {
     fn show(&self) {
         for orphan in &self.all {
             let lived = orphan.lived.map_or_else(
-                || "it still lives".into(),
+                || "it still lived when the run ended".into(),
                 |time| format!("it lived {:.1} s longer", time.as_secs_f64()),
             );
-            let lock = if orphan.lost {
-                "it gave up the lock of its seat before its end"
-            } else {
-                "it kept the lock of its seat until its end"
+            let lock = match orphan.lived {
+                _ if orphan.lost => "it gave up the lock of its seat before its end",
+                Some(_) => "it kept the lock of its seat until its end",
+                None if orphan.bare > 0 => "it had no lock at that moment",
+                None => "it had the lock of its seat at that moment",
             };
             let test = if orphan.ended_by_test {
                 " The test ended it."
@@ -319,8 +331,14 @@ impl Rehearsal<'_> {
             if self.step().0 != FIRST_VOTE {
                 continue;
             }
+            if runner.children().is_empty() {
+                continue;
+            }
+            // A runner that stands still starts no agent that this list does not have.
+            let _ = kill_process(runner.pid(), Signal::STOP);
             let children = runner.children();
             if children.is_empty() {
+                let _ = kill_process(runner.pid(), Signal::CONT);
                 continue;
             }
             let mut held = locks(&self.talk, &children);
@@ -380,6 +398,9 @@ impl Rehearsal<'_> {
 }
 
 pub fn run(permit: &mut Permit) -> Run<()> {
+    for (name, args) in [("pgrep", ["-P", "1"]), ("lsof", ["-p", "1"])] {
+        tool(name, &args).map_err(|_| format!("Nothing started. The rehearsal needs {name}."))?;
+    }
     // The program counts its own starts up to this cap, over both runners.
     permit.take(permit.cap)?;
     let stage = Stage::new();
@@ -422,7 +443,7 @@ pub fn run(permit: &mut Permit) -> Run<()> {
 /// Print the summary. Then fail if an output has a text that it must not have.
 fn show(play: &Rehearsal<'_>, texts: &[String]) -> Run<()> {
     let id = &play.talk.id;
-    let mut models: BTreeMap<String, (u64, f64)> = BTreeMap::new();
+    let mut models: BTreeMap<String, (u64, Option<f64>)> = BTreeMap::new();
     for (i, text) in texts.iter().enumerate() {
         println!("Runner {}:", i + 1);
         for line in text.lines().filter(|line| is_event(line)) {
@@ -445,7 +466,9 @@ fn show(play: &Rehearsal<'_>, texts: &[String]) -> Run<()> {
             let sum = models.entry(model.to_owned()).or_default();
             let (tokens, price) = usage(line);
             sum.0 += tokens;
-            sum.1 += price;
+            if let Some(price) = price {
+                *sum.1.get_or_insert(0.0) += price;
+            }
         }
     }
     let all = texts.concat();
@@ -471,8 +494,19 @@ fn show(play: &Rehearsal<'_>, texts: &[String]) -> Run<()> {
         count(" failed. "),
         count("An order came before this answer.")
     );
+    let reported: u64 = REPORTS
+        .iter()
+        .map(|part| u64::try_from(count(part)).unwrap())
+        .sum();
+    println!(
+        "Starts with no line (ended by the kill, the order or a close, or a check of Codex): {}.",
+        play.starts().saturating_sub(reported)
+    );
     for (model, (tokens, price)) in &models {
-        println!("{model}: {tokens} tokens, ${price:.4} as reported.");
+        let price = price.map_or("no cost reported".into(), |price| {
+            format!("${price:.4} as reported")
+        });
+        println!("{model}: {tokens} tokens, {price}.");
     }
     println!(
         "Starts over all runners: {} of {}.",
@@ -502,7 +536,7 @@ fn is_event(line: &str) -> bool {
         rest.split_once(' ')
             .is_some_and(|(number, _)| number.parse::<u16>().is_ok())
     });
-    is_seat || line.contains(WAITS)
+    is_seat || line.contains(WAITS) || line.contains(" is new to the hall.")
 }
 
 /// The error text of a program can hold a part of an answer. It stays in the raw output.
@@ -515,7 +549,7 @@ fn public(line: &str) -> &str {
 }
 
 /// The tokens and the price of a line such as `14 s, 120 tokens, $0.2500.`
-fn usage(line: &str) -> (u64, f64) {
+fn usage(line: &str) -> (u64, Option<f64>) {
     let words: Vec<_> = line.split(' ').collect();
     let tokens = words
         .windows(2)
@@ -524,15 +558,15 @@ fn usage(line: &str) -> (u64, f64) {
     let price = words
         .iter()
         .find_map(|word| word.strip_prefix('$')?.trim_end_matches('.').parse().ok());
-    (tokens.unwrap_or(0), price.unwrap_or(0.0))
+    (tokens.unwrap_or(0), price)
 }
 
 #[test]
 fn the_summary_reads_the_lines_of_the_runner() {
     let saved = "s1 claude opus: Saved as e12. 14 s, 120 tokens, $0.2500.";
     assert!(is_event(saved) && !is_event("s1: claude opus") && !is_event("sealed"));
-    assert_eq!(usage(saved), (120, 0.25));
-    assert_eq!(usage("codex default: 1050 tokens."), (1050, 0.0));
+    assert_eq!(usage(saved), (120, Some(0.25)));
+    assert_eq!(usage("codex default: 1050 tokens."), (1050, None));
     let failed = "s2 codex default: Try 1 of 3 failed. It gave no answer. It reported: A secret.";
     assert_eq!(
         public(failed),

@@ -70,6 +70,11 @@ impl Permit {
             println!("{program}: {}", find(program)?.display());
         }
         watch_signals()?;
+        Self::open(cap, out)
+    }
+
+    /// Begin the count of one run.
+    pub fn open(cap: u64, out: PathBuf) -> Run<Self> {
         let file = private(&out.join("starts")).map_err(|_| {
             format!("Nothing started. The folder of {OUT} already has a run. Give a new folder.")
         })?;

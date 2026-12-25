@@ -307,7 +307,14 @@ impl Place {
             .count()
     }
 
-    fn refuses(&self, test: &str, starts: Option<&str>, out: Option<&Path>, reason: &str) {
+    /// Check that nothing started, and return what the test showed.
+    fn refuses(
+        &self,
+        test: &str,
+        starts: Option<&str>,
+        out: Option<&Path>,
+        reason: &str,
+    ) -> String {
         let shown = self.run(test, starts, out);
         let all = format!(
             "{}{}",
@@ -318,6 +325,7 @@ impl Place {
         assert!(all.contains("Nothing started. "), "{all}");
         assert!(all.contains(reason), "{test} {starts:?}: {all}");
         assert_eq!(self.starts(), 0, "{all}");
+        all
     }
 }
 
@@ -355,9 +363,21 @@ fn a_wrong_folder_starts_nothing() {
 }
 
 #[test]
+fn each_test_shows_its_cap_first() {
+    let place = Place::new();
+    for (test, cap) in [("bash_rule", 1), ("rehearsal", 48), ("small_model", 20)] {
+        let shown = place.refuses(test, Some("99"), None, "full path");
+        let cap = format!("{test}: cap of starts {cap}.");
+        assert!(shown.contains(&cap), "{shown}");
+    }
+}
+
+#[test]
 fn no_run_goes_above_its_cap() {
     for (test, starts, most) in [
         ("bash_rule", "99", 1),
+        // It needs lsof, and not each Linux system has it.
+        #[cfg(target_os = "macos")]
         ("rehearsal", "2", 2),
         ("small_model", "7", 5),
         ("small_model", "99", 20),
@@ -371,6 +391,44 @@ fn no_run_goes_above_its_cap() {
         assert!(support::text(&again.stderr).contains("already has a run"));
         assert_eq!(place.starts(), most, "{again:?}");
     }
+}
+
+#[test]
+fn a_start_counts_before_it_happens() {
+    let out = tempfile::tempdir().unwrap();
+    let mut permit = Permit::open(2, out.path().to_path_buf()).unwrap();
+    let stage = Stage::new();
+    let absent = out.path().join("absent");
+    let mut start = |name| {
+        let limit = Duration::from_secs(1);
+        let started = Agent::start(&mut permit, &stage, (&absent, &[]), "", name, limit);
+        started.err().unwrap()
+    };
+    assert!(start("a").starts_with("The program did not start"));
+    assert!(start("b").starts_with("The program did not start"));
+    assert_eq!(start("c"), "The cap of 2 starts is reached.");
+    assert_eq!(fs::read(out.path().join("starts")).unwrap(), b"..");
+    assert!(Permit::open(2, out.path().to_path_buf()).is_err());
+}
+
+#[test]
+fn an_agent_and_its_children_end_at_the_time_limit() {
+    let place = Place::new();
+    let mut permit = Permit::open(1, place.path("out")).unwrap();
+    let stage = Stage::new();
+    let mark = place.path("child");
+    let script = format!("sleep 30 &\necho $! >'{}'\nwait\n", mark.display());
+    let shell: (&Path, &[&str]) = (Path::new("/bin/sh"), &[]);
+    let limit = Duration::from_secs(1);
+    let agent = Agent::start(&mut permit, &stage, shell, &script, "a", limit).unwrap();
+    let mut agents = [agent];
+    wait_all(&mut agents, || ()).unwrap();
+    assert_eq!(agents[0].end, "time limit of the test");
+    let child = fs::read_to_string(mark).unwrap().trim().parse().unwrap();
+    let child = rustix::process::Pid::from_raw(child).unwrap();
+    assert!(support::wait_until(|| {
+        rustix::process::test_kill_process(child).is_err()
+    }));
 }
 
 /// The output of a start: one call for each line, with its id, its command and its result.
@@ -547,12 +605,28 @@ fn an_entry_that_an_agent_saw_too_early_is_a_leak() {
     assert_eq!(late.leak(2, &output_of(&calls, &[])), Some(2));
     let calls = [next, (70, "a", "hall next t1-s2-w", fact)];
     assert_eq!(late.leak(2, &output_of(&calls, &[])), None);
+    // Another seat can repeat a fact that is open.
+    let mut again = talk();
+    let option = say(9, 2, 3, "option", "The club has forty cups.");
+    again.0.insert(6, option);
+    let card = output_of(&[(60, "a", "hall next t1-s2-w", fact)], &[]);
+    assert_eq!(again.leak(2, &card), None);
     // The own entry and an own equal text are no leak.
     let own = output_of(&[(49, "a", "hall next t1-s1-w", fact)], &[]);
     assert_eq!(log.leak(1, &own), None);
     let same = "hall say c fact <<'x'\nThe club has forty cups.\nx";
     let equal = output_of(&[(49, "a", same, "The club has forty cups.")], &[]);
     assert_eq!(log.leak(2, &equal), None);
+}
+
+#[test]
+fn a_text_of_the_talk_in_a_wrong_place_is_found() {
+    let log = talk();
+    let clean = "s1 claude opus: Saved as e2. 14 s, 120 tokens, $0.2500.";
+    assert_eq!(log.shown_in(clean), None);
+    assert_eq!(log.shown_in("It says: The club has forty cups."), Some(2));
+    assert!(!log.shows_ballot("e2 s1 | The club has forty cups."));
+    assert!(log.shows_ballot("Reason: Tea is easy to make for forty."));
 }
 
 #[test]
