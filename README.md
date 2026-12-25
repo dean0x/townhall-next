@@ -14,7 +14,27 @@ Run `hall help` for the command list. `hall` with no arguments shows the same li
 - Use `hall order`, `hall rule`, or `hall stop` from a terminal or with the talk's lead word. Use `hall serve --stop` from a terminal to stop the process.
 - Use `hall verify` to check the store. It does not repair rows.
 
-The seat commands do not start the process. Run `hall serve` if it is not open. `hall run` does not start agents in this version.
+The seat commands do not start the process. Run `hall serve` if it is not open.
+
+## Let agents take the decision
+`hall run` starts an agent for each seat that owes an answer. It gives the agent the card and sends its last message as the answer. You need Claude Code (`claude`), Codex (`codex`) or both in your `PATH`, with your own login.
+
+```
+hall run t4kc --claude opus=2 --codex default=1 --dir ./notes
+```
+
+- The seats take the models in their order: first each `--claude`, then each `--codex`. The word `default` means the model that Codex selects itself.
+- Before the first start you see the seats, the largest number of starts, the vendors that get the text, and the folder.
+- Without `--dir`, the agents get no folder. With it, they can read the files of that folder.
+- Use a terminal or the lead word. Press Ctrl-C to end the agents. The same command goes on later.
+- `--starts` is the cap for the talk, over all runs. `--no-codex` gives the seats of Codex to the models of Claude Code.
+- The hall ends a Codex agent when it reports a tool that the hall does not know, but Codex does not report each tool that it runs inside its own tool `exec`.
+- A Codex version that is new to the hall gets one test start first.
+
+## Known limits
+- A Codex agent can read each file of your user, also the store of the hall. Its text goes to OpenAI and later to the other agents.
+- A program of your user can use much memory of the process with many open connections.
+- A wrong word inside a text does not count as a wrong try.
 
 ## Build
 You need [rustup](https://rustup.rs). It installs the Rust version that `rust-toolchain.toml` names.
