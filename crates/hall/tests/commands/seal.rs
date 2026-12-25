@@ -51,12 +51,10 @@ fn raw(output: &Output) -> Vec<u8> {
 }
 
 fn lacks(bytes: &[u8], marker: &str, command: &str) {
-    assert!(
-        !bytes
-            .windows(marker.len())
-            .any(|window| window == marker.as_bytes()),
-        "{command} shows a sealed value: {marker}"
-    );
+    let shown = bytes
+        .windows(marker.len())
+        .any(|window| window == marker.as_bytes());
+    assert!(!shown, "{command} shows a sealed value.");
 }
 
 fn both(home: &Home, args: &[&str], exit: i32, hidden: &[&str]) -> [String; 2] {
@@ -87,13 +85,11 @@ fn id(receipt: &str) -> &str {
             let digits = word.strip_prefix('e')?;
             (!digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())).then_some(word)
         })
-        .unwrap_or_else(|| panic!("No entry ID in: {receipt}"))
+        .unwrap_or_else(|| panic!("The receipt has no entry ID."))
 }
 
 fn string(value: &Value) -> &str {
-    value
-        .as_str()
-        .unwrap_or_else(|| panic!("Expected text: {value}"))
+    value.as_str().unwrap_or_else(|| panic!("Expected text."))
 }
 
 struct Talk<'a> {
@@ -355,7 +351,7 @@ fn real_commands_keep_values_sealed_until_release() {
     for flag in [None, Some("--json")] {
         let shown = super::output(home.command(&["why", play.talk]).args(flag));
         let text = answer(&shown, 0);
-        for marker in [
+        for (n, marker) in [
             fact,
             option,
             first,
@@ -363,8 +359,12 @@ fn real_commands_keep_values_sealed_until_release() {
             restarted,
             old_values[1],
             "A=9 B=4 C=1 D=3",
-        ] {
-            assert!(text.contains(marker), "No release for: {marker}");
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let shown = text.contains(marker);
+            assert!(shown, "Value {n} is not released.");
         }
         let tally = super::output(home.command(&["result", play.talk]).args(flag));
         assert!(answer(&tally, 0).contains("Last vote"));

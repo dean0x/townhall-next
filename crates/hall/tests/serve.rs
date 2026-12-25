@@ -379,7 +379,7 @@ mod waits {
         }
 
         pub(super) fn string(value: &Value) -> &str {
-            value.as_str().unwrap_or_else(|| panic!("No text: {value}"))
+            value.as_str().unwrap_or_else(|| panic!("Expected text."))
         }
 
         fn entry_number(text: &str) -> Option<i64> {
@@ -2580,6 +2580,8 @@ fn text_checks_precede_seat_and_control_checks() {
     ];
     for (field, call) in calls {
         let answer = peer.call("agent", call);
+        let shown = answer.to_string().contains(word);
+        assert!(!shown, "The {field} refusal shows a word.");
         assert_eq!(answer["exit"], 2, "{answer}");
         assert_eq!(
             answer["text"],
@@ -2587,7 +2589,6 @@ fn text_checks_precede_seat_and_control_checks() {
                 "Not saved: {field} contains a seat or lead word. Remove it and send the request again."
             )
         );
-        assert!(!answer.to_string().contains(word));
     }
 }
 

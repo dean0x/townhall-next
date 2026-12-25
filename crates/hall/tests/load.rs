@@ -30,9 +30,7 @@ fn must<T, E: std::fmt::Display>(result: Result<T, E>) -> T {
 }
 
 fn string(value: &Value) -> &str {
-    value
-        .as_str()
-        .unwrap_or_else(|| panic!("Expected text: {value}"))
+    value.as_str().unwrap_or_else(|| panic!("Expected text."))
 }
 
 struct Peer(BufReader<UnixStream>);
