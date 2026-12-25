@@ -17,6 +17,8 @@ use crate::wire::{self, Command, Greeting, Hello, Lines, Request, Response};
 const NO_PROCESS_TO_STOP: &str = "The hall is not open. There is nothing to stop.";
 const RETRY: Duration = Duration::from_secs(10);
 const FIRST: Duration = Duration::from_secs(15);
+// The short command waits 10 s for the socket and two times FIRST for the greeting.
+const APART: Duration = Duration::from_secs(45);
 pub(super) const WAIT: Duration = Duration::from_secs(110);
 // A full check reads each row of the store.
 const VERIFY: Duration = Duration::from_secs(120);
@@ -69,7 +71,7 @@ fn run(
     follow: &mut impl FnMut(&Response) -> io::Result<()>,
 ) -> Result<Response, Error> {
     let runtime = runtime()?;
-    let Some(socket) = initial(home, start)? else {
+    let Some(socket) = initial(home, &request.call, start)? else {
         let text = match &request.call {
             Command::ServeStop {} => NO_PROCESS_TO_STOP,
             call if call.is_read() => "Nothing shown. Run hall serve.",
@@ -140,11 +142,20 @@ fn run(
     Ok(answer)
 }
 
-fn initial(home: &Home, may_start: bool) -> Result<Option<Local>, Error> {
+fn initial(home: &Home, call: &Command, may_start: bool) -> Result<Option<Local>, Error> {
     match home.connect()? {
+        None if may_start && goes_on(call) => home.start_apart(Instant::now() + APART).map(Some),
         None if may_start => home.start().map(Some),
         other => Ok(other),
     }
+}
+
+/// The program can work for hours after this call, so it must not start the process itself.
+fn goes_on(call: &Command) -> bool {
+    matches!(
+        call,
+        Command::Run { .. } | Command::Watch { follow: true, .. }
+    )
 }
 
 struct Attempt<'a> {
@@ -232,7 +243,12 @@ impl Attempt<'_> {
                 }
                 None if can_start => {
                     can_start = false;
-                    match self.home.start_until(end) {
+                    let started = if goes_on(self.command) {
+                        self.home.start_apart(end)
+                    } else {
+                        self.home.start_until(end)
+                    };
+                    match started {
                         Ok(socket) => Some(socket),
                         Err(Error::Silent(_)) => None,
                         Err(error) => return Err(error),

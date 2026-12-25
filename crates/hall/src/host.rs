@@ -53,6 +53,9 @@ pub enum Error {
     OtherUser,
     #[error("The hall did not start: {0}")]
     Start(String),
+    /// The full text of a `hall serve` that failed.
+    #[error("{0}")]
+    Serve(String),
     #[error("The hall did not answer. Read {}", shown(.0))]
     Silent(PathBuf),
     #[error("{}", crate::wire::INCOMPATIBLE)]
@@ -308,6 +311,35 @@ impl Home {
                     .min(START_STEP),
             );
         }
+        Err(Error::Silent(self.log_path()))
+    }
+
+    /// Start the process for a caller that goes on after this. A short `hall serve` starts it and
+    /// ends, so the process does not become a child of the caller and can outlive it.
+    pub fn start_apart(&self, end: Instant) -> Result<UnixStream, Error> {
+        let program = env::current_exe().map_err(at(Path::new("hall")))?;
+        let mut child = Command::new(&program)
+            .arg("serve")
+            .env_clear()
+            .env("HALL_HOME", &self.dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(at(&program))?;
+        while Instant::now() < end {
+            if let Some(status) = child.try_wait().map_err(at(&program))? {
+                // The process can be open, but too slow for the short command.
+                return match self.connect()? {
+                    Some(socket) => Ok(socket),
+                    None if status.success() => Err(Error::Silent(self.log_path())),
+                    None => Err(Error::Serve(last_words(&mut child))),
+                };
+            }
+            std::thread::sleep(START_STEP);
+        }
+        drop(child.kill());
+        drop(child.wait());
         Err(Error::Silent(self.log_path()))
     }
 

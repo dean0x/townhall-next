@@ -1640,3 +1640,15 @@ fn a_runner_with_a_small_limit_of_open_files_raises_it() {
     let hard = getrlimit(Resource::Nofile).maximum.unwrap_or(u64::MAX);
     assert_eq!(play.started(1, "files").trim(), hard.min(8192).to_string());
 }
+
+#[test]
+fn the_process_does_not_depend_on_the_runner_that_opened_the_hall() {
+    let mut play = Play::new(3);
+    play.server.kill();
+    play.mode("all", "hold");
+    let runner = play.start(&["--claude", "opus=3"]);
+    play.ready(3);
+    assert!(play.home.is_orphan(Pid::from_child(&runner.process.0)));
+    runner.stop();
+    assert!(play.home.greeting().is_some());
+}
