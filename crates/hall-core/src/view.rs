@@ -7,11 +7,11 @@ use std::time::Duration;
 use serde::Serialize;
 
 use crate::count::Tally;
-use crate::engine::{Card, Refusal, Reply};
+use crate::engine::{Card, NoAnswer, Refusal, Reply};
 use crate::entry::{Action, Arrival, Author, EntryNo, Place, SeatId, TrackId};
-use crate::format::{Form, Scope, Step, StepKind};
-use crate::talk::{Debt, Order, Outcome, Payload, Saved, Shown, Talk};
-use crate::text::OptionId;
+use crate::format::{Form, Say, Scope, Step, StepKind};
+use crate::talk::{Debt, Order, Outcome, Payload, SLOT, Saved, Shown, Start, Talk};
+use crate::text::{AnswerError, OptionId};
 
 const PAGE_LIMIT: usize = 6_000;
 const TOKEN_LIMIT: usize = 96;
@@ -65,7 +65,7 @@ macro_rules! views {
 
 views! {
     CliCard(CliCard<'a>), RelayCard(SeatCard<'a>), ReadPage(CliCard<'a>), ReadEntry(ReadEntry<'a>),
-    Receipt(Receipt<'a>), Due(()), DueJson(()), Watch(Duration), Result(()), ResultJson(()),
+    Receipt(Receipt<'a>), RelayReceipt(Reply), Due(()), DueJson(()), Watch(Duration), Result(()), ResultJson(()),
     Why(Option<EntryNo>),
 }
 
@@ -81,6 +81,11 @@ pub struct Page {
     pub place: Place,
     pub order: u32,
     pub act_code: Option<String>,
+    /// The time that the step has left. Only a relay card has it.
+    pub left: Option<Duration>,
+    /// The seat still owes an answer. A seat that voted has a code too, because it can vote again.
+    /// Only a relay card has it.
+    pub due: Option<bool>,
     pub shown: Shown,
 }
 
@@ -101,6 +106,9 @@ pub struct DueData {
     pub holding: Vec<SeatId>,
     pub answered: usize,
     pub ruling: bool,
+    /// The number of the newest order.
+    pub order: u32,
+    pub no_answer: Vec<NoAnswer>,
     pub next: String,
 }
 
@@ -117,6 +125,7 @@ pub struct ResultData {
     pub against_text: Option<String>,
     pub open_objections: Vec<EntryNo>,
     pub facts_not_shown: usize,
+    pub no_answer: Vec<NoAnswer>,
     pub next: String,
 }
 
@@ -172,6 +181,7 @@ pub fn render(
         Request::RelayCard(seat) => view.relay(seat),
         Request::ReadEntry(read) => view.read(read),
         Request::Receipt(reply) => view.receipt(reply),
+        Request::RelayReceipt(reply) => Ok(view.relay_receipt(reply)),
         Request::Due(()) | Request::DueJson(()) => {
             view.due(matches!(request, Request::DueJson(())))
         }
@@ -191,7 +201,8 @@ fn step(talk: &Talk, number: u16) -> Option<&Step> {
 
 mod seal {
     use super::{
-        Action, Arrival, EntryNo, Order, Payload, Saved, StepKind, Talk, TrackId, Viewer, step,
+        Action, Arrival, EntryNo, Order, Payload, Place, Saved, SeatId, StepKind, Talk, TrackId,
+        Viewer, step,
     };
     use crate::entry::Author;
     use crate::talk::{Act, ResultData};
@@ -228,7 +239,11 @@ mod seal {
             (Action::Rule(_), Payload::Rule { .. }) | (_, Payload::Result(_)) => released(),
             (
                 _,
-                Payload::Open(_) | Payload::GivenOption | Payload::Order(_) | Payload::Stop { .. },
+                Payload::Open(_)
+                | Payload::GivenOption
+                | Payload::Order(_)
+                | Payload::Stop { .. }
+                | Payload::Silent { .. },
             ) => true,
             _ => false,
         };
@@ -293,7 +308,9 @@ mod seal {
         pub(super) fn control_label(self) -> Option<&'static str> {
             let lead = match &self.0.row.data.value {
                 Payload::Order(order) => order.lead,
-                Payload::Rule { lead, .. } | Payload::Stop { lead } => *lead,
+                Payload::Rule { lead, .. } | Payload::Stop { lead } | Payload::Silent { lead } => {
+                    *lead
+                }
                 _ => return None,
             };
             Some(if lead {
@@ -301,6 +318,14 @@ mod seal {
             } else {
                 "person, terminal"
             })
+        }
+
+        /// The seat that gives no answer, and the round.
+        pub(super) fn silent(self) -> Option<(SeatId, Place)> {
+            match &self.0.row.action {
+                Action::Silent(seat) => Some((*seat, self.0.row.place)),
+                _ => None,
+            }
         }
 
         pub(super) fn result(self) -> Option<&'a ResultData> {
@@ -316,6 +341,7 @@ mod seal {
                 Action::Open(_) => "question",
                 Action::Rule(_) => "ruling",
                 Action::Stop(_) => "stop",
+                Action::Silent(_) => "silent",
                 _ => "option",
             }
         }
@@ -429,6 +455,16 @@ impl<'a> View<'a> {
                         .is_some_and(|act| act.rev == key.rev)
             }
             Action::Order(_) => self.talk.orders().any(|(_, order)| order == id),
+            // An order voids it, and an answer of the seat takes its place.
+            Action::Silent(seat) => self
+                .talk
+                .tracks
+                .get(&self.track)
+                .and_then(|t| t.laps.get(&(place.step, place.lap)))
+                .is_some_and(|lap| {
+                    lap.silent.get(seat) == Some(&id)
+                        && !lap.latest.contains_key(&(*seat, SLOT.into()))
+                }),
             _ => true,
         }
     }
@@ -449,6 +485,15 @@ impl<'a> View<'a> {
         }
         if !entry.citations().is_empty() {
             write!(text, ", names {}", list(entry.citations(), ", "))?;
+        }
+        if let Some((seat, place)) = entry.silent() {
+            write!(
+                text,
+                ": {seat} gives no answer in step {} ({}). Saved by: {}.",
+                place.step,
+                self.talk.step_name(place).ok_or(ViewError::Row)?,
+                entry.control_label().ok_or(ViewError::Row)?
+            )?;
         }
         text.push('\n');
         if let Some(body) = entry.printed() {
@@ -560,6 +605,8 @@ impl<'a> View<'a> {
                 place,
                 order: self.talk.newest_order(),
                 act_code: None,
+                left: None,
+                due: None,
                 shown: Shown {
                     page: 0,
                     ids: vec![entry.id()],
@@ -606,7 +653,7 @@ impl Block {
     }
 }
 
-fn option_label(plan: &crate::talk::Start, id: EntryNo) -> Result<OptionId, ViewError> {
+fn option_label(plan: &Start, id: EntryNo) -> Result<OptionId, ViewError> {
     plan.options
         .iter()
         .find(|line| line.entry == id)
@@ -647,36 +694,25 @@ impl View<'_> {
             .iter()
             .filter(|s| roster.ruling || s.who.role != "decider")
             .count();
-        let name = match definition.name.as_str() {
-            "first" => "first vote",
-            "last" => "last vote",
-            "object" => "objections",
-            other => other,
-        };
-        let round = if definition.kind == StepKind::Discuss {
-            format!(
-                ", round {} of {}",
-                card.place.lap,
-                self.talk.format().laps()
-            )
-        } else {
-            String::new()
-        };
+        let name = self.talk.step_name(card.place).ok_or(ViewError::Row)?;
         let seal = match definition.kind {
             StepKind::Discuss => "open",
             StepKind::Vote if self.talk.ballots_released(self.track) => "open",
             StepKind::Collect if self.talk.close_for(card.place).is_some() => "open",
             _ => "sealed",
         };
-        let (used, _) = self.talk.time_used(self.track).ok_or(ViewError::Row)?;
-        let remaining = card.plan.limit.saturating_sub(used.saturating_add(elapsed));
-        let minutes = remaining.as_secs().div_ceil(60);
+        let minutes = self.left(card, elapsed)?.as_secs().div_ceil(60);
         Ok(format!(
-            "{}  {}  step {} of {steps}: {name}{round}  {seal}{page}  ends in {minutes} min\n",
+            "{}  {}  step {} of {steps}: {name}  {seal}{page}  ends in {minutes} min\n",
             self.name(),
             self.talk.format().name(),
             card.place.step
         ))
+    }
+
+    fn left(&self, card: &Card<'_>, elapsed: Duration) -> Result<Duration, ViewError> {
+        let (used, _) = self.talk.time_used(self.track).ok_or(ViewError::Row)?;
+        Ok(card.plan.limit.saturating_sub(used.saturating_add(elapsed)))
     }
 
     fn order_block(&self, number: u32, id: EntryNo) -> Result<Block, ViewError> {
@@ -934,6 +970,98 @@ impl View<'_> {
     }
 }
 
+fn say_rule(def: &Step, lap: u16) -> Option<&Say> {
+    def.say
+        .iter()
+        .find(|rule| rule.lap.is_none_or(|only| only == lap))
+}
+
+fn numbers(plan: &Start) -> String {
+    list(
+        plan.options
+            .iter()
+            .map(|line| format!("{}=NUMBER", line.label)),
+        " ",
+    )
+}
+
+/// One right first line for the present step.
+struct Example {
+    line: String,
+    range: Option<(i16, i16)>,
+}
+
+impl View<'_> {
+    /// An agent can copy this line, so it has no real number for a score.
+    fn example(&self) -> Option<Example> {
+        let Viewer::Seat(seat) = self.viewer else {
+            return None;
+        };
+        let (place, plan) = self.talk.current(self.track)?;
+        if !plan.eligible.contains(&seat) {
+            return None;
+        }
+        let rule = say_rule(step(self.talk, place.step)?, place.lap)?;
+        let kind = &rule.kind;
+        let (line, range) = match &rule.form {
+            Form::Score { range, .. } => (format!("{kind} {}", numbers(plan)), Some(*range)),
+            Form::Text { to, .. } => {
+                let line = match to.as_deref() {
+                    Some("objection") => {
+                        let debt = plan.debts.iter().find(|debt| debt.seat == seat)?;
+                        format!("{kind} --to {}", debt.objection)
+                    }
+                    Some(_) => format!("{kind} --to {}", plan.options.first()?.label),
+                    None => kind.clone(),
+                };
+                (line, None)
+            }
+            Form::Pick { .. } => return None,
+        };
+        Some(Example { line, range })
+    }
+
+    /// Say what is wrong with an answer, and show one right line if the form is wrong.
+    fn wrong_answer(&self, error: AnswerError, relay: bool) -> String {
+        let mut text = error.to_string();
+        let example = match error {
+            AnswerError::Form(_) | AnswerError::Template => self.example(),
+            _ => None,
+        };
+        if let Some(Example { line, range }) = example {
+            let how = match (relay, range.is_some()) {
+                (true, true) => "Use this first line:",
+                (true, false) => "Use this first line, and write your text on the next line:",
+                (false, true) => "Write this after the act code:",
+                (false, false) => {
+                    "Write this after the act code, and put your text on standard input:"
+                }
+            };
+            text.push('\n');
+            if let Some((low, high)) = range {
+                text.push_str(&format!(
+                    "Each NUMBER is a whole number from {low} to {high}. "
+                ));
+            }
+            text.push_str(&format!("{how}\n{line}"));
+        }
+        text
+    }
+
+    /// The answer to a runner. It repeats no text and no score, because the runner prints it.
+    /// It names no command, no word and no code, because an agent with no command also reads it.
+    fn relay_receipt(&self, reply: Reply) -> Output {
+        let text = match reply {
+            Reply::Saved(id) => format!("Saved as {id}."),
+            Reply::Late(id) => format!("Saved late as {id}. It does not count."),
+            Reply::Refused(Refusal::Answer(error)) => self.wrong_answer(error, true),
+            Reply::Refused(_) => "Not saved. Get a new card.".into(),
+            _ => "No new answer.".into(),
+        };
+        output(reply.exit(), text)
+    }
+}
+
 struct Template {
     head: String,
     body: String,
@@ -941,11 +1069,7 @@ struct Template {
 }
 
 fn template(view: &View<'_>, card: &Card<'_>, def: &Step) -> Result<Template, ViewError> {
-    let rule = def
-        .say
-        .iter()
-        .find(|rule| rule.lap.is_none_or(|lap| lap == card.place.lap))
-        .ok_or(ViewError::Row)?;
+    let rule = say_rule(def, card.place.lap).ok_or(ViewError::Row)?;
     let cite = if rule.because.is_some() {
         " --because ID"
     } else {
@@ -965,19 +1089,10 @@ fn template(view: &View<'_>, card: &Card<'_>, def: &Step) -> Result<Template, Vi
         None => String::new(),
     };
     let (head, body) = match &rule.form {
-        Form::Score { reason, .. } => {
-            let options = list(
-                card.plan
-                    .options
-                    .iter()
-                    .map(|line| format!("{}=NUMBER", line.label)),
-                " ",
-            );
-            (
-                format!("{} {options}{cite}", rule.kind),
-                format!("your reason, at most {reason} characters\n"),
-            )
-        }
+        Form::Score { reason, .. } => (
+            format!("{} {}{cite}", rule.kind, numbers(card.plan)),
+            format!("your reason, at most {reason} characters\n"),
+        ),
         Form::Text { chars, to, .. } => {
             let placeholder = format!("your text, at most {chars} characters\n");
             if to.as_deref() == Some("objection") {
@@ -993,6 +1108,14 @@ fn template(view: &View<'_>, card: &Card<'_>, def: &Step) -> Result<Template, Vi
         Form::Pick { .. } => return Err(ViewError::Row),
     };
     Ok(Template { head, body, hint })
+}
+
+/// The last line for a seat. It names no command, because a seat may have no right to run one.
+fn seat_ended(outcome: Outcome) -> String {
+    format!(
+        "This talk ended: {}.\nYour seat is finished. Stop here.\n",
+        outcome.name()
+    )
 }
 
 fn brief(def: &Step, lap: u16) -> Result<String, ViewError> {
@@ -1012,11 +1135,7 @@ fn brief(def: &Step, lap: u16) -> Result<String, ViewError> {
 impl View<'_> {
     fn inactive(&self, next: &str) -> String {
         if let Some(outcome) = self.ended() {
-            format!(
-                "This talk ended: {}. Run hall result {}.\n",
-                outcome.name(),
-                self.name()
-            )
+            seat_ended(outcome)
         } else {
             format!("No answer is due. Run {next}.\n")
         }
@@ -1073,7 +1192,11 @@ impl View<'_> {
             text.push_str(&self.inactive(&self.next(None, false)?));
         }
         let mut out = output(0, text);
-        out.page = Some(page_info(&card, 1, 1, ids));
+        out.page = Some(Page {
+            left: Some(self.left(&card, input.elapsed)?),
+            due: Some(card.due),
+            ..page_info(&card, 1, 1, ids)
+        });
         Ok(out)
     }
 
@@ -1212,6 +1335,8 @@ fn page_info(card: &Card<'_>, number: u16, pages: u16, ids: Vec<EntryNo>) -> Pag
         } else {
             None
         },
+        left: None,
+        due: None,
         shown: Shown {
             page: number,
             ids,
@@ -1267,9 +1392,12 @@ impl View<'_> {
                 writeln!(text, "RUN\n{}", self.next(Some(word), false)?)?;
                 text
             }
+            Reply::Refused(Refusal::Ended(outcome)) if request.word.is_some() => {
+                seat_ended(outcome)
+            }
             Reply::Refused(error) => {
                 let (message, next) = match error {
-                    Refusal::Answer(error) => (error.to_string(), next()?),
+                    Refusal::Answer(error) => (self.wrong_answer(error, false), next()?),
                     Refusal::Code => ("Not saved. Invalid act code.".into(), next()?),
                     Refusal::Form => ("Not saved. The form or target is not valid.".into(), next()?),
                     Refusal::NoTalk => ("No such talk.".into(), "hall watch".into()),
@@ -1282,6 +1410,7 @@ impl View<'_> {
                     Refusal::LeadRestart => ("The lead has used its restart for this step. A person can give this order.".into(), format!("hall order TEXT --talk {}", self.name())),
                     Refusal::WrongRun { current } => (format!("Not saved. The current run is {current}."), result()),
                     Refusal::NoRuling => ("Not saved. No ruling is due.".into(), result()),
+                    Refusal::NotDue => ("Not saved. This seat owes no answer in this step.".into(), format!("hall due {}", self.name())),
                     Refusal::Full => ("Not saved. The seat has reached its limit.".into(), format!("hall due {}", self.name())),
                     Refusal::Open => ("This talk is already open.".into(), format!("hall watch {}", self.name())),
                     Refusal::NewOrder { .. } => return Err(ViewError::Row),
@@ -1329,8 +1458,11 @@ impl View<'_> {
                 let after = if request.word.is_some() && !self.talk.roster().is_some_and(|r| r.stay)
                 {
                     "Stop here.".into()
+                } else if request.word.is_some() {
+                    let next = self.next(request.word, true)?;
+                    format!("Your seat is not finished. Run this now: {next}")
                 } else {
-                    format!("Run {}.", self.next(request.word, true)?)
+                    format!("Run {}.", self.next(None, true)?)
                 };
                 format!("{message}\n{after}\n")
             }
@@ -1396,6 +1528,8 @@ impl View<'_> {
             holding: due.holding,
             answered: due.answered,
             ruling: due.ruling,
+            order: self.talk.newest_order(),
+            no_answer: self.talk.no_answers(self.track),
             next,
         })
     }
@@ -1405,13 +1539,14 @@ impl View<'_> {
         let mut out = output(
             0,
             format!(
-                "{} step {}, round {}\nAnswered: {}.\nDue: {}.\nHolds the step: {}.\n{}Run {}.\n",
+                "{} step {}, round {}\nAnswered: {}.\nDue: {}.\nHolds the step: {}.\n{}{}Run {}.\n",
                 due.talk,
                 due.step,
                 due.lap,
                 due.answered,
                 seats(&due.seats),
                 seats(&due.holding),
+                no_answer_lines(&due.no_answer),
                 if due.ruling { "A ruling is due.\n" } else { "" },
                 due.next
             ),
@@ -1470,6 +1605,7 @@ impl View<'_> {
                     against_text: None,
                     open_objections: Vec::new(),
                     facts_not_shown: 0,
+                    no_answer: self.talk.no_answers(self.track),
                     next,
                 })));
             }
@@ -1490,12 +1626,9 @@ impl View<'_> {
         let ruling = saved
             .ruling
             .filter(|(id, _)| self.entry(*id).is_some() && self.in_force(*id));
+        let top = last.map_or(&[][..], |tally| &tally.top);
         let next = if saved.outcome.is_none() {
-            let choice = self
-                .talk
-                .current(self.track)
-                .and_then(|(_, plan)| plan.options.first())
-                .map_or_else(|| "none".into(), |line| line.label.to_string());
+            let choice = winner(top).map_or_else(|| "LETTER".into(), |o| o.to_string());
             format!("hall rule {}-o{} {choice}", self.name(), self.run()?)
         } else {
             self.reopen_command()
@@ -1518,7 +1651,7 @@ impl View<'_> {
             if let Some(body) = &against_text {
                 writeln!(text, "{body}")?;
             }
-        } else if last.is_some_and(|tally| tally.top.len() == 1) {
+        } else if winner(top).is_some() {
             writeln!(text, "No last ballot prefers another option.")?;
         }
         let ruling_reason = ruling
@@ -1533,12 +1666,12 @@ impl View<'_> {
             if let Some(body) = &ruling_reason {
                 writeln!(text, "{body}")?;
             }
-            if let Some(tally) = last
-                && (tally.top.len() != 1 || choice != tally.top.first().copied())
-            {
+            if last.is_some() && (winner(top).is_none() || choice != winner(top)) {
                 writeln!(text, "The ruling differs from the count.")?;
             }
         }
+        let no_answer = self.talk.no_answers(self.track);
+        text.push_str(&no_answer_lines(&no_answer));
         let objections = if open_objections.is_empty() {
             "none".into()
         } else {
@@ -1546,9 +1679,17 @@ impl View<'_> {
         };
         writeln!(
             text,
-            "Open objections: {objections}.\nFacts the hall showed to no member of the group: {}.\nRun {next}.",
+            "Open objections: {objections}.\nFacts the hall showed to no member of the group: {}.",
             saved.facts_not_shown
         )?;
+        if saved.outcome.is_none() && top.len() > 1 {
+            writeln!(
+                text,
+                "Equal at the top: {}. Choose one of them for LETTER.",
+                list(top, ", ")
+            )?;
+        }
+        writeln!(text, "Run {next}.")?;
         let mut out = output(0, text);
         if json {
             out.data = Some(Data::Result(Box::new(ResultData {
@@ -1563,6 +1704,7 @@ impl View<'_> {
                 against_text,
                 open_objections,
                 facts_not_shown: saved.facts_not_shown,
+                no_answer,
                 next,
             })));
         }
@@ -1575,6 +1717,35 @@ fn seats(seats: &[SeatId]) -> String {
         "none".into()
     } else {
         list(seats, ", ")
+    }
+}
+
+fn no_answer_lines(rounds: &[NoAnswer]) -> String {
+    rounds
+        .iter()
+        .map(|round| {
+            let mut line = format!(
+                "No answer in step {} ({}): {}.",
+                round.step,
+                round.name,
+                seats(&round.seats)
+            );
+            for (who, said) in [("The lead", &round.by_lead), ("A person", &round.by_person)] {
+                if !said.is_empty() {
+                    line.push_str(&format!(" {who} saved this for {}.", seats(said)));
+                }
+            }
+            line.push('\n');
+            line
+        })
+        .collect()
+}
+
+/// The one option with the most points. A tie has none.
+fn winner(top: &[OptionId]) -> Option<OptionId> {
+    match top {
+        [one] => Some(*one),
+        _ => None,
     }
 }
 

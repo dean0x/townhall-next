@@ -150,6 +150,8 @@ pub enum Action {
     Order(RequestId),
     Rule(RequestId),
     Stop(RequestId),
+    /// This seat gives no answer in this round. The lead or a person says it.
+    Silent(SeatId),
     Record {
         kind: String,
     },

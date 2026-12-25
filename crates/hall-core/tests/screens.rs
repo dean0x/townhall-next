@@ -752,7 +752,25 @@ fn relay_card_matches_the_complete_screen() {
     )
     .unwrap();
     assert_eq!(out.text, RELAY);
-    assert_eq!(out.page.unwrap().pages, 1);
+    let page = out.page.unwrap();
+    assert_eq!((page.pages, page.left), (1, Some(Duration::from_secs(600))));
+    for (used, left) in [(90, 510), (599, 1), (700, 0)] {
+        let elapsed = Duration::from_secs(used);
+        let later = SeatCard {
+            elapsed,
+            ..card(11)
+        };
+        let out = render(
+            &f.talk,
+            MAIN,
+            Viewer::Seat(seat(11)),
+            Request::RelayCard(later),
+        );
+        assert_eq!(
+            out.unwrap().page.unwrap().left,
+            Some(Duration::from_secs(left))
+        );
+    }
 }
 
 fn full_body(chars: usize, tag: u64) -> String {

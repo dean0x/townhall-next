@@ -23,14 +23,7 @@ pub fn configure(home: &Home) -> Result<Hooks, Error> {
         return Ok(Hooks::default());
     };
     let stage = match hold.as_str() {
-        "" | "short_idle" | "short_wait" | "reserve_one" | "file_table" => {
-            return Ok(Hooks::default());
-        }
-        "before_replay" => {
-            let gate = gate(home, &sink).map_err(|_| fail())?;
-            if !hold_at(&gate, &hold) {
-                return Err(fail());
-            }
+        "" | "short_idle" | "short_wait" | "reserve_one" | "file_table" | "before_replay" => {
             return Ok(Hooks::default());
         }
         "before_commit" => CommitStage::BeforeCommit,
@@ -47,6 +40,17 @@ pub fn configure(home: &Home) -> Result<Hooks, Error> {
             !hold_at(&gate, &hold)
         })),
     })
+}
+
+pub fn before_replay(home: &Home) -> Result<(), Error> {
+    const HOLD: &str = "before_replay";
+    let Some(sink) = std::env::var_os("HALL_TEST_EVENTS").filter(|_| enabled(HOLD)) else {
+        return Ok(());
+    };
+    if gate(home, &sink).is_ok_and(|gate| hold_at(&gate, HOLD)) {
+        return Ok(());
+    }
+    Err(Error::Start("The test did not release the replay.".into()))
 }
 
 fn gate(home: &Home, sink: &std::ffi::OsStr) -> std::io::Result<UnixDatagram> {

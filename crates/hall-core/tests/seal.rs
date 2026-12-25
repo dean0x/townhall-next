@@ -4,10 +4,10 @@ mod support;
 
 use std::time::Duration;
 
-use hall_core::engine::{Control, Input, Refusal, Reply, Rule, Stop};
+use hall_core::engine::{Control, Input, Refusal, Reply, Rule, Silent, Stop};
 use hall_core::entry::{EntryNo, SeatId};
 use hall_core::talk::{MAIN, Outcome, Talk};
-use hall_core::text::OptionId;
+use hall_core::text::{AnswerError, Fault, OptionId};
 use hall_core::view::{
     CliCard, Data, Output, ReadEntry, Receipt, Request, SeatCard, ViewError, ViewKind, Viewer,
     render,
@@ -266,6 +266,9 @@ fn examine_counts(out: &Output, stage: Stage, kind: ViewKind, samples: &[Sample]
             }
         }
         (ViewKind::DueJson, Some(Data::Due(data))) => {
+            for round in &data.no_answer {
+                assert!(round.step < data.step, "Open step: {stage:?}");
+            }
             for sample in samples {
                 examine(&data.talk, sample, Seen::None, stage, kind);
                 examine(&data.next, sample, Seen::None, stage, kind);
@@ -336,7 +339,13 @@ fn check(talk: &Talk, stage: Stage, samples: &[Sample], refusal: Reply) {
                             (receipt(Reply::Saved(s.id), true), None),
                         ]
                     })
-                    .chain([(receipt(refusal, false), None)])
+                    .chain([refusal, WRONG_ANSWER].map(|reply| (receipt(reply, false), None)))
+                    .collect(),
+                ViewKind::RelayReceipt => samples
+                    .iter()
+                    .map(|s| Reply::Saved(s.id))
+                    .chain([refusal, WRONG_ANSWER])
+                    .map(|reply| (Request::RelayReceipt(reply), None))
                     .collect(),
                 ViewKind::Due => vec![(Request::Due(()), None)],
                 ViewKind::DueJson => vec![(Request::DueJson(()), None)],
@@ -476,6 +485,7 @@ fn stop(play: &mut Play) {
 }
 
 const BAD_CODE: Reply = Reply::Refused(Refusal::Code);
+const WRONG_ANSWER: Reply = Reply::Refused(Refusal::Answer(AnswerError::Form(Fault::Word)));
 
 #[test]
 fn every_view_keeps_each_batch_sealed_until_its_release() {
@@ -548,4 +558,44 @@ fn stop_releases_vote_history_but_not_an_unfinished_collect() {
     vote(&mut play, &mut samples, 1, 0, First);
     stop(&mut play);
     check(&play.talk, Stage::StoppedVote, &samples, BAD_CODE);
+}
+
+#[test]
+fn a_closed_step_names_its_silent_seat_and_no_sealed_text() {
+    let mut play = Play::open(3, false, 27);
+    let mut samples = Vec::new();
+    for n in 1..=3 {
+        collect(&mut play, &mut samples, n, Facts, "fact");
+    }
+    collect(&mut play, &mut samples, 1, Options, "option");
+    play.pass_due();
+    vote(&mut play, &mut samples, 1, 0, First);
+    vote(&mut play, &mut samples, 2, 1, First);
+    check(&play.talk, Stage::First, &samples, BAD_CODE);
+    play.send_at(Input::Limit(MAIN), 600);
+    let due = render(&play.talk, MAIN, Viewer::Person, Request::Due(())).unwrap();
+    assert!(due.text.contains("No answer in step 3 (first vote): s3."));
+    check(&play.talk, Stage::Object, &samples, BAD_CODE);
+}
+
+#[test]
+fn a_silent_act_shows_no_sealed_text() {
+    let mut play = Play::open(3, false, 27);
+    let mut samples = Vec::new();
+    for n in 1..=3 {
+        collect(&mut play, &mut samples, n, Facts, "fact");
+    }
+    collect(&mut play, &mut samples, 1, Options, "option");
+    play.pass_due();
+    vote(&mut play, &mut samples, 1, 0, First);
+    let reply = play.send(Input::Silent(Silent {
+        track: MAIN,
+        seat: seat(3),
+        actor: Control::Terminal,
+        at: None,
+    }));
+    assert_eq!(reply.exit(), 0);
+    check(&play.talk, Stage::First, &samples, reply);
+    vote(&mut play, &mut samples, 2, 1, First);
+    check(&play.talk, Stage::Object, &samples, reply);
 }

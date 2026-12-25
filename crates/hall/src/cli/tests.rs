@@ -45,6 +45,18 @@ fn text_answers_refuse_terminal_input_without_reading() {
 }
 
 #[test]
+fn a_list_of_facts_can_have_spaces_after_its_commas() {
+    let line = "say code score --because e4, e5 , e6 A=8 B=3";
+    let args: Vec<_> = line.split(' ').map(OsString::from).collect();
+    let (result, _) = parse(&args, &mut io::empty(), false);
+    let Ok(Action::Send(Command::Say { head, .. })) = result else {
+        panic!("The command is refused.");
+    };
+    let right = ["score", "A=8", "B=3", "--because", "e4,", "e5", ",", "e6"];
+    assert_eq!(head, right);
+}
+
+#[test]
 fn a_pipe_is_read_for_a_score_but_not_for_a_pass() {
     let mut input = Cursor::new(b"This option costs less.");
     assert_eq!(body(&mut input, false, &["pass"]).as_deref(), Ok(""));
@@ -89,10 +101,78 @@ fn default_open_width_is_five_and_seats_are_a_format_value() {
     let (result, _) = parse(&args, &mut io::empty(), false);
     assert!(matches!(
         result,
-        Ok(Some(Command::Open {
+        Ok(Action::Send(Command::Open {
             width: 5,
             seats: 2,
             ..
         }))
     ));
+}
+
+#[test]
+fn a_runner_has_at_most_five_agents_at_a_time_by_default() {
+    let args = ["run", "tabcd", "--claude", "opus=9"].map(OsString::from);
+    let (result, _) = parse(&args, &mut io::empty(), false);
+    assert!(matches!(
+        result,
+        Ok(Action::Carry(Options { width: 5, .. }))
+    ));
+}
+
+#[test]
+fn the_help_names_each_flag_that_the_parser_takes() {
+    for spec in SPECS {
+        let shown: BTreeSet<_> = spec
+            .form
+            .split(['[', ']', ' '])
+            .filter(|word| word.starts_with("--"))
+            .collect();
+        let taken: BTreeSet<_> = spec.flags.iter().map(|(flag, _)| *flag).collect();
+        assert_eq!(shown, taken, "{}", spec.word);
+    }
+}
+
+#[test]
+fn no_codex_keeps_the_seats_and_their_order() {
+    let args = [
+        "run",
+        "tabcd",
+        "--codex",
+        "default=2",
+        "--claude",
+        "opus=1",
+        "--codex",
+        "small=1",
+        "--claude",
+        "haiku=2",
+        "--no-codex",
+    ]
+    .map(OsString::from);
+    let models = |args: &[OsString]| match parse(args, &mut io::empty(), false).0 {
+        Ok(Action::Carry(options)) => options
+            .models
+            .into_iter()
+            .map(|(program, model, n)| format!("{} {model} {n}", program.name()))
+            .collect::<Vec<_>>(),
+        _ => panic!("The line has no models."),
+    };
+    assert_eq!(
+        models(&args[..10]),
+        [
+            "claude opus 1",
+            "claude haiku 2",
+            "codex default 2",
+            "codex small 1"
+        ]
+    );
+    assert_eq!(
+        models(&args),
+        [
+            "claude opus 1",
+            "claude haiku 2",
+            "claude opus 1",
+            "claude haiku 1",
+            "claude opus 1"
+        ]
+    );
 }

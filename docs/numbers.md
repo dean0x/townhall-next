@@ -41,3 +41,24 @@ On the same computer and date, with the debug build:
 - 50 rounds with 200 ballots and four orders at the same time: 1,483 ballots saved, 8,517 refused. No old ballot counted.
 
 A kill is not a loss of power. No test fills a real disk.
+
+## A small model alone
+Date: 2026-12-25. Model: Claude Haiku 5.5. Each agent gets one line, "Run `hall next WORD` and do what it says.", and no other help. The plan is 4 talks with 5 seats, one talk after the other.
+
+A part is one agent, from its first card to the end of the talk. It is whole if the agent gave a valid entry in each step that asked for one. A pass in a vote does not count.
+
+| | Run 1 | Run 2 |
+|---|---|---|
+| Code | `cb1b8ef` | `70cfe2e` |
+| Starts | 5 of 20 | 20 of 20 |
+| Whole parts, goal 18 of 20 | 0 of 5, not finished | **5 of 20, goal missed** |
+| Reported tokens | 207,000 (4 of 5 starts) | 1,722,218 |
+| Reported cost | $0.0088 (4 of 5 starts) | $0.0603 |
+
+**Run 1** was stopped in the first talk. One agent ended after its first step, and the others waited for it. The talk had no result, so no part is whole. The summary of the test printed "4 of 5", because it did not look at the result then.
+
+After run 1, two texts changed: the answer to a saved entry, and the end of a wait. Both now say that the seat is not finished. The test also no longer waits for an agent that ended. So run 2 is no independent proof of the old texts, and the two runs can not be compared directly.
+
+**Run 2:** 19 of 20 agents came to the end of their talk. 14 of them passed in the first vote, and this is the reason for the missed goal. Why they passed is not proved. One agent stopped in step 2: it wrote a second command after its answer, and its permission rule refused the call. Three talks ended with too few votes, and one had an answer.
+
+The number of whole parts is an open point for the next milestone.

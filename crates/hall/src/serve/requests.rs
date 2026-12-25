@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use hall_core::engine::{Control, Refusal, Reply};
-use hall_core::entry::{RequestId, SeatId, TalkId};
+use hall_core::entry::{Place, RequestId, SeatId, TalkId};
 use hall_core::integrity::word;
 use hall_core::talk::MAIN;
 use hall_core::text::{Field, escape};
@@ -190,12 +190,14 @@ impl Dispatch {
         #[cfg(debug_assertions)]
         super::probe::event("queued");
         let answer = answer.await.map_err(|_| writer::Error::Offline)?;
-        if matches!(answer, Err(writer::Error::NoTalk)) && matches!(who, Who::Code(..)) {
+        if matches!(answer, Err(writer::Error::NoTalk))
+            && matches!(who, Who::Code(..) | Who::Relay(_))
+        {
             return Err(Refused::Code);
         }
         match answer? {
             Answered::Opened(open) => Ok(opened(open)),
-            Answered::View(view) => output(view),
+            Answered::View(view) => output(*view),
             Answered::Act(Reply::Refused(Refusal::Code), _) => Err(Refused::Code),
             Answered::Act(reply, saved) => receipt(&saved, reply, who),
         }
@@ -279,22 +281,13 @@ impl Dispatch {
                     .split_once('-')
                     .and_then(|(id, _)| talk_id(id).ok())
                     .ok_or(Refused::Code)?;
-                let (answer, pass) = if matches!(source, Source::Relay) {
-                    let pass = body.trim() == "pass";
-                    (Answer::Relay(body), pass)
+                let (answer, who) = if matches!(source, Source::Relay) {
+                    (Answer::Relay(body), Who::Relay(code.clone()))
                 } else {
                     let pass = head == ["pass"];
-                    (Answer::Cli { head, body }, pass)
+                    (Answer::Cli { head, body }, Who::Code(code.clone(), pass))
                 };
-                (
-                    id,
-                    Call::Say {
-                        code: code.clone(),
-                        answer,
-                        door,
-                    },
-                    Who::Code(code, pass),
-                )
+                (id, Call::Say { code, answer, door }, who)
             }
             Command::Order {
                 talk,
@@ -358,16 +351,29 @@ impl Dispatch {
                     Who::Control(actor),
                 )
             }
+            Command::Silent {
+                talk,
+                seat,
+                at,
+                lead,
+            } => {
+                let talk = talk_id(&talk)?;
+                let actor = self.control(need, &talk, source, lead).await?;
+                let at = at.map(|at| {
+                    let place = Place {
+                        track: MAIN,
+                        run: at.run,
+                        step: at.step,
+                        lap: at.lap,
+                    };
+                    (place, at.order)
+                });
+                (talk, Call::Silent { seat, actor, at }, Who::Control(actor))
+            }
             Command::Run { talk, lead } => {
                 let talk = talk_id(&talk)?;
                 self.control(need, &talk, source, lead).await?;
-                return Ok(Response::text(
-                    2,
-                    format!(
-                        "Run is not yet possible in this version. Run hall due {}.",
-                        talk.as_str()
-                    ),
-                ));
+                return can_run(&self.active(talk).await?.saved);
             }
             Command::Due {
                 talk,
@@ -567,7 +573,43 @@ pub enum Who {
     Person,
     Seat(SeatId),
     Code(String, bool),
+    Relay(String),
     Control(Control),
+}
+
+/// The answer to a runner.
+fn relayed(saved: &Loaded, reply: Reply, code: &str) -> Result<Response> {
+    let viewer = saved
+        .talk
+        .act_seat(code, &saved.key)
+        .map_or(Viewer::Person, Viewer::Seat);
+    let mut response = render(saved, viewer, view::Request::RelayReceipt(reply))?;
+    if let Reply::Saved(id) | Reply::Late(id) = reply {
+        response.data = Some(json!({"entry":id}));
+    }
+    Ok(response)
+}
+
+/// The answer has data only if a runner has work to do.
+fn can_run(saved: &Loaded) -> Result<Response> {
+    let id = saved.talk.id().as_str();
+    let due = saved.talk.due(MAIN).ok_or(writer::Error::Damaged)?;
+    let roster = saved.talk.roster().ok_or(writer::Error::Damaged)?;
+    if saved.ended {
+        return Ok(Response::text(
+            3,
+            format!("{id} ended. Run hall result {id}."),
+        ));
+    }
+    if due.ruling && due.seats.is_empty() {
+        return Ok(Response::text(
+            0,
+            format!("{id} waits for a ruling. Run hall result {id}."),
+        ));
+    }
+    let mut response = Response::text(0, format!("{id} is open. Run hall due {id}."));
+    response.data = Some(json!({"seats":roster.seats.len()}));
+    Ok(response)
 }
 
 fn receipt(saved: &Loaded, reply: Reply, who: Who) -> Result<Response> {
@@ -579,6 +621,7 @@ fn receipt(saved: &Loaded, reply: Reply, who: Who) -> Result<Response> {
             Some(seat) => (Viewer::Seat(seat), pass),
             None => (Viewer::Person, false),
         },
+        Who::Relay(code) => return relayed(saved, reply, &code),
     };
     let word = match viewer {
         Viewer::Seat(seat) => Some(word(saved.talk.id(), Some(seat), &saved.key)),
@@ -638,8 +681,12 @@ fn output(view: view::Output) -> Result<Response> {
     response.data = if let Some(data) = view.data {
         Some(serde_json::to_value(data).map_err(|_| writer::Error::Damaged)?)
     } else {
-        view.page
-            .map(|page| json!({"pages":page.pages,"code":page.act_code}))
+        view.page.map(|page| match page.left.zip(page.due) {
+            Some((left, due)) => {
+                json!({"pages":page.pages,"code":page.act_code,"left":left.as_secs(),"due":due})
+            }
+            None => json!({"pages":page.pages,"code":page.act_code}),
+        })
     };
     Ok(response)
 }

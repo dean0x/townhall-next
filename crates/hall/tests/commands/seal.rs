@@ -18,6 +18,7 @@ const KEYS: &[&str] = &[
     "holding",
     "answered",
     "ruling",
+    "order",
     "next",
     "ready",
     "outcome",
@@ -27,6 +28,7 @@ const KEYS: &[&str] = &[
     "against_text",
     "open_objections",
     "facts_not_shown",
+    "no_answer",
 ];
 const EMPTY: &[&str] = &["first", "last", "outcome", "against_text", "ruling_reason"];
 
@@ -202,11 +204,13 @@ impl<'a> Talk<'a> {
             (vec!["help"], 0),
             (vec!["serve"], 0),
             (vec!["serve", "--stop"], 5),
-            (vec!["run", t, "--lead", self.lead], 2),
+            (vec!["run", t, "--claude", "opus=1"], 5),
+            (vec!["run", t, "--claude", "opus=1", "--lead", self.lead], 2),
             (vec!["verify", t], 0),
             (vec!["due", t, "--words"], 5),
             (vec!["order", "Change the brief.", "--talk", t], 5),
             (vec!["stop", t], 5),
+            (vec!["silent", t, "s2"], 5),
             (
                 vec!["rule", &format!("{t}-o{run_no}"), "A", "--lead", self.lead],
                 3,
@@ -285,7 +289,7 @@ fn real_commands_keep_values_sealed_until_release() {
         names,
         BTreeSet::from([
             "due", "help", "join", "next", "open", "order", "read", "result", "rule", "run", "say",
-            "serve", "stop", "verify", "watch", "why",
+            "serve", "silent", "stop", "verify", "watch", "why",
         ])
     );
 

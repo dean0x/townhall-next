@@ -194,6 +194,7 @@ fn join_script(c: char) -> Option<u8> {
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
+    iter::Peekable,
 };
 
 use crate::entry::{Author, EntryNo};
@@ -230,7 +231,7 @@ impl<'a> Text<'a> {
 
     fn from_checked(text: &'a str) -> Result<Self, AnswerError> {
         if text.trim().is_empty() {
-            return Err(AnswerError::Form);
+            return Err(Fault::NoText.into());
         }
         if text.split('\n').take(9).count() > 8 {
             return Err(AnswerError::TooManyLines);
@@ -239,16 +240,10 @@ impl<'a> Text<'a> {
     }
 
     pub fn check_limit(self, max: usize) -> Result<(), AnswerError> {
-        let mut left = max;
-        for (n, line) in self.0.split('\n').enumerate() {
-            let new_line = usize::from(n != 0);
-            left = left.checked_sub(new_line).ok_or(AnswerError::TooLong)?;
-            if line.chars().take(left.saturating_add(1)).count() > left {
-                return Err(AnswerError::TooLong);
-            }
-            left = left
-                .checked_sub(escape(line).chars().count())
-                .ok_or(AnswerError::TooLong)?;
+        let lines = self.0.split('\n').map(|line| escape(line).chars().count());
+        let size = lines.sum::<usize>() + self.0.matches('\n').count();
+        if size > max {
+            return Err(AnswerError::TooLong { size, max });
         }
         Ok(())
     }
@@ -270,7 +265,7 @@ impl serde::Serialize for OptionId {
 impl<'de> serde::Deserialize<'de> for OptionId {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let value = <String as serde::Deserialize>::deserialize(deserializer)?;
-        Self::parse(&value).map_err(serde::de::Error::custom)
+        Self::parse(&value).ok_or_else(|| serde::de::Error::custom("An option is one letter."))
     }
 }
 
@@ -279,10 +274,10 @@ impl OptionId {
         letter.is_ascii_uppercase().then_some(Self(letter))
     }
 
-    fn parse(token: &str) -> Result<Self, AnswerError> {
+    fn parse(token: &str) -> Option<Self> {
         match token.as_bytes() {
-            &[letter] => Self::new(letter).ok_or(AnswerError::Form),
-            _ => Err(AnswerError::Form),
+            &[letter] => Self::new(letter),
+            _ => None,
         }
     }
 }
@@ -356,30 +351,92 @@ impl<'a> AnswerInput<'a> {
     }
 }
 
+/// What follows the first word on the first line, without the flags.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Rest {
+    Nothing,
+    Scores,
+    Words,
+    ScoresAndWords,
+}
+
+/// A small model writes "Pass." or a pass with a sentence.
+pub fn is_pass(word: &str) -> bool {
+    word.trim_matches(|sign: char| !sign.is_ascii_alphanumeric())
+        .eq_ignore_ascii_case("pass")
+}
+
 impl<'a> CheckedAnswer<'a> {
+    /// The first word and the form of the rest of its line.
+    /// The step compares them with its own form before the parser reads the parts.
+    pub fn opening(&self) -> (&'a str, Rest) {
+        match self.0 {
+            AnswerInput::Cli { head, .. } => opening(head.iter().copied()),
+            AnswerInput::Relay(source) => opening(first_line(source).0.split_ascii_whitespace()),
+        }
+    }
+
     pub fn parse(self) -> Result<Answer<'a>, AnswerError> {
         const MAX_BYTES: usize = 1024 * 1024;
         match self.0 {
             AnswerInput::Cli { head, body } => {
                 let mut left = MAX_BYTES
                     .checked_sub(body.len())
-                    .ok_or(AnswerError::TooLong)?;
+                    .ok_or(AnswerError::TooBig)?;
                 for arg in head {
                     left = left
                         .checked_sub(arg.len().saturating_add(1))
-                        .ok_or(AnswerError::TooLong)?;
+                        .ok_or(AnswerError::TooBig)?;
                 }
                 parse_answer(head.iter().copied(), body, true)
             }
             AnswerInput::Relay(source) => {
                 if source.len() > MAX_BYTES {
-                    return Err(AnswerError::TooLong);
+                    return Err(AnswerError::TooBig);
                 }
                 let (head, body) = first_line(source);
                 parse_answer(head.split_ascii_whitespace(), body, false)
             }
         }
     }
+}
+
+fn opening<'a>(tokens: impl Iterator<Item = &'a str>) -> (&'a str, Rest) {
+    let mut tokens = tokens.peekable();
+    let word = tokens.next().unwrap_or_default();
+    let mut rest = Rest::Nothing;
+    while let Some(token) = tokens.next() {
+        if token.starts_with("--") {
+            let value = flag_value(token, &mut tokens);
+            // This list is not whole. The parser names its flag.
+            if value.ends_with(',') {
+                break;
+            }
+        } else if token.contains('=') {
+            rest = Rest::Scores;
+        } else if rest == Rest::Scores {
+            return (word, Rest::ScoresAndWords);
+        } else {
+            return (word, Rest::Words);
+        }
+    }
+    (word, rest)
+}
+
+/// Read the value of a flag. A list of facts can have spaces around its commas.
+fn flag_value<'a>(flag: &str, tokens: &mut Peekable<impl Iterator<Item = &'a str>>) -> String {
+    let mut value = tokens.next().unwrap_or_default().to_owned();
+    if flag == "--because" {
+        while let Some(more) = tokens.next_if(|next| goes_on(&value, next)) {
+            value.push_str(more);
+        }
+    }
+    value
+}
+
+/// Whether the next word belongs to this list of facts.
+pub fn goes_on(list: &str, next: &str) -> bool {
+    !next.starts_with("--") && (list.ends_with(',') || next.starts_with(','))
 }
 
 #[derive(Default)]
@@ -389,14 +446,15 @@ struct Head<'a> {
     words: Vec<&'a str>,
 }
 
-fn read_head<'a>(mut tokens: impl Iterator<Item = &'a str>) -> Result<Head<'a>, AnswerError> {
+fn read_head<'a>(tokens: impl Iterator<Item = &'a str>) -> Result<Head<'a>, AnswerError> {
+    let mut tokens = tokens.peekable();
     let mut head = Head::default();
     while let Some(token) = tokens.next() {
         if template_token(token) {
             return Err(AnswerError::Template);
         }
         if token.starts_with("--") {
-            set_flag(&mut head, token, tokens.next().ok_or(AnswerError::Form)?)?;
+            set_flag(&mut head, token, &flag_value(token, &mut tokens))?;
         } else {
             head.words.push(token);
         }
@@ -411,38 +469,34 @@ fn set_flag(head: &mut Head<'_>, flag: &str, value: &str) -> Result<(), AnswerEr
     match flag {
         "--to" if head.to.is_none() => {
             let target = if value.starts_with('e') {
-                Target::Entry(entry_no(value)?)
+                entry_no(value).map(Target::Entry)
             } else {
-                Target::Option(OptionId::parse(value)?)
+                OptionId::parse(value).map(Target::Option)
             };
-            head.to = Some(target);
+            head.to = Some(target.ok_or(Fault::To)?);
         }
         "--because" if head.because.is_empty() => {
             let mut seen = BTreeSet::new();
 
             for id in value.split(',') {
-                let id = entry_no(id)?;
+                let id = entry_no(id).ok_or(Fault::Because)?;
                 if !seen.insert(id) {
-                    return Err(AnswerError::Form);
+                    return Err(Fault::Because.into());
                 }
                 head.because.push(id);
             }
         }
-        _ => return Err(AnswerError::Form),
+        _ => return Err(Fault::Flag.into()),
     }
     Ok(())
 }
 
-fn entry_no(value: &str) -> Result<EntryNo, AnswerError> {
-    let digits = value.strip_prefix('e').ok_or(AnswerError::Form)?;
+fn entry_no(value: &str) -> Option<EntryNo> {
+    let digits = value.strip_prefix('e')?;
     if !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(AnswerError::Form);
+        return None;
     }
-    digits
-        .parse()
-        .ok()
-        .and_then(EntryNo::new)
-        .ok_or(AnswerError::Form)
+    digits.parse().ok().and_then(EntryNo::new)
 }
 
 fn parse_answer<'a>(
@@ -450,27 +504,27 @@ fn parse_answer<'a>(
     body: &'a str,
     cli: bool,
 ) -> Result<Answer<'a>, AnswerError> {
-    let kind = tokens.next().ok_or(AnswerError::Form)?;
+    let kind = tokens.next().ok_or(Fault::Word)?;
     let mut chars = kind.bytes();
     if !chars.next().is_some_and(|b| b.is_ascii_lowercase())
         || !chars.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
     {
-        return Err(AnswerError::Form);
+        return Err(Fault::Word.into());
+    }
+    if kind == "pass" {
+        return if tokens.next().is_none() && body.trim().is_empty() {
+            Ok(Answer::Pass)
+        } else {
+            Err(Fault::Pass.into())
+        };
     }
     let head = read_head(tokens)?;
-    match kind {
-        "pass"
-            if head.words.is_empty()
-                && head.to.is_none()
-                && head.because.is_empty()
-                && body.trim().is_empty() =>
-        {
-            Ok(Answer::Pass)
-        }
-        "pass" => Err(AnswerError::Form),
-        _ if head.words.is_empty() => parse_texts(kind, head, body, cli),
-        _ if head.to.is_none() => parse_ballot(kind, head, body),
-        _ => Err(AnswerError::Form),
+    if head.words.is_empty() {
+        parse_texts(kind, head, body, cli)
+    } else if head.to.is_none() {
+        parse_ballot(kind, head, body)
+    } else {
+        Err(Fault::To.into())
     }
 }
 
@@ -480,7 +534,7 @@ fn parse_ballot<'a>(
     body: &'a str,
 ) -> Result<Answer<'a>, AnswerError> {
     if body.lines().any(|line| line == "---") {
-        return Err(AnswerError::Form);
+        return Err(Fault::Separator.into());
     }
     let body = strip_eol(body);
     let because = head.because;
@@ -491,7 +545,7 @@ fn parse_ballot<'a>(
         let option = if *choice == "none" {
             None
         } else {
-            Some(OptionId::parse(choice)?)
+            Some(OptionId::parse(choice).ok_or(Fault::Numbers)?)
         };
         return Ok(Answer::Pick {
             kind,
@@ -502,10 +556,11 @@ fn parse_ballot<'a>(
     }
     let mut scores = BTreeMap::new();
     for word in head.words {
-        let (option, score) = word.split_once('=').ok_or(AnswerError::Form)?;
-        let score = score.parse().map_err(|_| AnswerError::Form)?;
-        if scores.insert(OptionId::parse(option)?, score).is_some() {
-            return Err(AnswerError::Form);
+        let (option, score) = word.split_once('=').ok_or(Fault::Numbers)?;
+        let option = OptionId::parse(option).ok_or(Fault::Numbers)?;
+        let score = score.parse().map_err(|_| Fault::Numbers)?;
+        if scores.insert(option, score).is_some() {
+            return Err(Fault::Numbers.into());
         }
     }
     let reason = if body.is_empty() {
@@ -528,7 +583,7 @@ fn parse_texts<'a>(
     cli: bool,
 ) -> Result<Answer<'a>, AnswerError> {
     let mut parts = parts(body);
-    let first = parts.next().ok_or(AnswerError::Form)?;
+    let first = parts.next().ok_or(Fault::NoText)?;
     let first = if cli && head.to.is_none() && head.because.is_empty() && has_head(kind, first) {
         text_part(kind, first, true)?
     } else {
@@ -541,9 +596,12 @@ fn parse_texts<'a>(
     let targeted = first.to.is_some();
     let mut out = vec![first];
     for section in parts {
+        if section.trim().is_empty() {
+            return Err(Fault::Separator.into());
+        }
         let part = text_part(kind, section, targeted || has_head(kind, section))?;
         if part.to.is_some() != targeted {
-            return Err(AnswerError::Form);
+            return Err(Fault::To.into());
         }
         out.push(part);
     }
@@ -561,11 +619,11 @@ fn text_part<'a>(kind: &str, section: &'a str, headed: bool) -> Result<Part<'a>,
     let (line, body) = first_line(section);
     let mut tokens = line.split_ascii_whitespace();
     if tokens.next() != Some(kind) {
-        return Err(AnswerError::Form);
+        return Err(Fault::Head.into());
     }
     let head = read_head(tokens)?;
     if !head.words.is_empty() {
-        return Err(AnswerError::Form);
+        return Err(Fault::SameLine.into());
     }
     Ok(Part {
         to: head.to,
@@ -631,13 +689,71 @@ fn read_body(body: &str) -> Result<Text<'_>, AnswerError> {
     Text::from_checked(body)
 }
 
+/// The wrong part of an answer. It holds no text of the answer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Fault {
+    Word,
+    Pass,
+    SameLine,
+    Flag,
+    To,
+    Because,
+    ManyFacts(u16),
+    Numbers,
+    Separator,
+    NoText,
+    ManyTexts(usize),
+    Head,
+}
+
+impl fmt::Display for Fault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Word => "The answer does not start with the right word. Write nothing before it.",
+            Self::Pass => "A pass has no other text. To pass, write only: pass",
+            Self::SameLine => "Other text is on the first line. Write your text on the next line.",
+            Self::Flag => "A flag is not valid, or it comes two times.",
+            Self::To => "The part --to is missing or not valid.",
+            Self::Because => {
+                "The part --because is not valid. Name facts from your card, with only a comma between them, or leave it out."
+            }
+            Self::ManyFacts(most) => {
+                return write!(f, "The part --because has too many facts. Name at most {most}.");
+            }
+            Self::Numbers => {
+                "The numbers are not valid. Give each option on your card one number."
+            }
+            Self::Separator => "A line --- is not valid here.",
+            Self::NoText => "There is no text.",
+            Self::ManyTexts(most) => {
+                return write!(
+                    f,
+                    "There are too many texts. A line --- starts a new text. Send at most {most}."
+                );
+            }
+            Self::Head => "Each text after a line --- needs its own first line.",
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AnswerError {
     Secret(SecretRefusal),
     Template,
-    Form,
+    Form(Fault),
     TooManyLines,
-    TooLong,
+    /// The size counts the escaped form, because the hall shows that form.
+    TooLong {
+        size: usize,
+        max: usize,
+    },
+    TooBig,
+}
+
+impl From<Fault> for AnswerError {
+    fn from(value: Fault) -> Self {
+        Self::Form(value)
+    }
 }
 
 impl From<SecretRefusal> for AnswerError {
@@ -651,14 +767,16 @@ impl fmt::Display for AnswerError {
         match self {
             Self::Secret(refusal) => refusal.fmt(f),
             Self::Template => f.write_str("Replace the template words. Send the answer again."),
-            Self::Form => {
-                f.write_str("Invalid answer form. Read the card and send the answer again.")
-            }
+            Self::Form(fault) => fault.fmt(f),
             Self::TooManyLines => {
                 f.write_str("Use at most 8 lines for each text. Send the answer again.")
             }
-            Self::TooLong => {
-                f.write_str("This text is too long after escapes. Shorten it and send it again.")
+            Self::TooLong { size, max } => write!(
+                f,
+                "This text counts as {size} characters. The limit is {max}. Shorten it and send it again."
+            ),
+            Self::TooBig => {
+                f.write_str("This answer is much too long. Shorten it and send it again.")
             }
         }
     }

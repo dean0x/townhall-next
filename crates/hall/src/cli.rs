@@ -5,11 +5,13 @@ use std::ffi::OsString;
 use std::io::{self, IsTerminal, Read, Write};
 use std::process::ExitCode;
 
-use hall_core::entry::{EntryNo, TalkId};
+use hall_core::entry::{EntryNo, SeatId, TalkId};
 use hall_core::integrity::forms;
 use hall_core::text::{self, Field, OptionId};
 
 use crate::host::{Error, Home};
+use crate::run::{self, Options};
+use crate::seat::{Program, is_model};
 use crate::wire::{Command, LINE_CAP, ReadItem, Request, Response};
 use crate::{client, door, serve};
 
@@ -23,6 +25,7 @@ enum Name {
     Order,
     Rule,
     Stop,
+    Silent,
     Run,
     Due,
     Watch,
@@ -38,9 +41,11 @@ enum Flag {
     Switch,
     Value,
     Repeat,
+    /// One value that can have spaces around its commas.
+    List,
 }
 
-use Flag::{Repeat, Switch, Value};
+use Flag::{List, Repeat, Switch, Value};
 
 struct Spec {
     name: Name,
@@ -92,7 +97,7 @@ const SPECS: &[Spec] = &[
         Name::Say,
         "say",
         "<act-code> <kind> [A=5 B=8] [--to <id>] [--because <id,id>]",
-        &[("--to", Value), ("--because", Value)],
+        &[("--to", Value), ("--because", List)],
     ),
     Spec::new(
         Name::Open,
@@ -132,12 +137,19 @@ const SPECS: &[Spec] = &[
         &[("--reason", Value), ("--lead", Value)],
     ),
     Spec::new(
+        Name::Silent,
+        "silent",
+        "<talk> <seat> [--lead <word>]",
+        &[("--lead", Value)],
+    ),
+    Spec::new(
         Name::Run,
         "run",
-        "<talk> [--claude <model=n>] [--codex <model=n>] [--dir <path>] [--width <n>] [--retries <n>] [--starts <n>] [--lead <word>]",
+        "<talk> [--claude <model=n>] [--codex <model=n>] [--no-codex] [--dir <path>] [--width <n>] [--retries <n>] [--starts <n>] [--lead <word>]",
         &[
             ("--claude", Repeat),
             ("--codex", Repeat),
+            ("--no-codex", Switch),
             ("--dir", Value),
             ("--width", Value),
             ("--retries", Value),
@@ -181,12 +193,21 @@ fn help() -> String {
     lines.join("\n")
 }
 
+/// What one command line asks for.
+enum Action {
+    Help,
+    Send(Command),
+    /// The client itself carries the talk. It makes many calls.
+    Carry(Options),
+}
+
 pub fn run(args: &[OsString]) -> ExitCode {
     let stdin = io::stdin();
-    let (call, json) = parse(args, &mut stdin.lock(), stdin.is_terminal());
-    let response = match call {
-        Ok(Some(call)) => execute(call, json),
-        Ok(None) => Response::text(0, help()),
+    let (action, json) = parse(args, &mut stdin.lock(), stdin.is_terminal());
+    let response = match action {
+        Ok(Action::Send(call)) => execute(call, json),
+        Ok(Action::Carry(options)) => carry(options, json),
+        Ok(Action::Help) => Response::text(0, help()),
         Err(error) => error,
     };
     let exit = response.exit;
@@ -222,6 +243,18 @@ fn execute(call: Command, json: bool) -> Response {
     }
 }
 
+fn carry(options: Options, json: bool) -> Response {
+    match Home::discover() {
+        Ok(home) => run::run(&home, door::source(), options, &mut |line| {
+            // A closed output does not end the agents.
+            if !json {
+                drop(emit(&Response::text(0, line), false));
+            }
+        }),
+        Err(error) => offline(error),
+    }
+}
+
 fn emit(response: &Response, json: bool) -> io::Result<()> {
     if response.exit == 0 {
         write(&mut io::stdout().lock(), response, json)
@@ -252,7 +285,7 @@ fn parse(
     args: &[OsString],
     input: &mut impl Read,
     terminal: bool,
-) -> (Result<Option<Command>, Response>, bool) {
+) -> (Result<Action, Response>, bool) {
     let mut words = args.iter().map(|arg| arg.to_str());
     let mut json = false;
     let mut command = words.next();
@@ -261,7 +294,7 @@ fn parse(
         command = words.next();
     }
     let Some(command) = command else {
-        return (Ok(None), json);
+        return (Ok(Action::Help), json);
     };
     let selected = command.and_then(|word| SPECS.iter().find(|spec| spec.word == word));
     let fallback_json = words
@@ -287,7 +320,7 @@ fn parse(
 }
 
 // A name is useful in a diagnostic, but a whole argument can contain text.
-fn label(word: &str) -> String {
+pub fn label(word: &str) -> String {
     let has_word = forms(&word.to_ascii_lowercase()).next().is_some();
     if has_word || text::check_secrets([(Field::AnswerHead, word)]).is_err() {
         return String::new();
@@ -306,9 +339,10 @@ struct Args<'a> {
 
 fn fields<'a>(
     spec: &Spec,
-    mut words: impl Iterator<Item = Option<&'a str>>,
+    words: impl Iterator<Item = Option<&'a str>>,
     json: &mut bool,
 ) -> Result<Args<'a>, Response> {
+    let mut words = words.peekable();
     let mut args = Args::default();
     let mut flags = true;
     while let Some(word) = words.next() {
@@ -343,13 +377,22 @@ fn fields<'a>(
         }
         let value = match kind {
             Switch => "",
-            Value | Repeat => words
+            Value | Repeat | List => words
                 .next()
                 .flatten()
                 .filter(|arg| *arg != "--")
                 .ok_or_else(|| spec.wrong(&format!("Give a UTF-8 value for {word}.")))?,
         };
         found.push(value);
+        if matches!(kind, List) {
+            let mut last = value;
+            while let Some(more) =
+                words.next_if(|word| word.is_some_and(|word| text::goes_on(last, word)))
+            {
+                last = more.unwrap_or_default();
+                found.push(last);
+            }
+        }
     }
     Ok(args)
 }
@@ -434,10 +477,10 @@ fn build(
     json: bool,
     input: &mut impl Read,
     terminal: bool,
-) -> Result<Option<Command>, String> {
+) -> Result<Action, String> {
     let max = match name {
         Name::Serve | Name::Help => 0,
-        Name::Read | Name::Open | Name::Rule | Name::Why => 2,
+        Name::Read | Name::Open | Name::Rule | Name::Silent | Name::Why => 2,
         Name::Say => usize::MAX,
         _ => 1,
     };
@@ -448,8 +491,9 @@ fn build(
     let reason = || args.string("--reason");
     let word = || args.position(0, "seat word").map(str::to_owned);
     let id = String::new;
-    Ok(Some(match name {
-        Name::Help => return Ok(None),
+    Ok(Action::Send(match name {
+        Name::Help => return Ok(Action::Help),
+        Name::Run => return options(args).map(Action::Carry),
         Name::Serve if args.has("--stop") => Command::ServeStop {},
         Name::Serve => Command::Serve {},
         Name::Join => Command::Join {
@@ -533,17 +577,17 @@ fn build(
             reason: reason(),
             lead: lead(),
         },
-        Name::Run => {
-            pairs(args.values("--claude"), "--claude")?;
-            pairs(args.values("--codex"), "--codex")?;
-            args.number("--width")?;
-            args.number("--retries")?;
-            args.number("--starts")?;
-            Command::Run {
-                talk: args.talk(0)?,
-                lead: lead(),
-            }
-        }
+        Name::Silent => Command::Silent {
+            talk: args.talk(0)?,
+            seat: args
+                .position(1, "seat")?
+                .strip_prefix('s')
+                .and_then(digits)
+                .and_then(SeatId::new)
+                .ok_or("Give a seat such as s3.")?,
+            at: None,
+            lead: lead(),
+        },
         Name::Due => {
             let words = args.has("--words");
             if !words && args.has("--lead") {
@@ -578,6 +622,47 @@ fn build(
     }))
 }
 
+fn options(args: &Args<'_>) -> Result<Options, String> {
+    let talk = args.talk(0)?;
+    let mut models = Vec::new();
+    for (program, flag) in [(Program::Claude, "--claude"), (Program::Codex, "--codex")] {
+        for (model, n) in pairs(args.values(flag), flag)? {
+            if !is_model(&model) {
+                return Err(format!(
+                    "The model name for {flag} is not valid. Use 1 to 64 letters, digits or signs of ._:/-[]. Start with a letter or a digit."
+                ));
+            }
+            if n == 0 {
+                return Err(format!("Give at least 1 seat for each {flag}."));
+            }
+            models.push((program, model, n));
+        }
+    }
+    if models.is_empty() {
+        return Err("Give at least one --claude or --codex.".into());
+    }
+    if args.has("--no-codex") {
+        let seats: usize = models.iter().map(|(.., n)| usize::from(*n)).sum();
+        models = run::without_codex(models).ok_or_else(|| {
+            format!("--no-codex needs a --claude model. Run hall run {talk} --claude opus={seats} --no-codex.")
+        })?;
+    }
+    let number = |flag, least, most| match args.number(flag)? {
+        None => Ok(None),
+        Some(n) if (least..=most).contains(&n) => Ok(Some(n)),
+        Some(_) => Err(format!("Give a number from {least} to {most} for {flag}.")),
+    };
+    Ok(Options {
+        talk,
+        lead: args.string("--lead"),
+        models,
+        dir: args.string("--dir"),
+        width: number("--width", 1, 50)?.unwrap_or(5),
+        retries: number("--retries", 0, 5)?.unwrap_or(2),
+        starts: number("--starts", 1, u16::MAX)?,
+    })
+}
+
 fn say(args: &Args<'_>, input: &mut impl Read, terminal: bool) -> Result<Command, String> {
     let code = args.position(0, "act code")?;
     args.position(1, "answer kind")?;
@@ -586,8 +671,9 @@ fn say(args: &Args<'_>, input: &mut impl Read, terminal: bool) -> Result<Command
         return Err("Put answer flags before --.".into());
     }
     for flag in ["--to", "--because"] {
-        if let Some(value) = args.value(flag) {
-            head.extend([flag, value]);
+        if args.has(flag) {
+            head.push(flag);
+            head.extend(args.values(flag));
         }
     }
     let body = body(input, terminal, &head)?;

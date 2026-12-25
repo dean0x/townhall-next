@@ -11,10 +11,38 @@ Run `hall help` for the command list. `hall` with no arguments shows the same li
 - Give each seat its printed `hall join` command. Keep the lead word private.
 - After a seat joins, run `hall next` with its seat word. Use `hall read` for another page or an entry. Follow the `hall say` command on the card. Send answer text through standard input. A pass reads no text.
 - Use `hall due` to see which seats still have work. Use `hall watch --follow` to see changes, `hall result` to see the count, and `hall why` to see what changed. Give the talk ID to these commands.
-- Use `hall order`, `hall rule`, or `hall stop` from a terminal or with the talk's lead word. Use `hall serve --stop` from a terminal to stop the process.
+- Use `hall order`, `hall rule`, `hall silent`, or `hall stop` from a terminal or with the talk's lead word. Use `hall serve --stop` from a terminal to stop the process.
+- `hall silent TALK s3` says that seat s3 gives no answer in the present step. The step then does not wait for it. The seat can still answer until the step closes. A new order voids the act.
 - Use `hall verify` to check the store. It does not repair rows.
 
-The seat commands do not start the process. Run `hall serve` if it is not open. `hall run` does not start agents in this version.
+The seat commands do not start the process. Run `hall serve` if it is not open.
+
+## Let agents take the decision
+`hall run` starts an agent for each seat that owes an answer. It gives the agent the card and sends its last message as the answer. You need Claude Code (`claude`), Codex (`codex`) or both in your `PATH`, with your own login.
+
+```
+hall run t4kc --claude opus=2 --codex default=1 --dir ./notes
+```
+
+- The seats take the models in their order: first each `--claude`, then each `--codex`. The word `default` means the model that Codex selects itself.
+- Before the first start you see the seats, the largest number of starts, the vendors that get the text, and the folder.
+- Without `--dir`, the agents get no folder. With it, they can read the files of that folder.
+- Use a terminal or the lead word. Press Ctrl-C to end the agents. The same command goes on later.
+- If you close the window, the runner and its agents end, also with `nohup`. To go on without a window, start the runner inside `tmux` or a similar program.
+- If an agent session started the runner in the background and sends it a signal to end, its agents end too. The hall stays open.
+- When a seat has no try left and no process of it lives, the runner saves `silent` for it, and the step goes on.
+- If no agent of a program could work, for example because of a login, a limit or the network, the runner saves no `silent` for its seats. It ends, and the talk stays open. Repair the program, then run the same command again.
+- `--starts` is the cap for the talk, over all runs. `--no-codex` gives the seats of Codex to the models of Claude Code.
+- The hall ends a Codex agent when it reports a tool that the hall does not know, but Codex does not report each tool that it runs inside its own tool `exec`.
+- A Codex version that is new to the hall gets one test start first. The hall reads the version before each start of a Codex seat. If this check can not run, the seat loses one try. If Codex does not give its version in 5 seconds, each Codex seat that is ready to start loses one try.
+
+## Known limits
+- `hall silent` can end the talk, if too few other seats answered in the step.
+- A program that has no network and reports no error before its time limit looks like a slow model, so the runner still saves `silent` for its seat.
+- If Codex changes during its own test start, the hall saves the version from before the change, and one agent can start with the new version before its check.
+- A Codex agent can read each file of your user, also the store of the hall. Its text goes to OpenAI and later to the other agents.
+- A program of your user can use much memory of the process with many open connections.
+- A wrong word inside a text does not count as a wrong try.
 
 ## Build
 You need [rustup](https://rustup.rs). It installs the Rust version that `rust-toolchain.toml` names.

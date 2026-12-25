@@ -4,6 +4,8 @@ mod cli;
 mod client;
 mod door;
 mod host;
+mod run;
+mod seat;
 mod serve;
 mod store;
 mod wire;
