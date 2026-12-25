@@ -11,7 +11,7 @@ use hall_core::entry::{
 };
 use hall_core::talk::{Act, ApplyError, MAIN, Outcome, Payload, Talk, apply};
 use hall_core::text::{AnswerInput, OptionId};
-use hall_core::view::{Data, Output, Request, SeatCard, Viewer, render};
+use hall_core::view::{CliCard, Data, Output, Request, SeatCard, Viewer, render};
 use support::{KEY, Play, replay, rid, seat};
 
 fn first(seats: u16, ruling: bool) -> Play {
@@ -392,6 +392,39 @@ fn relay(play: &Play, viewer: SeatId, elapsed: Duration) -> Output {
         }),
     )
     .unwrap()
+}
+
+#[test]
+fn a_relay_card_says_if_the_seat_still_owes_an_answer() {
+    let mut play = first(3, false);
+    let card = |play: &Play| {
+        let page = relay(play, seat(1), Duration::ZERO).page.unwrap();
+        (page.act_code.is_some(), page.due)
+    };
+    assert_eq!(card(&play), (true, Some(true)));
+    for answer in [NORTH, "pass"] {
+        play.cast(1, answer);
+        // The seat can vote again, but nobody waits for it.
+        assert_eq!(card(&play), (true, Some(false)), "{answer}");
+    }
+    // An order in a vote asks each seat again.
+    assert_eq!(play.order(None).exit(), 0);
+    assert_eq!(card(&play), (true, Some(true)));
+    // Another view of the same card has no such value.
+    let cli = CliCard {
+        seat: SeatCard {
+            seat: seat(1),
+            key: &KEY,
+            wait: false,
+            elapsed: Duration::ZERO,
+        },
+        word: "seat",
+        end: "end",
+        page: 1,
+    };
+    let viewer = Viewer::Seat(seat(1));
+    let cli = render(&play.talk, MAIN, viewer, Request::CliCard(cli)).unwrap();
+    assert_eq!(cli.page.unwrap().due, None);
 }
 
 #[test]

@@ -40,3 +40,25 @@ fn the_first_close_is_news_for_a_runner_that_saw_none() {
         ["Step 1 (fact) closed with no answer from s2."]
     );
 }
+
+#[test]
+fn a_card_that_does_not_say_if_the_seat_owes_an_answer_is_refused() {
+    let card = |data| {
+        let mut reply = Response::text(0, "");
+        reply.data = Some(data);
+        parse::<Card>(reply)
+    };
+    let right =
+        card(json!({"pages":1,"code":"x","left":9,"due":false})).unwrap_or_else(|_| panic!());
+    assert!(!right.due);
+    for data in [
+        json!({"pages":1,"code":"x","left":9}),
+        json!({"pages":1,"code":"x","left":9,"due":null}),
+    ] {
+        let Err(refusal) = card(data) else { panic!() };
+        assert_eq!(
+            (refusal.exit, &*refusal.text),
+            (5, crate::wire::INCOMPATIBLE)
+        );
+    }
+}

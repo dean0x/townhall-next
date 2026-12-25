@@ -681,9 +681,9 @@ fn output(view: view::Output) -> Result<Response> {
     response.data = if let Some(data) = view.data {
         Some(serde_json::to_value(data).map_err(|_| writer::Error::Damaged)?)
     } else {
-        view.page.map(|page| match page.left {
-            Some(left) => {
-                json!({"pages":page.pages,"code":page.act_code,"left":left.as_secs()})
+        view.page.map(|page| match page.left.zip(page.due) {
+            Some((left, due)) => {
+                json!({"pages":page.pages,"code":page.act_code,"left":left.as_secs(),"due":due})
             }
             None => json!({"pages":page.pages,"code":page.act_code}),
         })

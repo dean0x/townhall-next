@@ -83,6 +83,9 @@ pub struct Page {
     pub act_code: Option<String>,
     /// The time that the step has left. Only a relay card has it.
     pub left: Option<Duration>,
+    /// The seat still owes an answer. A seat that voted has a code too, because it can vote again.
+    /// Only a relay card has it.
+    pub due: Option<bool>,
     pub shown: Shown,
 }
 
@@ -603,6 +606,7 @@ impl<'a> View<'a> {
                 order: self.talk.newest_order(),
                 act_code: None,
                 left: None,
+                due: None,
                 shown: Shown {
                     page: 0,
                     ids: vec![entry.id()],
@@ -1186,6 +1190,7 @@ impl View<'_> {
         let mut out = output(0, text);
         out.page = Some(Page {
             left: Some(self.left(&card, input.elapsed)?),
+            due: Some(card.due),
             ..page_info(&card, 1, 1, ids)
         });
         Ok(out)
@@ -1327,6 +1332,7 @@ fn page_info(card: &Card<'_>, number: u16, pages: u16, ids: Vec<EntryNo>) -> Pag
             None
         },
         left: None,
+        due: None,
         shown: Shown {
             page: number,
             ids,

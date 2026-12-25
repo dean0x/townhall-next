@@ -1434,3 +1434,64 @@ fn a_program_that_left_its_group_holds_the_end_for_a_program_out_of_order() {
     );
     assert!(!why.contains("silent: s2"), "{why}");
 }
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_seat_that_voted_gets_no_second_agent_from_a_runner_with_an_old_look() {
+    let play = Play::new(3);
+    // The third start of each seat is its first vote. s2 holds it, and the others fail and then
+    // wait for a new try without end.
+    for (start, mode) in [
+        ("s1.3", "fail"),
+        ("s2.3", "hold"),
+        ("s3.3", "fail"),
+        ("s1.4", "hold"),
+        ("s3.4", "hold"),
+    ] {
+        play.mode(start, mode);
+    }
+    let args = ["--claude", "opus=3"];
+    let mut command = play.command(&args);
+    command.env("HALL_TEST_PAUSE_MS", "600000");
+    let first = Runner::new(&mut command, &play.dir);
+    for seat in ["s1", "s3"] {
+        first.says(&format!("{seat} claude opus: Try 1 of 3 failed."));
+    }
+    let open = |name: &str| {
+        let path = play.home.path.join(format!("{}{name}", play.talk));
+        fs::File::options()
+            .read(true)
+            .write(true)
+            .open(path)
+            .unwrap()
+    };
+    let seat = open("-s1.lock");
+    let is_free = || {
+        let free = seat.try_lock().is_ok();
+        if free {
+            seat.unlock().unwrap();
+        }
+        free
+    };
+    assert!(wait_until(is_free));
+    let count = open(".starts");
+    count.lock().unwrap();
+
+    // The second runner reads that all seats owe a vote. It takes the lock of s1 first and then
+    // waits for the number of starts.
+    let second = play.start(&args);
+    assert!(wait_until(|| !is_free()), "{}", second.text());
+    play.go();
+    let saved = wait_until(|| first.text().matches("s2 claude opus: Saved as e").count() == 3);
+    assert!(saved, "{}", first.text());
+    fs::remove_file(play.stub("go")).unwrap();
+    count.unlock().unwrap();
+
+    // It looks at s2 before it starts s3.
+    let passed = wait_until(|| play.stub("s3-4").exists());
+    assert!(passed, "{}", second.text());
+    let shown = second.stop();
+    assert!(shown.contains("\nStarts: 11 of 36.\n"), "{shown}");
+    assert!(!play.stub("s2-4").exists());
+    first.stop();
+}

@@ -215,6 +215,8 @@ fn index(seat: SeatId) -> usize {
 struct Card {
     code: Option<String>,
     left: u64,
+    /// The seat still owes an answer. Another runner can have saved one after the last look.
+    due: bool,
 }
 
 enum Event {
@@ -824,7 +826,7 @@ If too few other seats answered, hall silent ends the talk."
         }
         let mut text = reply.text.clone();
         let card: Card = parse(reply)?;
-        let (Some(code), 1..) = (card.code, card.left) else {
+        let (Some(code), true, 1..) = (card.code, card.due, card.left) else {
             return Ok(true);
         };
         if !self.count_start()? {
