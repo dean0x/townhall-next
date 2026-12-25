@@ -323,9 +323,17 @@ impl Store {
     #[cfg(test)]
     pub fn open(home: &Path, owner: u32) -> Result<Self, Error> {
         let home = host::Home::new(home, owner)?;
-        let lock = home
-            .lock()?
-            .ok_or_else(|| io::Error::from(io::ErrorKind::WouldBlock))?;
+        // Another test can start a program right now. Its copy of the last lock lives until the
+        // program runs.
+        let mut lock = home.lock()?;
+        for _ in 0..200 {
+            if lock.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            lock = home.lock()?;
+        }
+        let lock = lock.ok_or_else(|| io::Error::from(io::ErrorKind::WouldBlock))?;
         Self::initialize(&home, &lock)
     }
 
