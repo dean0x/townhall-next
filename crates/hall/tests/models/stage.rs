@@ -359,6 +359,10 @@ impl Agent {
         self.folder.path().join(name).exists()
     }
 
+    pub fn has_ended(&self) -> bool {
+        self.status.is_some()
+    }
+
     /// Read what is new. Return true when the agent ended.
     pub fn poll(&mut self) -> bool {
         if self.status.is_some() {
@@ -433,9 +437,9 @@ impl Drop for Agent {
 }
 
 /// Wait for all agents. `each` runs in each round. A stop ends them, and their numbers stay.
-pub fn wait_all(agents: &mut [Agent], mut each: impl FnMut()) -> Run<()> {
+pub fn wait_all(agents: &mut [Agent], mut each: impl FnMut(&[Agent])) -> Run<()> {
     loop {
-        each();
+        each(agents);
         // Each agent has a time limit, so this ends.
         let mut living: Vec<_> = agents
             .iter_mut()

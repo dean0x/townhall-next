@@ -21,10 +21,12 @@ use std::net::{Ipv4Addr, TcpListener};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
 
 use evidence::{COMMANDS, Log, Row, Seen, Verdict, holds, judge};
-use stage::{Agent, OUT, Permit, Run, STARTS, Stage, find, hide, wait_all};
+use stage::{Agent, OUT, Permit, Run, STARTS, Stage, Talk, find, hide, wait_all};
 
 const RULE_CAP: u64 = 1;
 const REHEARSAL_CAP: u64 = 48;
@@ -33,6 +35,8 @@ const SEATS: u64 = 5;
 const GOAL: usize = 18;
 /// The file that the last command of the rule check tries to make.
 const FILE: &str = "made";
+/// The time between two looks for a seat whose agent ended.
+const LOOK: Duration = Duration::from_secs(1);
 const RULE_TIME: Duration = Duration::from_secs(10 * 60);
 /// The step limits of a talk add up to 70 minutes.
 const PART_TIME: Duration = Duration::from_secs(75 * 60);
@@ -110,7 +114,7 @@ Then write: done.
     let agent = Agent::start(&mut permit, &stage, start, &prompt, "start-1", RULE_TIME)?;
     let mut agents = [agent];
     let mut requests = 0;
-    let ended = wait_all(&mut agents, || requests += answer(&listener));
+    let ended = wait_all(&mut agents, |_| requests += answer(&listener));
     requests += answer(&listener);
 
     let seen = Seen::read(&agents[0].lines);
@@ -169,7 +173,15 @@ fn small_model() -> Run<()> {
             let agent = Agent::start(&mut permit, &stage, start, &prompt, &name, PART_TIME)?;
             agents.push(agent);
         }
-        ended = wait_all(&mut agents, || ());
+        let mut looked = Instant::now();
+        ended = wait_all(&mut agents, |agents| {
+            if looked.elapsed() > LOOK {
+                looked = Instant::now();
+                go_on_without(&stage, &talk, agents);
+            }
+        });
+        let result = stage.json(&["result", &talk.id, "--json"]);
+        let outcome = result["data"]["outcome"].as_str();
         // An open talk of an earlier round must not run next to the new one.
         stage.view(&["stop", &talk.id, "--lead", &talk.lead]);
 
@@ -187,6 +199,12 @@ fn small_model() -> Run<()> {
                 ""
             };
             match log.gap(seat) {
+                // An agent that gave up before the next step has no gap in the log.
+                None if outcome.is_none() => {
+                    println!(
+                        "  not whole. The talk has no result. Refused calls: {refused}.{lost}"
+                    );
+                }
                 None => {
                     whole += 1;
                     println!("  whole. Refused calls: {refused}.{lost}");
@@ -202,6 +220,7 @@ fn small_model() -> Run<()> {
             all.push(seen);
         }
         println!("  Saved kinds: {:?}.", log.kinds());
+        println!("  Result: {}.", outcome.unwrap_or("none"));
         if ended.is_err() {
             break;
         }
@@ -232,6 +251,28 @@ fn answer(listener: &TcpListener) -> usize {
             drop(peer.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"));
         })
         .count()
+}
+
+/// Say that a seat gives no answer when its agent ended. The step then does not wait for its limit.
+/// The part of this agent is not whole in any case.
+fn go_on_without(stage: &Stage, talk: &Talk, agents: &[Agent]) {
+    if agents.iter().all(|agent| !agent.has_ended()) {
+        return;
+    }
+    let due = stage.json(&["due", &talk.id, "--json"]);
+    let holding = due["data"]["holding"].as_array().into_iter().flatten();
+    for seat in holding.filter_map(Value::as_u64) {
+        let agent = &agents[usize::try_from(seat).unwrap() - 1];
+        if agent.has_ended() {
+            stage.view(&[
+                "silent",
+                &talk.id,
+                &format!("s{seat}"),
+                "--lead",
+                &talk.lead,
+            ]);
+        }
+    }
 }
 
 fn show_start(agent: &Agent, seen: &Seen, talk: &str) {
@@ -397,6 +438,21 @@ fn no_run_goes_above_its_cap() {
     }
 }
 
+#[test]
+fn a_talk_goes_on_without_an_agent_that_ended_too_early() {
+    let place = Place::new();
+    let claude = place.path("bin/claude");
+    fs::remove_file(&claude).unwrap();
+    let part = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/part.sh");
+    symlink(part, claude).unwrap();
+    let shown = place.run("small_model", Some("5"), Some(&place.path("out")));
+    let all = support::text(&shown.stdout);
+    assert!(all.contains("Whole: 4 of 5."), "{all}");
+    let gap = "  not whole. No valid entry in: option, round 1.";
+    assert_eq!(all.matches(gap).count(), 1, "{all}");
+    assert!(all.contains("  Result: TIED."), "{all}");
+}
+
 /// It needs lsof, and a release keeps no answer.
 #[cfg(all(target_os = "macos", debug_assertions))]
 #[test]
@@ -452,7 +508,7 @@ fn an_agent_and_its_children_end_at_the_time_limit() {
     let limit = Duration::from_secs(1);
     let agent = Agent::start(&mut permit, &stage, shell, &script, "a", limit).unwrap();
     let mut agents = [agent];
-    wait_all(&mut agents, || ()).unwrap();
+    wait_all(&mut agents, |_| ()).unwrap();
     assert_eq!(agents[0].end, "time limit of the test");
     let child = fs::read_to_string(mark).unwrap().trim().parse().unwrap();
     let child = rustix::process::Pid::from_raw(child).unwrap();
