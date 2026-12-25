@@ -24,6 +24,10 @@ pub fn format_sum(bytes: &[u8]) -> [u8; 32] {
     sum(b"hall format 1", &[bytes])
 }
 
+pub fn request_sum(bytes: &[u8]) -> [u8; 32] {
+    sum(b"hall request 1", &[bytes])
+}
+
 pub fn talk_sum(id: &TalkId, format: &[u8; 32], rules: u32, key: &[u8; 32]) -> [u8; 32] {
     sum(
         b"hall talk 1",

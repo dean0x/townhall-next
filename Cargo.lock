@@ -126,6 +126,7 @@ dependencies = [
  "hall-core",
  "rusqlite",
  "rustix",
+ "serde",
  "serde_json",
  "tempfile",
  "thiserror",

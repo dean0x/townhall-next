@@ -312,6 +312,11 @@ impl Talk {
         self.order
     }
 
+    pub fn last_shown_order(&self, seat: SeatId) -> Option<u32> {
+        let n = *self.seats.get(&seat)?.shown.last()?;
+        Some(self.entry(n)?.row.ord)
+    }
+
     pub fn run(&self, track: TrackId) -> Option<u32> {
         self.tracks.get(&track).map(|t| t.run)
     }

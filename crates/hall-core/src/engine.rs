@@ -266,6 +266,11 @@ pub struct Due {
 }
 
 impl Talk {
+    /// Check a complete act code before a receipt can use its seat view.
+    pub fn act_seat(&self, code: &str, key: &[u8; 32]) -> Option<SeatId> {
+        Code::parse(self, code, key).map(|code| code.seat)
+    }
+
     pub fn card(
         &self,
         track: TrackId,
