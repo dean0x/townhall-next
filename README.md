@@ -28,7 +28,7 @@ The program runs on macOS and Linux.
 
 The crash tests kill the process. They do not test a loss of power.
 The tests use a SQLite page limit. They do not fill a disk.
-The small load test checks saved rows. Run the larger test with the release build to measure reply times:
+The small load test checks saved rows. [docs/numbers.md](docs/numbers.md) has the measured times. Run the larger test with the release build to measure them again:
 
 ```
 cargo test --release --locked -p hall --test load one_thousand_clients_report_load_times -- --ignored --exact --nocapture
