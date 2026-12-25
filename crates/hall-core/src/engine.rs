@@ -3,6 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
+
 use crate::count::{self, Ballot, Tally};
 use crate::entry::{
     Action, Arrival, Data, Door, Draft, EntryNo, PartKey, Place, RequestId, Row, SeatId, TrackId,
@@ -272,6 +274,16 @@ pub struct Due {
     pub ruling: bool,
 }
 
+/// A closed round, and the seats that could answer in it and did not.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct NoAnswer {
+    pub run: u32,
+    pub step: u16,
+    pub lap: u16,
+    pub name: String,
+    pub seats: Vec<SeatId>,
+}
+
 impl Talk {
     /// Check a complete act code before a receipt can use its seat view.
     pub fn act_seat(&self, code: &str, key: &[u8; 32]) -> Option<SeatId> {
@@ -366,6 +378,50 @@ impl Talk {
             answered: lap.latest.len(),
             ruling: result.is_some_and(|r| r.outcome.is_none()),
         })
+    }
+
+    /// The name of a step as a card shows it.
+    pub(crate) fn step_name(&self, place: Place) -> Option<String> {
+        let step = step(self, place.step)?;
+        let name = match step.name.as_str() {
+            "first" => "first vote",
+            "last" => "last vote",
+            "object" => "objections",
+            other => other,
+        };
+        Some(if step.kind == StepKind::Discuss {
+            format!("{name}, round {} of {}", place.lap, self.format().laps())
+        } else {
+            name.into()
+        })
+    }
+
+    /// Each closed round that a seat left without an answer. A pass is an answer, a late text is not.
+    /// A restart drops the rounds that it starts again.
+    pub fn no_answers(&self, track: TrackId) -> Vec<NoAnswer> {
+        let laps = self.tracks.get(&track).map(|track| track.laps.values());
+        laps.into_iter()
+            .flatten()
+            .filter(|lap| lap.close.is_some())
+            .filter_map(|lap| {
+                let seats: Vec<_> = self
+                    .start(lap)?
+                    .eligible
+                    .iter()
+                    .filter(|&&seat| !lap.latest.contains_key(&(seat, SLOT.into())))
+                    .copied()
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                (!seats.is_empty()).then_some(NoAnswer {
+                    run: lap.place.run,
+                    step: lap.place.step,
+                    lap: lap.place.lap,
+                    name: self.step_name(lap.place)?,
+                    seats,
+                })
+            })
+            .collect()
     }
 
     pub fn close_for(&self, place: Place) -> Option<&Close> {

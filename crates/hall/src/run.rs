@@ -13,6 +13,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::{self, sleep};
 use std::time::{Duration, Instant};
 
+use hall_core::engine::NoAnswer;
 use hall_core::text::{AnswerError, escape};
 use serde::Deserialize;
 use serde_json::json;
@@ -156,6 +157,7 @@ struct Due {
     seats: Vec<usize>,
     holding: Vec<usize>,
     ruling: bool,
+    no_answer: Vec<NoAnswer>,
     next: String,
 }
 
@@ -168,6 +170,30 @@ struct Card {
 enum Event {
     Ended(usize, Report),
     Stop,
+}
+
+/// The closed steps that a seat left without an answer, from the last look at the talk.
+#[derive(Default)]
+struct Closed(Option<Vec<NoAnswer>>);
+
+impl Closed {
+    /// Give one line for each step that closed after the last look. The first look has no news.
+    fn news(&mut self, now: &[NoAnswer]) -> Vec<String> {
+        let seen = self.0.replace(now.to_vec());
+        let seen = seen.as_deref().unwrap_or(now);
+        now.iter()
+            .filter(|round| !seen.contains(round))
+            .map(|round| {
+                let seats: Vec<_> = round.seats.iter().map(ToString::to_string).collect();
+                format!(
+                    "Step {} ({}) closed with no answer from {}.",
+                    round.step,
+                    round.name,
+                    seats.join(", ")
+                )
+            })
+            .collect()
+    }
 }
 
 struct Runner<'a> {
@@ -189,6 +215,7 @@ struct Runner<'a> {
     ended: usize,
     send: Sender<Event>,
     receive: Receiver<Event>,
+    closed: Closed,
     show: &'a mut dyn FnMut(&str),
 }
 
@@ -311,6 +338,7 @@ fn prepare<'a>(
         ended: 0,
         send,
         receive,
+        closed: Closed::default(),
         show,
     })
 }
@@ -389,6 +417,9 @@ impl Runner<'_> {
         for _ in 0..ROUNDS {
             self.go_on()?;
             let due = self.due()?;
+            for line in self.closed.news(&due.no_answer) {
+                (self.show)(&line);
+            }
             // A result exists, or a ruling waits. An agent can not add to it.
             if due.next == format!("hall result {}", self.talk) {
                 let state = if due.ruling {
@@ -908,3 +939,6 @@ fn watch_signals(stop: Arc<AtomicBool>, send: Sender<Event>) -> std::io::Result<
         .recv()
         .unwrap_or_else(|_| Err(std::io::ErrorKind::Other.into()))
 }
+
+#[cfg(test)]
+mod tests;

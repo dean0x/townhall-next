@@ -27,6 +27,7 @@ const KEYS: &[&str] = &[
     "against_text",
     "open_objections",
     "facts_not_shown",
+    "no_answer",
 ];
 const EMPTY: &[&str] = &["first", "last", "outcome", "against_text", "ruling_reason"];
 

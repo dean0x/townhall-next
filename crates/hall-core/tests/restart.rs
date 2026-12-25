@@ -4,7 +4,7 @@ mod support;
 
 use std::time::Duration;
 
-use hall_core::engine::{Control, GiveOrder, Input, Refusal, Reply, Say};
+use hall_core::engine::{Control, GiveOrder, Input, NoAnswer, Refusal, Reply, Say};
 use hall_core::entry::{Arrival, Door, EntryNo};
 use hall_core::talk::{MAIN, Outcome};
 use hall_core::text::AnswerInput;
@@ -522,5 +522,90 @@ fn an_order_from_first_during_last_voids_ballots_from_both_votes() {
             .counted,
         new_first
     );
+    replay(&play.talk);
+}
+
+fn no_answer(run: u32, step: u16, lap: u16, name: &str, seats: &[u16]) -> NoAnswer {
+    NoAnswer {
+        run,
+        step,
+        lap,
+        name: name.into(),
+        seats: seats.iter().copied().map(seat).collect(),
+    }
+}
+
+/// Check the list, and that both views show it. Return the text of `due`.
+fn shows(play: &Play, expected: &[NoAnswer]) -> String {
+    assert_eq!(play.talk.no_answers(MAIN), expected);
+    let show = |request| render(&play.talk, MAIN, Viewer::Person, request).unwrap();
+    let due = show(Request::DueJson(()));
+    let result = show(Request::ResultJson(()));
+    let (Some(Data::Due(data)), Some(Data::Result(end))) = (&due.data, &result.data) else {
+        panic!("The views have no data.");
+    };
+    assert_eq!(data.no_answer, expected);
+    assert_eq!(end.no_answer, expected);
+    for text in [&due.text, &result.text] {
+        let lines = text.matches("No answer in step").count();
+        assert!(
+            lines == expected.len() || (!end.ready && lines == 0),
+            "{text}"
+        );
+    }
+    due.text
+}
+
+#[test]
+fn a_closed_step_names_each_seat_that_gave_no_answer() {
+    let mut play = first(3, false);
+    // Each seat passed two times, and a pass is an answer.
+    shows(&play, &[]);
+    votes(&mut play, 2, NORTH);
+    shows(&play, &[]);
+    play.send_at(Input::Limit(MAIN), 600);
+    let vote = no_answer(0, 3, 1, "first vote", &[3]);
+    let text = shows(&play, std::slice::from_ref(&vote));
+    assert!(text.contains("\nNo answer in step 3 (first vote): s3.\nRun hall watch"));
+
+    play.cast(1, "objection --to A\nThe slope is steep.");
+    play.send_at(Input::Limit(MAIN), 600);
+    let object = no_answer(0, 4, 1, "objections, round 1 of 2", &[2, 3]);
+    let text = shows(&play, &[vote.clone(), object.clone()]);
+    assert!(text.contains("\nNo answer in step 4 (objections, round 1 of 2): s2, s3.\n"));
+    play.pass_due();
+    for n in 1..=3 {
+        play.cast(n, NORTH);
+    }
+    assert_eq!(outcome(&play), Some(Outcome::Answered));
+    shows(&play, &[vote, object]);
+    let result = render(&play.talk, MAIN, Viewer::Person, Request::Result(())).unwrap();
+    assert!(result.text.contains("\nNo answer in step 3 (first vote): s3.\nNo answer in step 4 (objections, round 1 of 2): s2, s3.\nOpen objections: "));
+    replay(&play.talk);
+}
+
+#[test]
+fn a_restart_drops_only_the_lines_of_the_steps_that_start_again() {
+    let mut play = Play::open(3, false, 1);
+    play.cast(1, FACT);
+    play.cast(2, "fact\nThe road is dry.");
+    let code = play.code(3);
+    play.send_at(Input::Limit(MAIN), 900);
+    let fact = no_answer(0, 1, 1, "fact", &[3]);
+    shows(&play, std::slice::from_ref(&fact));
+    // A late text does not count, so the step still closed without this seat.
+    let late = play.say(&code, "fact\nThe gate is shut.");
+    assert!(matches!(late, Reply::Late(_)));
+    shows(&play, std::slice::from_ref(&fact));
+    play.pass_due();
+    votes(&mut play, 2, NORTH);
+    play.send_at(Input::Limit(MAIN), 600);
+    let vote = no_answer(0, 3, 1, "first vote", &[3]);
+    shows(&play, &[fact.clone(), vote]);
+    assert_eq!(order(&mut play, "again", Some("first")).exit(), 0);
+    shows(&play, std::slice::from_ref(&fact));
+    votes(&mut play, 2, NORTH);
+    play.send_at(Input::Limit(MAIN), 600);
+    shows(&play, &[fact, no_answer(1, 3, 1, "first vote", &[3])]);
     replay(&play.talk);
 }

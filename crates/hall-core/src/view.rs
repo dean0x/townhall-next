@@ -7,7 +7,7 @@ use std::time::Duration;
 use serde::Serialize;
 
 use crate::count::Tally;
-use crate::engine::{Card, Refusal, Reply};
+use crate::engine::{Card, NoAnswer, Refusal, Reply};
 use crate::entry::{Action, Arrival, Author, EntryNo, Place, SeatId, TrackId};
 use crate::format::{Form, Say, Scope, Step, StepKind};
 use crate::talk::{Debt, Order, Outcome, Payload, Saved, Shown, Start, Talk};
@@ -103,6 +103,7 @@ pub struct DueData {
     pub holding: Vec<SeatId>,
     pub answered: usize,
     pub ruling: bool,
+    pub no_answer: Vec<NoAnswer>,
     pub next: String,
 }
 
@@ -119,6 +120,7 @@ pub struct ResultData {
     pub against_text: Option<String>,
     pub open_objections: Vec<EntryNo>,
     pub facts_not_shown: usize,
+    pub no_answer: Vec<NoAnswer>,
     pub next: String,
 }
 
@@ -651,21 +653,7 @@ impl View<'_> {
             .iter()
             .filter(|s| roster.ruling || s.who.role != "decider")
             .count();
-        let name = match definition.name.as_str() {
-            "first" => "first vote",
-            "last" => "last vote",
-            "object" => "objections",
-            other => other,
-        };
-        let round = if definition.kind == StepKind::Discuss {
-            format!(
-                ", round {} of {}",
-                card.place.lap,
-                self.talk.format().laps()
-            )
-        } else {
-            String::new()
-        };
+        let name = self.talk.step_name(card.place).ok_or(ViewError::Row)?;
         let seal = match definition.kind {
             StepKind::Discuss => "open",
             StepKind::Vote if self.talk.ballots_released(self.track) => "open",
@@ -674,7 +662,7 @@ impl View<'_> {
         };
         let minutes = self.left(card, elapsed)?.as_secs().div_ceil(60);
         Ok(format!(
-            "{}  {}  step {} of {steps}: {name}{round}  {seal}{page}  ends in {minutes} min\n",
+            "{}  {}  step {} of {steps}: {name}  {seal}{page}  ends in {minutes} min\n",
             self.name(),
             self.talk.format().name(),
             card.place.step
@@ -1486,6 +1474,7 @@ impl View<'_> {
             holding: due.holding,
             answered: due.answered,
             ruling: due.ruling,
+            no_answer: self.talk.no_answers(self.track),
             next,
         })
     }
@@ -1495,13 +1484,14 @@ impl View<'_> {
         let mut out = output(
             0,
             format!(
-                "{} step {}, round {}\nAnswered: {}.\nDue: {}.\nHolds the step: {}.\n{}Run {}.\n",
+                "{} step {}, round {}\nAnswered: {}.\nDue: {}.\nHolds the step: {}.\n{}{}Run {}.\n",
                 due.talk,
                 due.step,
                 due.lap,
                 due.answered,
                 seats(&due.seats),
                 seats(&due.holding),
+                no_answer_lines(&due.no_answer),
                 if due.ruling { "A ruling is due.\n" } else { "" },
                 due.next
             ),
@@ -1560,6 +1550,7 @@ impl View<'_> {
                     against_text: None,
                     open_objections: Vec::new(),
                     facts_not_shown: 0,
+                    no_answer: self.talk.no_answers(self.track),
                     next,
                 })));
             }
@@ -1629,6 +1620,8 @@ impl View<'_> {
                 writeln!(text, "The ruling differs from the count.")?;
             }
         }
+        let no_answer = self.talk.no_answers(self.track);
+        text.push_str(&no_answer_lines(&no_answer));
         let objections = if open_objections.is_empty() {
             "none".into()
         } else {
@@ -1653,6 +1646,7 @@ impl View<'_> {
                 against_text,
                 open_objections,
                 facts_not_shown: saved.facts_not_shown,
+                no_answer,
                 next,
             })));
         }
@@ -1666,6 +1660,20 @@ fn seats(seats: &[SeatId]) -> String {
     } else {
         list(seats, ", ")
     }
+}
+
+fn no_answer_lines(rounds: &[NoAnswer]) -> String {
+    rounds
+        .iter()
+        .map(|round| {
+            format!(
+                "No answer in step {} ({}): {}.\n",
+                round.step,
+                round.name,
+                seats(&round.seats)
+            )
+        })
+        .collect()
 }
 
 fn print_tally(text: &mut String, title: &str, tally: Option<&Tally>) -> fmt::Result {
