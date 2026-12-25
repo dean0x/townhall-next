@@ -334,6 +334,7 @@ fn the_row_limit_evicts_the_oldest_ended_talk() {
     assert_eq!(ended.rows, 50_001);
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn a_failed_commit_drops_the_ended_talk_from_memory() {
     let (_root, home) = home();
@@ -361,6 +362,7 @@ fn replay_matches(session: &Session) {
     }
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn a_mixed_batch_publishes_only_replayed_writes_after_a_commit_error() {
     for stage in [CommitStage::BeforeCommit, CommitStage::AfterCommit] {
@@ -538,6 +540,7 @@ fn a_full_database_refuses_the_batch_and_keeps_earlier_acts() {
     );
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn failed_commit_restores_the_anchor_and_another_write_works() {
     let (_root, home) = home();
@@ -578,6 +581,7 @@ fn failed_commit_restores_the_anchor_and_another_write_works() {
     );
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn a_commit_with_a_lost_answer_reports_the_saved_act_and_open() {
     let (_root, home) = home();
@@ -599,6 +603,7 @@ fn a_commit_with_a_lost_answer_reports_the_saved_act_and_open() {
     assert!(session.state.open[&id].saved.talk == disk.talk);
 }
 
+#[cfg(debug_assertions)]
 #[tokio::test]
 async fn a_lost_store_gives_all_waiters_exit_five() {
     let (_root, home) = home();
@@ -711,6 +716,7 @@ fn code_for_second(session: &Session, id: &TalkId) -> Request {
     say(id, code(session, id, 2), "fact\nA second source saw ice.")
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn an_unsaved_stop_freezes_the_talk_without_a_stopped_receipt() {
     let (_root, home) = home();
@@ -770,6 +776,7 @@ fn words_are_private_atomic_and_restorable_and_failure_keeps_the_receipt() {
     assert_eq!(fs::metadata(path).unwrap().mode() & 0o7777, 0o640);
 }
 
+#[cfg(debug_assertions)]
 #[tokio::test]
 async fn a_step_limit_commits_without_a_request_and_offline_time_does_not_count() {
     let (_root, home) = home();

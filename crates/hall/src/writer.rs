@@ -585,6 +585,7 @@ struct Session {
     ended: Ended,
     clock: Clock,
     disk: FreeSpace,
+    #[cfg(debug_assertions)]
     hooks: Hooks,
     format: Format,
     #[cfg(test)]
@@ -623,6 +624,8 @@ impl Session {
         disk: FreeSpace,
         hooks: Hooks,
     ) -> Result<Self, store::Error> {
+        #[cfg(not(debug_assertions))]
+        let Hooks {} = hooks;
         let ids = store::open_ids(&store.db, MAX_OPEN + 1)?;
         if ids.len() > MAX_OPEN as usize {
             return Err(store::Error::Damage);
@@ -660,6 +663,7 @@ impl Session {
             ended: Ended::default(),
             clock,
             disk,
+            #[cfg(debug_assertions)]
             hooks,
             format,
             #[cfg(test)]
