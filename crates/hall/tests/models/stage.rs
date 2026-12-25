@@ -304,7 +304,7 @@ pub struct Agent {
     size: u64,
     began: Instant,
     limit: Duration,
-    _folder: tempfile::TempDir,
+    folder: tempfile::TempDir,
 }
 
 impl Agent {
@@ -350,8 +350,13 @@ impl Agent {
             size: 0,
             began: Instant::now(),
             limit,
-            _folder: folder,
+            folder,
         })
+    }
+
+    /// Whether this file is in the folder of the agent.
+    pub fn has_file(&self, name: &str) -> bool {
+        self.folder.path().join(name).exists()
     }
 
     /// Read what is new. Return true when the agent ended.
