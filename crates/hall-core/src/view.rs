@@ -1508,7 +1508,7 @@ impl View<'_> {
             if let Some(body) = &against_text {
                 writeln!(text, "{body}")?;
             }
-        } else if last.is_some() {
+        } else if last.is_some_and(|tally| tally.top.len() == 1) {
             writeln!(text, "No last ballot prefers another option.")?;
         }
         let ruling_reason = ruling

@@ -636,6 +636,11 @@ fn tied_count_and_three_changed_seats_match_a_hand_count() {
             "Last vote: 3 ballots.\nA: 5.33\nB: 5.33\nTop: A, B.",
         ],
     );
+    assert!(
+        !result(&play)
+            .text
+            .contains("No last ballot prefers another option.")
+    );
     // Seat tops: A to B, B to A, A to the tied pair A, B.
     let history = why(&play);
     for (i, before, after) in [(0, "A", "B"), (1, "B", "A"), (2, "A", "A, B")] {
@@ -672,6 +677,7 @@ fn a_ruling_can_differ_without_altering_either_count() {
     assert!(why(&play).contains("No seat changed its top options."));
     let text = result(&play).text;
     for line in [
+        "No last ballot prefers another option.",
         "Ruling: B.",
         "Use the route on public land.",
         "The ruling differs from the count.",

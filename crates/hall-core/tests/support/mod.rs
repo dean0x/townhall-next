@@ -41,6 +41,10 @@ pub struct Play {
 
 impl Play {
     pub fn open(seats: u16, ruling: bool, seed: u16) -> Self {
+        Self::open_with_options(seats, ruling, seed, &["North", "South"])
+    }
+
+    pub fn open_with_options(seats: u16, ruling: bool, seed: u16, options: &[&str]) -> Self {
         let mut play = Self {
             talk: Talk::new(
                 TalkId::parse("t9m1").unwrap_or_else(|| panic!("Invalid talk ID")),
@@ -53,7 +57,7 @@ impl Play {
         let reply = play.send(Input::Open(Open {
             id: rid("open"),
             question: "Where does the path go?",
-            options: &["North", "South"],
+            options,
             seats,
             width: 5,
             ruling,
