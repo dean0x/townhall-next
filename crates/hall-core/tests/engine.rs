@@ -35,26 +35,25 @@ fn empty() -> Talk {
     )
 }
 
+fn open_input(request: &str, ruling: bool, door: Door) -> Input<'static> {
+    Input::Open(Open {
+        id: id(request),
+        question: "Which path?",
+        options: &["North", "South"],
+        seats: 3,
+        width: 5,
+        ruling,
+        stay: false,
+        again: false,
+        door,
+    })
+}
+
 fn open(talk: &mut Talk, ruling: bool) {
-    let decision = decide(
-        talk,
-        Input::Open(Open {
-            id: id("open"),
-            question: "Which path?",
-            options: &["North", "South"],
-            seats: 3,
-            width: 5,
-            ruling,
-            stay: false,
-            again: false,
-            door: Door::Terminal,
-        }),
-        &env(0),
-    )
-    .unwrap();
-    for row in decision.drafts {
-        row.apply(talk).unwrap();
-    }
+    assert_eq!(
+        send(talk, open_input("open", ruling, Door::Terminal), 0).exit(),
+        0
+    );
 }
 
 fn code(talk: &Talk, n: u16) -> String {
@@ -424,6 +423,361 @@ fn replay(talk: &Talk) -> Talk {
     }
     assert!(talk == &replay);
     replay
+}
+
+#[test]
+fn an_agent_opens_a_talk_as_its_lead() {
+    use hall_core::view::{Request, Viewer, render};
+
+    let mut talk = empty();
+    send(&mut talk, open_input("open", false, Door::Cli), 0);
+    for state in [&talk, &replay(&talk)] {
+        let text = render(state, TRACK, Viewer::Person, Request::Why(None))
+            .unwrap()
+            .text;
+        for line in [
+            "e1 lead | Which path?",
+            "e2 lead | North",
+            "e3 lead | South",
+        ] {
+            assert!(text.contains(line), "Missing line: {line}");
+        }
+    }
+}
+
+#[test]
+fn a_lead_order_and_stop_keep_their_author() {
+    use hall_core::engine::{Control, Stop};
+    use hall_core::entry::Author;
+    use hall_core::view::{Request, Viewer, render};
+
+    let mut talk = empty();
+    open(&mut talk, false);
+    let actor = Control::Lead(Door::Terminal);
+    let Reply::Ordered { entry, .. } = order(&mut talk, "Check the map.", None, actor, 0) else {
+        panic!("Expected an order");
+    };
+    let stop = || {
+        Input::Stop(Stop {
+            id: id("stop"),
+            track: TRACK,
+            actor,
+            reason: Some("The route is closed."),
+        })
+    };
+    assert_eq!(send(&mut talk, stop(), 0).exit(), 0);
+    for state in [&talk, &replay(&talk)] {
+        let text = render(state, TRACK, Viewer::Person, Request::Why(None))
+            .unwrap()
+            .text;
+        assert!(text.contains("e5 lead | Check the map."));
+        assert!(text.contains("e6 lead | The route is closed."));
+        assert_eq!(state.entry(entry).unwrap().author(), Author::Lead);
+    }
+}
+
+#[test]
+fn a_lead_ruling_keeps_its_author_and_receipt() {
+    use hall_core::engine::{Control, Rule};
+    use hall_core::entry::Author;
+    use hall_core::text::OptionId;
+    use hall_core::view::{Request, Viewer, render};
+
+    let mut talk = empty();
+    first(&mut talk, true);
+    finish_first(&mut talk);
+    fill(&mut talk, [&vote(8, 4), &vote(7, 5), "pass"]);
+    let rule = || {
+        Input::Rule(Rule {
+            id: id("ruling"),
+            track: TRACK,
+            actor: Control::Lead(Door::Terminal),
+            run: 0,
+            choice: OptionId::new(b'A'),
+            reason: "North is shorter.",
+        })
+    };
+    let Reply::Saved(n) = send(&mut talk, rule(), 0) else {
+        panic!("Expected a ruling receipt");
+    };
+    for state in [&talk, &replay(&talk)] {
+        let text = render(state, TRACK, Viewer::Person, Request::Result(()))
+            .unwrap()
+            .text;
+        assert!(
+            text.lines()
+                .any(|line| line.ends_with(" lead | North is shorter."))
+        );
+        assert_eq!(state.entry(n).unwrap().author(), Author::Lead);
+        let repeat = decide(state, rule(), &env(0)).unwrap();
+        assert_eq!(repeat.reply, Reply::Saved(n));
+        assert!(repeat.drafts.is_empty());
+    }
+}
+
+#[test]
+fn a_request_id_names_one_kind_of_act() {
+    use hall_core::engine::{Control, Refusal, Rule, Stop};
+    use hall_core::entry::EntryNo;
+
+    let mut talk = empty();
+    open(&mut talk, false);
+    let rule = Input::Rule(Rule {
+        id: id("open"),
+        track: TRACK,
+        actor: Control::Terminal,
+        run: 0,
+        choice: None,
+        reason: "The map does not show a route.",
+    });
+    let stop = |request| {
+        Input::Stop(Stop {
+            id: id(request),
+            track: TRACK,
+            actor: Control::Terminal,
+            reason: None,
+        })
+    };
+    let mut replies = Vec::new();
+    for input in [rule, stop("open")] {
+        let decision = decide(&talk, input, &env(0)).unwrap();
+        assert!(decision.drafts.is_empty());
+        replies.push(decision.reply);
+    }
+    assert_eq!(
+        send(&mut talk, stop("stop"), 0),
+        Reply::Saved(EntryNo::new(5).unwrap())
+    );
+    let repeated = decide(&talk, stop("stop"), &env(0)).unwrap();
+    assert_eq!(repeated.reply, Reply::Saved(EntryNo::new(5).unwrap()));
+    assert!(repeated.drafts.is_empty());
+    let open = |request| open_input(request, false, Door::Terminal);
+    let repeated = decide(&talk, open("open"), &env(0)).unwrap();
+    assert_eq!(repeated.reply, Reply::Saved(EntryNo::new(1).unwrap()));
+    assert!(repeated.drafts.is_empty());
+    let decision = decide(&talk, open("stop"), &env(0)).unwrap();
+    assert!(decision.drafts.is_empty());
+    replies.push(decision.reply);
+    assert_eq!(replies, [Reply::Refused(Refusal::Form); 3]);
+}
+
+fn rejects_rows(rows: Vec<(&str, &Talk, hall_core::talk::Saved)>) {
+    use hall_core::entry::{Entry, EntryNo};
+    use hall_core::talk::{ApplyError, apply};
+
+    let mut failures = Vec::new();
+    for (name, before, saved) in rows {
+        let mut talk = before.clone();
+        let result = apply(
+            &mut talk,
+            Entry {
+                n: EntryNo::new(before.entries().count() as u64 + 1).unwrap(),
+                row: saved.row,
+                hash: saved.body.as_ref().map(|_| [0; 32]),
+                sum: [0; 32],
+            },
+            saved.body,
+        );
+        if result != Err(ApplyError::Row) || &talk != before {
+            failures.push((name, result, &talk == before));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "Rows must leave the talk unchanged: {failures:?}"
+    );
+}
+
+#[test]
+fn replay_checks_rosters_and_start_places() {
+    use hall_core::talk::Payload;
+
+    let mut talk = empty();
+    open(&mut talk, false);
+    let empty = empty();
+    let open = talk.entries().next().unwrap().clone();
+    let mut width = open.clone();
+    let mut seats = open.clone();
+    if let Payload::Open(roster) = &mut width.row.data.value {
+        roster.width = 0;
+    }
+    if let Payload::Open(roster) = &mut seats.row.data.value {
+        roster.seats[1] = roster.seats[0];
+    }
+    let mut active = talk.entries().last().unwrap().clone();
+    active.row.place.step = 2;
+    let mut unknown = active.clone();
+    unknown.row.place.step = 9;
+    let mut lap = active.clone();
+    lap.row.place.lap = 0;
+    rejects_rows(vec![
+        ("width", &empty, width),
+        ("roster seats", &empty, seats),
+        ("active lap", &talk, active),
+        ("step number", &talk, unknown),
+        ("lap number", &talk, lap),
+    ]);
+}
+
+#[test]
+fn replay_checks_when_a_seat_can_say() {
+    use hall_core::engine::{Control, Stop};
+    use hall_core::entry::Entry;
+    use hall_core::entry::{Action, Arrival};
+    use hall_core::talk::{Payload, apply};
+
+    let mut full = empty();
+    open(&mut full, false);
+    let mut prefix = empty();
+    for saved in full.entries() {
+        let mut row = saved.row.clone();
+        if let Payload::Start(plan) = &mut row.data.value {
+            plan.eligible.retain(|s| *s != seat(3));
+            plan.holds.retain(|s| *s != seat(3));
+        }
+        apply(
+            &mut prefix,
+            Entry {
+                n: saved.n,
+                row,
+                hash: saved.body.as_ref().map(|_| [0; 32]),
+                sum: [0; 32],
+            },
+            saved.body.clone(),
+        )
+        .unwrap();
+    }
+    let mut stopped = full.clone();
+    let stop = decide(
+        &stopped,
+        Input::Stop(Stop {
+            id: id("stop"),
+            track: TRACK,
+            actor: Control::Terminal,
+            reason: None,
+        }),
+        &env(0),
+    )
+    .unwrap();
+    stop.drafts[0].apply(&mut stopped).unwrap();
+    let card = code(&full, 3);
+    let Reply::Saved(n) = say(&mut full, &card, "fact\nThe north path is clear.", 0) else {
+        panic!("Expected a fact receipt");
+    };
+    let fact = full.entry(n).unwrap().clone();
+    let mut closed = full.clone();
+    tick(&mut closed, 900);
+    let mut late = fact.clone();
+    if let Action::Say { key, arrival, .. } = &mut late.row.action {
+        key.seat = seat(2);
+        *arrival = Arrival::Late;
+    }
+    late.row.used = Duration::from_secs(900);
+    let mut absent = late.clone();
+    absent.row.place.lap = 2;
+    let mut open = late.clone();
+    open.row.used = Duration::ZERO;
+    let mut gap = late.clone();
+    if let Action::Say { key, .. } = &mut gap.row.action {
+        key.part = 1;
+    }
+    let mut ord = fact.clone();
+    ord.row.ord = 7;
+    rejects_rows(vec![
+        ("ineligible seat", &prefix, fact.clone()),
+        ("stopped talk", &stopped, fact),
+        ("late to an unknown place", &closed, absent),
+        ("late to an open lap", &prefix, open),
+        ("late part without its first part", &closed, gap),
+        ("order on an answer", &prefix, ord),
+    ]);
+}
+
+#[test]
+fn replay_checks_record_bodies_and_orders() {
+    use hall_core::entry::Action;
+    use hall_core::talk::{Payload, Saved, Shown};
+
+    let mut talk = empty();
+    open(&mut talk, false);
+    let expired = decide(&talk, Input::Limit(TRACK), &env(900)).unwrap();
+    let saved = |i: usize| Saved {
+        n: expired.drafts[i].n,
+        row: expired.drafts[i].draft.row.clone(),
+        body: Some("A note.".into()),
+    };
+    let close = saved(0);
+    let result = saved(1);
+    let mut closed = talk.clone();
+    expired.drafts[0].apply(&mut closed).unwrap();
+    let mut bad_order = close.clone();
+    bad_order.row.ord = 7;
+    bad_order.body = None;
+    let mut start = talk.entries().last().unwrap().clone();
+    start.row.place.step = 2;
+    start.body = Some("A note.".into());
+    let mut shown = close.clone();
+    shown.row.action = Action::Shown(seat(1));
+    shown.row.data.value = Payload::Shown(Shown {
+        ids: vec![],
+        page: 1,
+        act_card: true,
+        version: 1,
+    });
+    let mut shown_order = shown.clone();
+    shown_order.row.ord = 7;
+    shown_order.body = None;
+    rejects_rows(vec![
+        ("body on close", &talk, close),
+        ("body on result", &closed, result),
+        ("body on start", &closed, start),
+        ("body on shown", &talk, shown),
+        ("order on close", &talk, bad_order),
+        ("order on shown", &talk, shown_order),
+    ]);
+}
+
+#[test]
+fn replay_checks_where_and_what_a_ruling_decides() {
+    use hall_core::engine::{Control, Rule};
+    use hall_core::talk::Saved;
+    use hall_core::text::OptionId;
+
+    let mut talk = empty();
+    first(&mut talk, true);
+    let early = talk.clone();
+    finish_first(&mut talk);
+    fill(&mut talk, [&vote(8, 4), &vote(7, 5), "pass"]);
+    let rule = decide(
+        &talk,
+        Input::Rule(Rule {
+            id: id("rule"),
+            track: TRACK,
+            actor: Control::Terminal,
+            run: 0,
+            choice: OptionId::new(b'A'),
+            reason: "North is shorter.",
+        }),
+        &env(0),
+    )
+    .unwrap();
+    let draft = &rule.drafts[0];
+    let mut wrong_step = Saved {
+        n: draft.n,
+        row: draft.draft.row.clone(),
+        body: draft.draft.body.clone(),
+    };
+    wrong_step.row.place = early.current(TRACK).unwrap().0;
+    let mut unknown_choice = wrong_step.clone();
+    unknown_choice.row.place = talk.current(TRACK).unwrap().0;
+    unknown_choice.row.data.value = hall_core::talk::Payload::Rule {
+        choice: OptionId::new(b'C'),
+        lead: false,
+    };
+    rejects_rows(vec![
+        ("ruling step", &early, wrong_step),
+        ("ruling option", &talk, unknown_choice),
+    ]);
 }
 
 #[test]

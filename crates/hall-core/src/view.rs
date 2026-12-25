@@ -225,10 +225,11 @@ mod seal {
                     true
                 }
             }
-            (Action::Rule(_), Payload::Rule(_)) | (_, Payload::Result(_)) => released(),
-            (_, Payload::Open(_) | Payload::GivenOption | Payload::Order(_) | Payload::Stop) => {
-                true
-            }
+            (Action::Rule(_), Payload::Rule { .. }) | (_, Payload::Result(_)) => released(),
+            (
+                _,
+                Payload::Open(_) | Payload::GivenOption | Payload::Order(_) | Payload::Stop { .. },
+            ) => true,
             _ => false,
         };
         show.then_some(Visible(entry))
@@ -257,11 +258,7 @@ mod seal {
         pub(super) fn printed(self) -> Option<String> {
             Some(text::print(
                 self.id(),
-                if self.order().is_some_and(|order| order.lead) {
-                    Author::Lead
-                } else {
-                    self.0.author()
-                },
+                self.0.author(),
                 self.0.body.as_deref()?,
             ))
         }

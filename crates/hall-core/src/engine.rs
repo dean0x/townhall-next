@@ -477,6 +477,17 @@ struct Tx<'a> {
 }
 
 impl Tx<'_> {
+    fn saved_call(&self, request: &RequestId, same: impl FnOnce(&Action) -> bool) -> Option<Reply> {
+        let &n = self.talk.calls.get(request)?;
+        Some(
+            if self.talk.entry(n).is_some_and(|row| same(&row.row.action)) {
+                Reply::Saved(n)
+            } else {
+                Refusal::Form.into()
+            },
+        )
+    }
+
     fn push(
         &mut self,
         place: Place,
@@ -566,8 +577,8 @@ impl Tx<'_> {
         if let Err(error) = text::check_secrets(fields) {
             return Ok(Refusal::Answer(error.into()).into());
         }
-        if let Some(&n) = self.talk.calls.get(&open.id) {
-            return Ok(Reply::Saved(n));
+        if let Some(reply) = self.saved_call(&open.id, |action| matches!(action, Action::Open(_))) {
+            return Ok(reply);
         }
         if self.talk.open.is_some() {
             return Ok(Refusal::Open.into());
@@ -1037,8 +1048,9 @@ impl Tx<'_> {
         if let Err(e) = text::check_secrets([(Field::Reason, input.reason)]) {
             return Ok(Refusal::Answer(e.into()).into());
         }
-        if let Some(&n) = self.talk.calls.get(&input.id) {
-            return Ok(Reply::Saved(n));
+        if let Some(reply) = self.saved_call(&input.id, |action| matches!(action, Action::Rule(_)))
+        {
+            return Ok(reply);
         }
         self.settle(input.track)?;
         let place = self.present(input.track)?;
@@ -1073,7 +1085,10 @@ impl Tx<'_> {
             self.talk.order,
             input.actor.door(),
             Action::Rule(input.id),
-            Payload::Rule(input.choice),
+            Payload::Rule {
+                choice: input.choice,
+                lead: input.actor.lead(),
+            },
             Some(reason.into()),
         )?;
         let close = Close {
@@ -1095,8 +1110,9 @@ impl Tx<'_> {
         {
             return Ok(Refusal::Answer(e.into()).into());
         }
-        if let Some(&n) = self.talk.calls.get(&input.id) {
-            return Ok(Reply::Saved(n));
+        if let Some(reply) = self.saved_call(&input.id, |action| matches!(action, Action::Stop(_)))
+        {
+            return Ok(reply);
         }
         self.settle(input.track)?;
         if let Some(outcome) = ended(&self.talk, input.track) {
@@ -1112,7 +1128,9 @@ impl Tx<'_> {
             self.talk.order,
             input.actor.door(),
             Action::Stop(input.id),
-            Payload::Stop,
+            Payload::Stop {
+                lead: input.actor.lead(),
+            },
             body,
         )?;
         self.save_result(place, Some(Outcome::Stopped), None)?;
