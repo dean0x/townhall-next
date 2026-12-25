@@ -267,7 +267,12 @@ impl Script {
         self.temp.path().join(name)
     }
 
-    fn start(&self, form: Form, time: Duration, lock: Option<File>) -> mpsc::Receiver<Report> {
+    fn start(
+        &self,
+        form: Form,
+        time: Duration,
+        lock: Option<File>,
+    ) -> (mpsc::Receiver<Report>, Option<File>) {
         let (send, receive) = mpsc::channel();
         let tool = Tool {
             program: Program::Claude,
@@ -282,15 +287,15 @@ impl Script {
             time,
             form,
         };
-        start(launch, lock, self.halt.clone(), move |report| {
+        let lock = start(launch, lock, self.halt.clone(), move |report| {
             drop(send.send(report));
-        })
-        .unwrap();
-        receive
+        });
+        (receive, lock.unwrap())
     }
 
     fn run(&self, form: Form) -> Report {
-        self.start(form, TIME, None).recv_timeout(2 * TIME).unwrap()
+        let (report, _) = self.start(form, TIME, None);
+        report.recv_timeout(2 * TIME).unwrap()
     }
 }
 
@@ -423,7 +428,7 @@ fn is_locked(file: &Path) -> bool {
 }
 
 #[test]
-fn the_end_of_a_program_ends_its_children_and_frees_the_lock() {
+fn the_end_of_a_program_ends_its_children_but_its_lock_stays_with_the_caller() {
     // The first script ends by itself, the second at its time limit, the third at a halt.
     for (n, end) in ["", "wait\n", "wait\n"].into_iter().enumerate() {
         let script = Script::new(&format!(
@@ -433,7 +438,11 @@ fn the_end_of_a_program_ends_its_children_and_frees_the_lock() {
         let lock = File::create(&path).unwrap();
         lock.try_lock().unwrap();
         let time = if n == 1 { Duration::from_secs(1) } else { TIME };
-        let report = script.start(Form::Text, time, Some(lock));
+        let (report, lock) = script.start(Form::Text, time, Some(lock));
+        // A later program must not get the lock.
+        let other = Script::new("sleep 60\n");
+        let (ended, none) = other.start(Form::Text, 2 * TIME, None);
+        assert!(none.is_none());
         let child = wait_for(&script.file("child"));
         let child = Pid::from_raw(child.trim().parse().unwrap()).unwrap();
         if n > 0 {
@@ -452,6 +461,11 @@ fn the_end_of_a_program_ends_its_children_and_frees_the_lock() {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(rustix::process::test_kill_process(child).is_err(), "{n}");
+        assert!(is_locked(&path), "{n}");
+        drop(lock);
         assert!(!is_locked(&path), "{n}");
+        assert!(ended.try_recv().is_err(), "{n}");
+        other.halt.one.store(true, Ordering::Relaxed);
+        assert!(ended.recv_timeout(TIME).is_ok());
     }
 }

@@ -97,8 +97,8 @@ impl Count {
     }
 }
 
-/// Take the lock of a seat, or nothing if an agent still holds it. The lock goes to the next
-/// agent and ends with the last program that has it, so no call here gives it back.
+/// Take the lock of a seat, or nothing if an agent still holds it. The lock goes to the
+/// next agent too and ends when nobody has it open, so no call here gives it back.
 pub fn seat_lock(home: &Home, talk: &str, seat: &str) -> Result<Option<File>, Error> {
     let name = format!("{talk}-{seat}.lock");
     let file = home.file(&name)?;

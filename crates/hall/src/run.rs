@@ -5,6 +5,7 @@ mod check;
 mod files;
 
 use std::fmt::Write;
+use std::fs::File;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -122,6 +123,8 @@ struct Running {
     act: Act,
     code: String,
     halt: Halt,
+    /// This keeps other runners from the seat until the answer is saved.
+    lock: Option<File>,
 }
 
 #[derive(Default)]
@@ -616,11 +619,12 @@ impl Runner<'_> {
             // After the end of the runner nobody waits for the report.
             drop(send.send(Event::Ended(i, report)));
         });
-        if started.is_ok() {
+        if let Ok(lock) = started {
             seat.running = Some(Running {
                 act: seat.act,
                 code,
                 halt,
+                lock,
             });
         } else {
             self.fail(i, "The program did not start.", true);
@@ -663,7 +667,7 @@ impl Runner<'_> {
         let started = seat::start(launch, None, halt, move |report| {
             drop(send.send(report));
         });
-        let report = started.ok().and_then(|()| receive.recv_timeout(limit).ok());
+        let report = started.ok().and_then(|_| receive.recv_timeout(limit).ok());
         if self.is_stopped() && is_agent && report.is_some() {
             self.ended += 1;
         }
@@ -708,7 +712,11 @@ impl Runner<'_> {
             Ok(answer) if answer.len() > ANSWER_CAP => {
                 self.refuse(i, AnswerError::TooLong.to_string());
             }
-            Ok(answer) => return self.say(i, &running.code, answer, &report),
+            Ok(answer) => {
+                let said = self.say(i, &running.code, answer, &report);
+                drop(running.lock);
+                return said;
+            }
             Err(Failure::Halted) => (),
             Err(Failure::Time) => {
                 self.fail(

@@ -235,14 +235,14 @@ pub struct Report {
     pub time: Duration,
 }
 
-/// Start one program and give its end to `done`. Only one thread can call this, because the
-/// lock is open for a child only at this moment.
+/// Start one program and give its end to `done`. The program and the caller then both hold the
+/// lock. Only one thread can call this, because the lock is open for a child at this moment.
 pub fn start(
     launch: Launch<'_>,
     lock: Option<File>,
     halt: Halt,
     done: impl FnOnce(Report) + Send + 'static,
-) -> io::Result<()> {
+) -> io::Result<Option<File>> {
     let mut command = Command::new(&launch.tool.path);
     command
         .args(&launch.args)
@@ -266,13 +266,19 @@ pub fn start(
     if let Some(lock) = &lock {
         fcntl_setfd(lock, FdFlags::empty())?;
     }
+    let child = command.spawn();
+    let closed = lock
+        .as_ref()
+        .map_or(Ok(()), |lock| fcntl_setfd(lock, FdFlags::CLOEXEC));
     let group = Group {
-        child: command.spawn()?,
+        child: child?,
         reaped: false,
     };
-    drop(lock);
+    // A lock that stays open can reach another program. Then the group ends here.
+    closed?;
     send.send(group)
-        .map_err(|_| io::ErrorKind::BrokenPipe.into())
+        .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
+    Ok(lock)
 }
 
 /// The program and all that it started, in one process group.

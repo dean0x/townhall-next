@@ -747,6 +747,28 @@ fn a_second_runner_starts_no_second_agent_and_the_cap_holds_over_both() {
 }
 
 #[test]
+fn no_second_agent_starts_before_the_answer_of_the_first_is_saved() {
+    let play = Play::new(3);
+    play.mode("all", "hold");
+    let args = ["--claude", "opus=1"];
+    let first = play.start(&args);
+    play.ready(1);
+    let second = play.start(&args);
+    second.says("An agent of the earlier runner still works on s1.");
+    // The agent ends, but its runner can not send the answer yet.
+    first.signal(Signal::STOP);
+    play.go();
+    // The second runner asks each second.
+    std::thread::sleep(Duration::from_millis(2200));
+    assert_eq!(play.starts(), 1);
+    first.signal(Signal::CONT);
+    first.says("s1 claude opus: Saved as e");
+    first.stop();
+    second.stop();
+    assert_eq!(play.starts(), 1);
+}
+
+#[test]
 fn a_lost_process_ends_the_agents_and_is_not_started_again() {
     let mut play = Play::new(3);
     play.mode("all", "hold");
