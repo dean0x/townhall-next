@@ -1,6 +1,6 @@
 //! The writer owns the log and publishes state only after the outer commit.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -513,15 +513,82 @@ fn take_batch(
     false
 }
 
+const MAX_ENDED_TALKS: usize = 32;
+const MAX_ENDED_ROWS: usize = 100_000;
+
+#[derive(Clone, Default)]
+struct Ended {
+    talks: VecDeque<(Arc<Loaded>, usize)>,
+    rows: usize,
+}
+
+impl Ended {
+    fn get(&self, id: &TalkId) -> Option<Arc<Loaded>> {
+        self.talks
+            .iter()
+            .find(|(saved, _)| saved.talk.id() == id)
+            .map(|(saved, _)| saved.clone())
+    }
+
+    fn remove(&mut self, id: &TalkId) {
+        if let Some(index) = self
+            .talks
+            .iter()
+            .position(|(saved, _)| saved.talk.id() == id)
+            && let Some((_, rows)) = self.talks.remove(index)
+        {
+            self.rows -= rows;
+        }
+    }
+
+    fn remember(&mut self, saved: &Arc<Loaded>) {
+        if saved.ended
+            && let Some(last) = saved.talk.entries().next_back()
+            && let Ok(rows) = usize::try_from(last.n.get())
+        {
+            self.insert(saved, rows);
+        }
+    }
+
+    fn insert(&mut self, saved: &Arc<Loaded>, rows: usize) {
+        if rows > MAX_ENDED_ROWS {
+            self.remove(saved.talk.id());
+            return;
+        }
+        if let Some(entry) = self
+            .talks
+            .iter_mut()
+            .find(|(old, _)| old.talk.id() == saved.talk.id())
+        {
+            self.rows -= entry.1;
+            *entry = (saved.clone(), rows);
+        } else {
+            self.talks.push_back((saved.clone(), rows));
+        }
+        self.rows += rows;
+        for _ in 0..=MAX_ENDED_TALKS {
+            if self.talks.len() <= MAX_ENDED_TALKS && self.rows <= MAX_ENDED_ROWS {
+                break;
+            }
+            if let Some((_, count)) = self.talks.pop_front() {
+                self.rows -= count;
+            }
+        }
+    }
+}
+
 struct Session {
     home: PathBuf,
     owner: u32,
     store: Option<Store>,
     state: Snapshot,
+    ended: Ended,
     clock: Clock,
     disk: FreeSpace,
     hooks: Hooks,
     format: Format,
+    #[cfg(test)]
+    replays: std::cell::Cell<usize>,
 }
 
 struct Work {
@@ -590,10 +657,13 @@ impl Session {
             owner,
             store: Some(store),
             state,
+            ended: Ended::default(),
             clock,
             disk,
             hooks,
             format,
+            #[cfg(test)]
+            replays: std::cell::Cell::new(0),
         })
     }
 
@@ -605,6 +675,8 @@ impl Session {
     fn process(&mut self, jobs: &[Job]) -> Result<(Vec<Response>, bool, bool), store::Error> {
         let mut store = self.store.take().ok_or(store::Error::Damage)?;
         let mut projected = self.state.clone();
+        // Keep the new cache apart from the committed cache until the batch commits.
+        let mut ended = self.ended.clone();
         let mut touched = BTreeSet::new();
         let mut failed_stops = BTreeSet::new();
         let mut pending = Vec::with_capacity(jobs.len());
@@ -623,7 +695,7 @@ impl Session {
                         continue;
                     }
                     let value = self
-                        .prepare(&tx, &projected, &job.request, low)
+                        .prepare(&tx, &projected, &mut ended, &job.request, low)
                         .and_then(|work| {
                             if work.drafts.is_empty() {
                                 return Ok(pending_answer(work, false));
@@ -647,6 +719,7 @@ impl Session {
                                 return Err(Error::NotSaved);
                             }
                             changed = true;
+                            ended.remember(&work.active.saved);
                             set_active(&mut projected, &id, Some(work.active.clone()));
                             Ok(pending_answer(work, is_stop))
                         });
@@ -675,11 +748,15 @@ impl Session {
         };
         let replies = if committed {
             self.state = projected;
+            self.ended = ended;
             pending
                 .into_iter()
                 .map(|p| p.and_then(|p| deliver(&self.home, self.owner, p.active, p.reply)))
                 .collect()
         } else {
+            for id in &touched {
+                self.ended.remove(id);
+            }
             drop(store);
             store = Store::open(&self.home, self.owner)?;
             changed = false;
@@ -777,14 +854,15 @@ impl Session {
         &self,
         db: &Connection,
         state: &Snapshot,
+        ended: &mut Ended,
         request: &Request,
         low: bool,
     ) -> Result<Work, Error> {
         request.check(state)?;
         let work = match request {
-            Request::Open(open) => self.open(db, state, open)?,
+            Request::Open(open) => self.open(db, state, ended, open)?,
             Request::Talk { id, call } => {
-                let active = self.lookup(db, state, id)?;
+                let active = self.lookup(db, state, ended, id)?;
                 if matches!(call, Call::Show { .. }) && low {
                     return Err(Error::NotShown);
                 }
@@ -811,28 +889,50 @@ impl Session {
         Ok(work)
     }
 
-    fn lookup(&self, db: &Connection, state: &Snapshot, id: &TalkId) -> Result<Active, Error> {
+    fn lookup(
+        &self,
+        db: &Connection,
+        state: &Snapshot,
+        ended: &mut Ended,
+        id: &TalkId,
+    ) -> Result<Active, Error> {
         if state.damaged.contains(id) {
             return Err(Error::Damaged);
         }
         if let Some(active) = state.open.get(id) {
             return Ok(active.clone());
         }
-        let saved = store::replay(db, id)
-            .map_err(|_| Error::Damaged)?
-            .ok_or(Error::NoTalk)?;
+        let saved = if let Some(saved) = ended.get(id) {
+            saved
+        } else {
+            #[cfg(test)]
+            self.replays.set(self.replays.get() + 1);
+            let saved = Arc::new(
+                store::replay(db, id)
+                    .map_err(|_| Error::Damaged)?
+                    .ok_or(Error::NoTalk)?,
+            );
+            ended.remember(&saved);
+            saved
+        };
         Ok(Active {
-            saved: Arc::new(saved),
+            saved,
             anchor: (self.clock.awake)(),
             frozen: false,
         })
     }
 
-    fn open(&self, db: &Connection, state: &Snapshot, open: &NewTalk) -> Result<Work, Error> {
+    fn open(
+        &self,
+        db: &Connection,
+        state: &Snapshot,
+        ended: &mut Ended,
+        open: &NewTalk,
+    ) -> Result<Work, Error> {
         let found = store::find_open(db, &open.id).map_err(|_| Error::Damaged)?;
         let new = found.is_none();
         let active = if let Some(id) = found {
-            self.lookup(db, state, &id)?
+            self.lookup(db, state, ended, &id)?
         } else {
             if !open.again {
                 let question = engine::normal_form(open.question.as_str());

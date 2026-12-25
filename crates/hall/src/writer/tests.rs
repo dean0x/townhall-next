@@ -259,6 +259,98 @@ fn next(id: &TalkId, n: u16) -> Request {
     )
 }
 
+fn ended_card(session: &mut Session, id: &TalkId, seat: u16) -> String {
+    let Ok(Answered::View(view)) = submit(session, next(id, seat)) else {
+        panic!("No card for the ended talk.");
+    };
+    assert!(view.text.contains("This talk ended: STOPPED."));
+    view.text
+}
+
+fn end(session: &mut Session, request: &str, question: &str) -> TalkId {
+    let id = opened(submit(session, opening(request, question))).id;
+    assert!(matches!(
+        act(submit(session, stop(&id, "stop"))),
+        Reply::Saved(_)
+    ));
+    id
+}
+
+#[test]
+fn many_cards_replay_an_ended_talk_once_after_startup() {
+    let (_root, home) = home();
+    let id = {
+        let mut writer = session(home.clone(), clock().0);
+        end(&mut writer, "first", "Which road?")
+    };
+    let mut writer = session(home, clock().0);
+    for _ in 0..12 {
+        ended_card(&mut writer, &id, 1);
+    }
+    assert_eq!(writer.replays.get(), 1);
+    assert!(writer.state.open.is_empty());
+}
+
+#[test]
+fn the_oldest_ended_talk_leaves_memory_and_replays_the_same_card() {
+    let (_root, home) = home();
+    let mut writer = session(home, clock().0);
+    let oldest = end(&mut writer, "first", "Which road?");
+    let before = ended_card(&mut writer, &oldest, 1);
+    assert_eq!(writer.replays.get(), 0);
+    let saved = end(&mut writer, "second", "Which hill?");
+    for n in 0..31 {
+        end(
+            &mut writer,
+            &format!("road-{n}"),
+            &format!("Which road {n}?"),
+        );
+    }
+    ended_card(&mut writer, &saved, 1);
+    assert_eq!(writer.replays.get(), 0);
+    assert_eq!(ended_card(&mut writer, &oldest, 1), before);
+    assert_eq!(writer.replays.get(), 1);
+}
+
+#[test]
+fn the_row_limit_evicts_the_oldest_ended_talk() {
+    let (_root, home) = home();
+    let mut writer = session(home, clock().0);
+    let ids = [
+        ("a", "Which road?"),
+        ("b", "Which bridge?"),
+        ("c", "Which hill?"),
+    ]
+    .map(|(request, question)| end(&mut writer, request, question));
+    let talks = ids.each_ref().map(|id| writer.ended.get(id).unwrap());
+    let mut ended = Ended::default();
+    ended.insert(&talks[0], 50_000);
+    ended.insert(&talks[1], 50_000);
+    assert!(ended.get(&ids[0]).is_some());
+    ended.insert(&talks[2], 1);
+    assert!(ended.get(&ids[0]).is_none());
+    assert!(ended.get(&ids[1]).is_some());
+    assert!(ended.get(&ids[2]).is_some());
+    assert_eq!(ended.rows, 50_001);
+}
+
+#[test]
+fn a_failed_commit_drops_the_ended_talk_from_memory() {
+    let (_root, home) = home();
+    let mut writer = session(home.clone(), clock().0);
+    let id = end(&mut writer, "first", "Which bridge?");
+    assert_eq!(writer.replays.get(), 0);
+    writer.hooks.commit = Some(Box::new(|stage| stage == CommitStage::AfterCommit));
+    let before = log_rows(&home);
+    let first = ended_card(&mut writer, &id, 2);
+    assert_eq!(log_rows(&home), before + 1);
+    assert_eq!(writer.replays.get(), 0);
+    writer.hooks.commit = None;
+    assert_eq!(ended_card(&mut writer, &id, 2), first);
+    assert_eq!(writer.replays.get(), 1);
+    assert_eq!(log_rows(&home), before + 1);
+}
+
 fn replay_matches(session: &Session) {
     let reader = Store::reader(&session.home, owner()).unwrap();
     for (id, active) in &session.state.open {
@@ -392,9 +484,14 @@ fn a_full_database_refuses_the_batch_and_keeps_earlier_acts() {
             .unwrap();
         assert_eq!(capped, pages);
         let tx = store.db.transaction().unwrap();
-        let small = writer.prepare(&tx, &writer.state, &second, false).unwrap();
+        let mut ended = Ended::default();
+        let small = writer
+            .prepare(&tx, &writer.state, &mut ended, &second, false)
+            .unwrap();
         append(&tx, &small).unwrap();
-        let oversized = writer.prepare(&tx, &writer.state, &large, false).unwrap();
+        let oversized = writer
+            .prepare(&tx, &writer.state, &mut ended, &large, false)
+            .unwrap();
         assert!(
             matches!(append(&tx, &oversized), Err(store::Error::Sql(error))
             if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull))
