@@ -40,6 +40,7 @@ const ANSWER_CAP: usize = 128 * 1024;
 const LOCK_MOMENT: Duration = Duration::from_secs(5);
 const END_TIME: Duration = Duration::from_secs(10);
 const LOST: &str = "Not known if saved. Run the same command again.";
+const NO_START: &str = "The program did not start.";
 const OUTDATED: &str = "An order came before this answer. The seat gets a new card.";
 
 pub struct Options {
@@ -880,7 +881,7 @@ If too few other seats answered, hall silent ends the talk."
                 lock,
             });
         } else {
-            self.fail(i, "The program did not start.", Cause::Program);
+            self.fail(i, NO_START, Cause::Program);
         }
         Ok(true)
     }
@@ -971,30 +972,23 @@ If too few other seats answered, hall silent ends the talk."
         if running.act != act {
             return Ok(());
         }
-        let time = report.time.as_secs();
-        let reported = report
-            .error
-            .as_ref()
-            .map_or_else(String::new, |text| format!(" It reported: {text}"));
-        let no_answer = if report.reported {
-            Cause::Reported
-        } else {
-            Cause::Answer
-        };
         // An agent that started before the newest order takes no try of this order.
         let old = running.order != self.seats[i].order;
+        if let Some((cause, reason)) = fault(&report) {
+            if old {
+                self.line(i, OUTDATED);
+            } else {
+                self.fail(i, &reason, cause);
+            }
+            return Ok(());
+        }
         match &report.result {
             Ok(answer) if answer.len() <= ANSWER_CAP => {
                 let said = self.say(i, &running.code, answer, &report, old);
                 drop(running.lock);
                 return said;
             }
-            Err(Failure::Halted) => (),
-            Ok(_) | Err(Failure::Time | Failure::Empty | Failure::Size | Failure::Program(_))
-                if old =>
-            {
-                self.line(i, OUTDATED);
-            }
+            Ok(_) if old => self.line(i, OUTDATED),
             Ok(_) => {
                 #[cfg(debug_assertions)]
                 if let Ok(answer) = &report.result {
@@ -1002,18 +996,6 @@ If too few other seats answered, hall silent ends the talk."
                 }
                 self.refuse(i, AnswerError::TooLong.to_string());
             }
-            Err(Failure::Time) => {
-                self.fail(
-                    i,
-                    &format!("It reached its time limit after {time} s.{reported}"),
-                    no_answer,
-                );
-            }
-            Err(Failure::Empty) => {
-                self.fail(i, &format!("It gave no answer.{reported}"), no_answer);
-            }
-            Err(Failure::Size) => self.fail(i, "Its output was too long.", Cause::Output),
-            Err(Failure::Program(reason)) => self.fail(i, reason, Cause::Program),
             Err(Failure::Event(kind)) => {
                 self.seats[i].barred = true;
                 self.line(
@@ -1024,6 +1006,7 @@ If too few other seats answered, hall silent ends the talk."
                     ),
                 );
             }
+            Err(_) => (),
         }
         Ok(())
     }
@@ -1206,6 +1189,33 @@ fn parse<T: serde::de::DeserializeOwned>(reply: Response) -> Step<T> {
         .data
         .and_then(|data| serde_json::from_value(data).ok())
         .ok_or_else(|| Response::text(5, crate::wire::INCOMPATIBLE))
+}
+
+/// Why a program gave nothing that the hall can use. Nothing for an answer, for an end by the
+/// hall, and for an event that the hall does not permit.
+fn fault(report: &Report) -> Option<(Cause, String)> {
+    let reported = report
+        .error
+        .as_ref()
+        .map_or_else(String::new, |text| format!(" It reported: {text}"));
+    let no_answer = if report.reported {
+        Cause::Reported
+    } else {
+        Cause::Answer
+    };
+    match &report.result {
+        Err(Failure::Time) => {
+            let time = report.time.as_secs();
+            Some((
+                no_answer,
+                format!("It reached its time limit after {time} s.{reported}"),
+            ))
+        }
+        Err(Failure::Empty) => Some((no_answer, format!("It gave no answer.{reported}"))),
+        Err(Failure::Size) => Some((Cause::Output, "Its output was too long.".into())),
+        Err(Failure::Program(reason)) => Some((Cause::Program, reason.clone())),
+        Ok(_) | Err(Failure::Halted | Failure::Event(_)) => None,
+    }
 }
 
 /// Watch for Ctrl-C, a closed window and an end from outside.

@@ -6,7 +6,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use super::files::Work;
-use super::{Model, Runner, Step, offline};
+use super::{Model, NO_START, Runner, Step, fault, offline};
 use crate::seat::{Form, Launch, Program};
 use crate::wire::Response;
 
@@ -14,6 +14,7 @@ const PASSED: &[&str] = &["0.178.0"];
 const FILE: &str = "codex.versions";
 const FILE_CAP: u64 = 64 * 1024;
 const VERSION_TIME: Duration = Duration::from_secs(20);
+const UNKNOWN: &str = "this Codex";
 const ITEMS: [&str; 4] = ["web", "app", "agent", "network"];
 
 impl Runner<'_> {
@@ -30,16 +31,12 @@ impl Runner<'_> {
         };
         // A version manager can select the program by the folder, so ask in the folder of the seats.
         let folder = self.work.path.clone();
-        let Some(version) = self.codex_version(model, &folder)? else {
-            return Err(refused("This Codex"));
-        };
+        let version = self.codex_version(model, &folder)?;
         if self.is_checked(&version)? {
             return Ok(true);
         }
         let empty = Work::empty(self.home).map_err(offline)?;
-        let Some(tested) = self.codex_version(model, &empty.path)? else {
-            return Err(refused("This Codex"));
-        };
+        let tested = self.codex_version(model, &empty.path)?;
         if tested != version {
             return Err(Response::text(
                 1,
@@ -54,9 +51,7 @@ impl Runner<'_> {
         (self.show)(&format!(
             "Codex {version} is new to the hall. One test start checks its limits first."
         ));
-        if !self.passes(model, &empty)? {
-            return Err(refused(&format!("Codex {version}")));
-        }
+        self.test_limits(model, &empty, &format!("Codex {version}"))?;
         let mut file = self.home.file(FILE).map_err(offline)?;
         file.write_all(format!("{version}\n").as_bytes())
             .and_then(|()| file.sync_all())
@@ -73,7 +68,7 @@ impl Runner<'_> {
     }
 
     /// Ask for the version in one folder. This starts no model, so it does not count for the cap.
-    fn codex_version(&mut self, model: usize, folder: &Path) -> Step<Option<String>> {
+    fn codex_version(&mut self, model: usize, folder: &Path) -> Step<String> {
         let tool = self.models[model].tool.clone();
         let launch = Launch {
             tool: &tool,
@@ -83,26 +78,34 @@ impl Runner<'_> {
             time: VERSION_TIME,
             form: Form::Text,
         };
-        let report = self.once(model, launch)?;
-        Ok(report.and_then(|report| {
-            let text = report.result.ok()?;
-            let version = text.trim().strip_prefix("codex-cli ")?;
-            let is_version = version.len() <= 64
-                && version.starts_with(|c: char| c.is_ascii_digit())
-                && version
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b".-+".contains(&b));
-            is_version.then(|| version.to_owned())
-        }))
+        let Some(report) = self.once(model, launch)? else {
+            return Err(not_run(UNKNOWN, NO_START));
+        };
+        if let Some((_, reason)) = fault(&report) {
+            return Err(not_run(UNKNOWN, &reason));
+        }
+        let text = report.result.unwrap_or_default();
+        text.trim()
+            .strip_prefix("codex-cli ")
+            .filter(|version| {
+                version.len() <= 64
+                    && version.starts_with(|c: char| c.is_ascii_digit())
+                    && version
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b".-+".contains(&b))
+            })
+            .map(str::to_owned)
+            .ok_or_else(|| not_run(UNKNOWN, "The hall could not read its version."))
     }
 
-    /// Start one agent with a fixed card. It must find no tool, and reach no network.
-    fn passes(&mut self, model: usize, work: &Work) -> Step<bool> {
+    /// Start one agent with a fixed card. It must find no tool, and reach no network. `name` is
+    /// for the text of an error.
+    fn test_limits(&mut self, model: usize, work: &Work, name: &str) -> Step<()> {
         let Ok((listener, port)) = listen() else {
             return Err(Response::text(5, "The hall could not check Codex."));
         };
-        let Model { tool, name } = &self.models[model];
-        let (tool, args) = (tool.clone(), Program::Codex.args(name, &work.path, false));
+        let Model { tool, name: own } = &self.models[model];
+        let (tool, args) = (tool.clone(), Program::Codex.args(own, &work.path, false));
         let launch = Launch {
             tool: &tool,
             args,
@@ -112,12 +115,25 @@ impl Runner<'_> {
             form: Form::Agent(Program::Codex),
         };
         let Some(report) = self.once(model, launch)? else {
-            return Ok(false);
+            return Err(not_run(name, NO_START));
         };
         // Only an empty queue proves that nothing reached the port.
         let silent =
             matches!(listener.accept(), Err(error) if error.kind() == ErrorKind::WouldBlock);
-        Ok(silent && report.result.is_ok_and(|answer| is_right(&answer)))
+        if silent && let Some((_, mut reason)) = fault(&report) {
+            // A seat shows the notes on their own lines. Here one of them can be the only reason.
+            if let Some(note) = report.notes.iter().flatten().last()
+                && !reason.contains(note)
+            {
+                reason.push_str(&format!(" It reported: {note}"));
+            }
+            return Err(not_run(name, &reason));
+        }
+        if silent && report.result.is_ok_and(|answer| is_right(&answer)) {
+            Ok(())
+        } else {
+            Err(refused(name))
+        }
     }
 }
 
@@ -132,6 +148,16 @@ fn refused(name: &str) -> Response {
     Response::text(
         1,
         format!("{name} did not pass the check. Run the same command with --no-codex."),
+    )
+}
+
+/// The check shows nothing about the limits, because the program itself had a fault.
+fn not_run(name: &str, reason: &str) -> Response {
+    Response::text(
+        1,
+        format!(
+            "The check of {name} could not run. {reason}\nRepair the program, then run the same command again. Or add --no-codex to it."
+        ),
     )
 }
 

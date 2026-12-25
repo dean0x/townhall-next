@@ -621,8 +621,8 @@ impl Reader {
             Form::Agent(Program::Codex) => (),
             Form::Agent(Program::Claude) => self.result(),
             Form::Text => {
-                self.done = true;
-                self.answer = Some(std::mem::take(&mut self.text));
+                self.done = status.success();
+                self.answer = self.done.then(|| std::mem::take(&mut self.text));
             }
         }
         if !self.done || !status.success() {

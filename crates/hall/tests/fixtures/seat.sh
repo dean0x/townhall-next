@@ -8,7 +8,7 @@ name=${0##*/}
 if [ "$#" = 1 ] && [ "$1" = --version ]; then
   # A work folder can select its own version, as with a version manager.
   if [ -e codex.version ]; then cat codex.version; else cat "$stub/version"; fi
-  exit 0
+  exit
 fi
 
 # Take the next free number for a name. The shell itself makes the claim file and fails when the
@@ -126,8 +126,10 @@ case $mode in
     done
     ;;
   connect)
+    # With a text, the program also fails after the call.
     port=$(sed -n 's/.*127\.0\.0\.1:\([0-9]*\).*/\1/p' "$here/card")
     curl --silent --max-time 1 "http://127.0.0.1:$port/" >/dev/null
+    [ -z "$rest" ] || { printf '%s\n' "$rest" >&2; exit 3; }
     right
     ;;
   *) exit 92 ;;

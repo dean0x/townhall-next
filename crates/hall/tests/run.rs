@@ -1107,6 +1107,9 @@ s1 codex gpt-9: ",
     assert_eq!((play.starts(), play.started(3, "seat")), (3, "s1\n".into()));
 }
 
+const REPAIR: &str =
+    "Repair the program, then run the same command again. Or add --no-codex to it.\n";
+
 #[test]
 fn a_codex_that_fails_the_check_starts_no_seat() {
     let play = Play::new(3);
@@ -1119,17 +1122,14 @@ fn a_codex_that_fails_the_check_starts_no_seat() {
     let done = r#"{"type":"turn.completed","usage":{}}"#;
     for (n, mode) in [
         format!("raw\n{answer}\n{search}\n{done}"),
-        format!("raw\n{answer}"),
         format!("text\n{}", right.replace("app: none", "app: done")),
         "connect".into(),
+        "connect\nThe network is down.".into(),
     ]
     .into_iter()
     .enumerate()
     {
         play.mode("check", &mode);
-        if n == 1 {
-            play.go();
-        }
         let out = play.run(&["--claude", "opus=1", "--codex", "default=2"]);
         assert_eq!(
             exit(&out, 1),
@@ -1150,7 +1150,9 @@ fn a_codex_that_fails_the_check_starts_no_seat() {
         let out = play.run(&["--codex", "default=1"]);
         assert_eq!(
             exit(&out, 1),
-            "This Codex did not pass the check. Run the same command with --no-codex.\n"
+            format!(
+                "The check of this Codex could not run. The hall could not read its version.\n{REPAIR}"
+            )
         );
     }
     assert_eq!(play.starts(), 4);
@@ -1494,6 +1496,81 @@ fn a_seat_that_voted_gets_no_second_agent_from_a_runner_with_an_old_look() {
     assert!(shown.contains("\nStarts: 11 of 36.\n"), "{shown}");
     assert!(!play.stub("s2-4").exists());
     first.stop();
+}
+
+#[test]
+fn a_check_that_could_not_run_says_why() {
+    let play = Play::new(3);
+    play.version("codex-cli 0.179.0");
+    // The text must not show what the program answered.
+    let answer = r#"{"type":"item.completed","item":{"type":"agent_message","text":"web: none"}}"#;
+    let note = r#"{"type":"item.completed","item":{"type":"error","message":"No quota is left."}}"#;
+    let done = r#"{"type":"turn.completed","usage":{}}"#;
+    let failed = r#"{"type":"turn.failed","error":{"message":"The network is down."}}"#;
+    play.go();
+    let args = ["--codex", "default=1"];
+    let modes = [
+        (
+            "fail\nYour login ended.".into(),
+            "The program ended with exit 3 and no full answer. Its last error line: Your login ended.",
+        ),
+        (
+            format!("raw\n{failed}"),
+            "The program reported an error: The network is down.",
+        ),
+        (
+            format!("raw\n{note}\n{done}"),
+            "It gave no answer. It reported: No quota is left.",
+        ),
+        (
+            format!("raw\n{answer}"),
+            "The program ended with exit 0 and no full answer.",
+        ),
+    ];
+    for (mode, reason) in &modes {
+        play.mode("check", mode);
+        let out = play.run(&args);
+        assert_eq!(
+            exit(&out, 1),
+            format!("The check of Codex 0.179.0 could not run. {reason}\n{REPAIR}")
+        );
+    }
+    assert_eq!(play.starts(), modes.len());
+
+    fs::remove_file(play.stub("version")).unwrap();
+    let out = play.run(&args);
+    let shown = exit(&out, 1);
+    let start = "The check of this Codex could not run. The program ended with exit 1 and no full answer. Its last error line: ";
+    assert!(shown.starts_with(start), "{shown}");
+    assert!(
+        shown.ends_with(&format!("No such file or directory\n{REPAIR}")),
+        "{shown}"
+    );
+
+    // After the repair, the same command goes on.
+    play.version("codex-cli 0.179.0");
+    fs::remove_file(play.stub("check")).unwrap();
+    play.mode("s1", "fail");
+    let out = play.run(&["--codex", "default=1", "--starts", "6"]);
+    assert!(exit(&out, 1).contains("reached its cap of starts (6)"));
+    assert_eq!((play.starts(), play.started(6, "seat")), (6, "s1\n".into()));
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_check_at_its_time_limit_shows_the_last_error_text() {
+    let play = Play::new(3);
+    play.version("codex-cli 0.179.0");
+    play.mode("check", "errors");
+    let mut command = play.command(&["--codex", "default=1"]);
+    command.env("HALL_TEST_AGENT_MS", "3000");
+    assert_eq!(
+        exit(&support::output(&mut command), 1),
+        format!(
+            "The check of Codex 0.179.0 could not run. It reached its time limit after 3 s. It reported: Reconnecting.\n{REPAIR}"
+        )
+    );
+    assert_eq!(play.starts(), 1);
 }
 
 #[test]
