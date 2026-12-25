@@ -233,6 +233,8 @@ pub struct Report {
     pub result: Result<String, Failure>,
     /// The error items of Codex. Nothing stands for a text that can not be shown.
     pub notes: Vec<Option<String>>,
+    /// The last error text of a program with no answer, if no note has it.
+    pub error: Option<String>,
     pub tokens: Option<u64>,
     pub price: Option<f64>,
     pub time: Duration,
@@ -329,6 +331,7 @@ fn watch(group: Group, card: String, time: Duration, halt: &Halt, form: Form) ->
         });
     Report {
         result,
+        error: reader.unseen_reason().cloned(),
         notes: reader.notes,
         tokens: reader.tokens,
         price: reader.price,
@@ -553,6 +556,12 @@ impl Reader {
             .as_ref()
             .or_else(|| self.notes.iter().flatten().last())
             .filter(|_| self.answer.is_none())
+    }
+
+    /// The reason, if no note shows the same text.
+    fn unseen_reason(&self) -> Option<&String> {
+        self.reason()
+            .filter(|&text| !self.notes.iter().flatten().any(|note| note == text))
     }
 
     fn finish(&mut self, status: ExitStatus, last: &[u8]) -> Result<String, Failure> {

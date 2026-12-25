@@ -715,6 +715,10 @@ impl Runner<'_> {
             return Ok(());
         }
         let time = report.time.as_secs();
+        let reported = report
+            .error
+            .as_ref()
+            .map_or_else(String::new, |text| format!(" It reported: {text}"));
         match &report.result {
             Ok(answer) if answer.len() > ANSWER_CAP => {
                 self.refuse(i, AnswerError::TooLong.to_string());
@@ -728,11 +732,11 @@ impl Runner<'_> {
             Err(Failure::Time) => {
                 self.fail(
                     i,
-                    &format!("It reached its time limit after {time} s."),
+                    &format!("It reached its time limit after {time} s.{reported}"),
                     false,
                 );
             }
-            Err(Failure::Empty) => self.fail(i, "It gave no answer.", false),
+            Err(Failure::Empty) => self.fail(i, &format!("It gave no answer.{reported}"), false),
             Err(Failure::Size) => self.fail(i, "Its output was too long.", true),
             Err(Failure::Program(reason)) => self.fail(i, reason, true),
             Err(Failure::Event(kind)) => {

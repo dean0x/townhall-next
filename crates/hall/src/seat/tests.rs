@@ -409,6 +409,45 @@ fn the_reason_has_the_error_text_of_codex() {
 }
 
 #[test]
+fn an_empty_answer_and_a_time_limit_have_the_last_error_text() {
+    let error = |text: &str| json!({"type":"error","message":text});
+    let item = |kind: &str, text: &str| json!({"type":"item.completed","item":{"type":kind,"message":text,"text":text}});
+    let key = format!("Wrong key sk-{}", "z".repeat(20));
+    let script = |events: &[Value], end: &str| {
+        let events: String = events.iter().map(|event| format!("{event}\n")).collect();
+        Script::new(&format!("cat <<'END'\n{events}END\n{end}\n"))
+    };
+    let done = json!({"type":"turn.completed"});
+    for (events, expected) in [
+        (vec![error("First."), error("Second.")], Some("Second.")),
+        (vec![error("First."), error(&key)], Some("First.")),
+        (vec![error("No \u{1b}[31mway")], Some("No \\u{1b}[31mway")),
+        // The note already shows this text.
+        (vec![item("error", "First.")], None),
+        (vec![error("First."), item("error", "First.")], None),
+        (vec![error(&key)], None),
+        (vec![], None),
+    ] {
+        let events = [events, vec![done.clone()]].concat();
+        let report = script(&events, "").run(Form::Agent(Program::Codex));
+        assert_eq!(report.result, Err(Failure::Empty));
+        assert_eq!(report.error.as_deref(), expected, "{events:?}");
+    }
+    for (events, expected) in [
+        (vec![error("Second.")], Some("Second.")),
+        // With an answer, no text of the program appears.
+        (vec![item("agent_message", "pass"), error("Second.")], None),
+    ] {
+        let script = script(&events, "sleep 60");
+        let limit = Duration::from_secs(1);
+        let (report, _) = script.start(Form::Agent(Program::Codex), limit, None);
+        let report = report.recv_timeout(TIME).unwrap();
+        assert_eq!(report.result, Err(Failure::Time));
+        assert_eq!(report.error.as_deref(), expected, "{events:?}");
+    }
+}
+
+#[test]
 fn a_program_gives_at_most_three_notes() {
     let mut reader = Reader::new(Form::Agent(Program::Codex));
     let key = format!("sk-{}", "z".repeat(20));

@@ -685,6 +685,26 @@ s3 codex default: Saved as e";
 }
 
 #[test]
+fn an_empty_answer_shows_the_last_error_text_one_time() {
+    let play = Play::new(3);
+    let error = json!({"type":"error","message":"No contact."});
+    let note = json!({"type":"item.completed","item":{"type":"error","message":"No contact."}});
+    let done = json!({"type":"turn.completed"});
+    // This mode goes on until the test permits the end.
+    play.go();
+    play.mode("s1", &format!("raw\n{error}\n{done}"));
+    play.mode("s2", &format!("raw\n{note}\n{error}\n{done}"));
+    let runner = play.start(&["--codex", "default=2", "--retries", "0"]);
+    runner
+        .says("s1 codex default: Try 1 of 1 failed. It gave no answer. It reported: No contact.\n");
+    runner.says(
+        "s2 codex default: Codex reported: No contact.
+s2 codex default: Try 1 of 1 failed. It gave no answer.\n",
+    );
+    runner.stop();
+}
+
+#[test]
 fn a_refused_answer_gets_a_new_start_with_the_reason() {
     let play = Play::new(3);
     play.mode("s1.1", "text\nMarker of a wrong form.");
@@ -750,9 +770,12 @@ fn a_time_limit_ends_the_agent_and_its_child_but_no_other_program() {
     for n in 1..=2 {
         assert!(test_kill_process(play.pid(n, "child")).is_ok());
     }
-    for seat in ["s1 claude opus", "s2 codex default"] {
+    for (seat, reported) in [
+        ("s1 claude opus", ""),
+        ("s2 codex default", " It reported: Reconnecting."),
+    ] {
         runner.says(&format!(
-            "{seat}: Try 1 of 1 failed. It reached its time limit after 1 s."
+            "{seat}: Try 1 of 1 failed. It reached its time limit after 1 s.{reported}\n"
         ));
         runner.says(&format!("{seat}: This seat gives no answer in this step."));
     }
