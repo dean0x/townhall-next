@@ -254,7 +254,9 @@ fn show_totals(permit: &Permit, all: &[Seen]) {
         permit.used(),
         permit.cap,
         all.iter().filter_map(|seen| seen.tokens).sum::<u64>(),
-        all.iter().filter_map(|seen| seen.price).sum::<f64>()
+        all.iter()
+            .filter_map(|seen| seen.price)
+            .fold(0.0, |sum, price| sum + price)
     );
 }
 
