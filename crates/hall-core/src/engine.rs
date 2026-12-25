@@ -107,6 +107,8 @@ pub enum Input<'a> {
     Limit(TrackId),
 }
 
+pub(crate) const WRONG_FORM: &str = "Not saved. The form or target is not valid.";
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Refusal {
     Answer(AnswerError),
@@ -135,6 +137,16 @@ impl Refusal {
             Self::Full => 5,
             Self::Ended(Outcome::Stopped) => 6,
             _ => 3,
+        }
+    }
+
+    /// Say what is wrong with an answer. The text names no command, no word and no code,
+    /// because an agent with no command to run also reads it.
+    pub fn reason(self) -> Option<String> {
+        match self {
+            Self::Answer(error) => Some(error.to_string()),
+            Self::Form => Some(WRONG_FORM.into()),
+            _ => None,
         }
     }
 }

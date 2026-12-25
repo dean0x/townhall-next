@@ -7,7 +7,7 @@ use std::time::Duration;
 use serde::Serialize;
 
 use crate::count::Tally;
-use crate::engine::{Card, Refusal, Reply};
+use crate::engine::{Card, Refusal, Reply, WRONG_FORM};
 use crate::entry::{Action, Arrival, Author, EntryNo, Place, SeatId, TrackId};
 use crate::format::{Form, Scope, Step, StepKind};
 use crate::talk::{Debt, Order, Outcome, Payload, Saved, Shown, Talk};
@@ -81,6 +81,8 @@ pub struct Page {
     pub place: Place,
     pub order: u32,
     pub act_code: Option<String>,
+    /// The time that the step has left. Only a relay card has it.
+    pub left: Option<Duration>,
     pub shown: Shown,
 }
 
@@ -560,6 +562,7 @@ impl<'a> View<'a> {
                 place,
                 order: self.talk.newest_order(),
                 act_code: None,
+                left: None,
                 shown: Shown {
                     page: 0,
                     ids: vec![entry.id()],
@@ -668,15 +671,18 @@ impl View<'_> {
             StepKind::Collect if self.talk.close_for(card.place).is_some() => "open",
             _ => "sealed",
         };
-        let (used, _) = self.talk.time_used(self.track).ok_or(ViewError::Row)?;
-        let remaining = card.plan.limit.saturating_sub(used.saturating_add(elapsed));
-        let minutes = remaining.as_secs().div_ceil(60);
+        let minutes = self.left(card, elapsed)?.as_secs().div_ceil(60);
         Ok(format!(
             "{}  {}  step {} of {steps}: {name}{round}  {seal}{page}  ends in {minutes} min\n",
             self.name(),
             self.talk.format().name(),
             card.place.step
         ))
+    }
+
+    fn left(&self, card: &Card<'_>, elapsed: Duration) -> Result<Duration, ViewError> {
+        let (used, _) = self.talk.time_used(self.track).ok_or(ViewError::Row)?;
+        Ok(card.plan.limit.saturating_sub(used.saturating_add(elapsed)))
     }
 
     fn order_block(&self, number: u32, id: EntryNo) -> Result<Block, ViewError> {
@@ -1073,7 +1079,10 @@ impl View<'_> {
             text.push_str(&self.inactive(&self.next(None, false)?));
         }
         let mut out = output(0, text);
-        out.page = Some(page_info(&card, 1, 1, ids));
+        out.page = Some(Page {
+            left: Some(self.left(&card, input.elapsed)?),
+            ..page_info(&card, 1, 1, ids)
+        });
         Ok(out)
     }
 
@@ -1212,6 +1221,7 @@ fn page_info(card: &Card<'_>, number: u16, pages: u16, ids: Vec<EntryNo>) -> Pag
         } else {
             None
         },
+        left: None,
         shown: Shown {
             page: number,
             ids,
@@ -1271,7 +1281,7 @@ impl View<'_> {
                 let (message, next) = match error {
                     Refusal::Answer(error) => (error.to_string(), next()?),
                     Refusal::Code => ("Not saved. Invalid act code.".into(), next()?),
-                    Refusal::Form => ("Not saved. The form or target is not valid.".into(), next()?),
+                    Refusal::Form => (WRONG_FORM.into(), next()?),
                     Refusal::NoTalk => ("No such talk.".into(), "hall watch".into()),
                     Refusal::NoSeat => ("No such seat.".into(), format!("hall due {}", self.name())),
                     Refusal::Closed => ("Not saved. This step is closed.".into(), next()?),
