@@ -1450,6 +1450,52 @@ fn the_other_seats_answer_before_a_program_out_of_order_ends_the_runner() {
 }
 
 #[test]
+fn a_program_that_does_not_start_is_out_of_order() {
+    let play = Play::new(3);
+    let claude = play.dir.join("bin/claude");
+    fs::remove_file(&claude).unwrap();
+    fs::write(&claude, "#!/absent/interpreter\n").unwrap();
+    fs::set_permissions(&claude, fs::Permissions::from_mode(0o755)).unwrap();
+    play.mode("all", "hold");
+    let args = ["--claude", "opus=1", "--codex", "default=1"];
+    let runner = play.start(&[&args[..], &["--retries", "1"]].concat());
+    runner.says("s1 claude opus: This seat has no try left in this step.");
+    // The runner lives, so an open lock file of the failed start would hold the seat.
+    let lock = play.file("-s1.lock");
+    assert!(wait_until(|| is_free(&lock)), "{}", runner.text());
+    play.go();
+    let (code, shown) = runner.end();
+    assert_eq!(code, Some(1), "{shown}");
+    for n in 1..=2 {
+        let line = format!("s1 claude opus: Try {n} of 2 failed. The program did not start.\n");
+        assert_eq!(shown.matches(&line).count(), 1, "{shown}");
+    }
+    let saved = shown.find("s2 codex default: Saved as e");
+    assert!(saved.is_some_and(|saved| saved < shown.find("\nNo agent of claude").unwrap()));
+    assert!(shown.contains("\nNo agent of claude could work: s1.\n"));
+    assert!(shown.contains("\nStarts: 3 of 36.\n"), "{shown}");
+}
+
+#[test]
+fn a_program_with_too_much_output_is_not_out_of_order() {
+    let play = Play::new(3);
+    // One line can have at most 1 MiB.
+    play.mode("s1", &format!("raw\n{}", "x".repeat(1024 * 1024 + 1)));
+    let args = ["--claude", "opus=1", "--codex", "default=2"];
+    let (code, shown) = play.start(&[&args[..], &["--retries", "0"]].concat()).end();
+    assert_eq!(code, Some(0), "{shown}");
+    let failed = "s1 claude opus: Try 1 of 1 failed. Its output was too long.\ns1 claude opus: This seat gives no answer in this step.\n";
+    assert!(shown.contains(failed), "{shown}");
+    assert!(!shown.contains("has no try left"), "{shown}");
+    assert!(shown.contains("Step 1 (fact) closed with no answer from s1."));
+    let why = why(&play);
+    assert!(
+        why.contains("silent: s1 gives no answer in step 1"),
+        "{why}"
+    );
+}
+
+#[test]
 fn a_refused_answer_shows_that_the_program_works() {
     let play = Play::new(3);
     play.mode("s1", "fail");
