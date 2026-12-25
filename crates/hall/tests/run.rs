@@ -684,6 +684,42 @@ fn a_tool_that_the_hall_does_not_know_ends_the_seat() {
 }
 
 #[test]
+fn a_seat_with_an_unknown_tool_gets_no_start_in_a_later_step_or_after_an_order() {
+    let play = Play::new(3);
+    play.mode("s1.1", "raw\n{\"type\":\"web_search\"}");
+    // The second start of s2 is in the second step.
+    play.mode("s2.2", "hold");
+    let runner = play.start(&["--codex", "default=3"]);
+    assert!(
+        wait_until(|| play.stub("s2-2").exists()),
+        "{}",
+        runner.text()
+    );
+    let order = ["order", "Think of the spare key.", "--talk", &play.talk];
+    let order = [&order[..], &["--lead", &play.lead]].concat();
+    exit(&play.home.run(&order), 0);
+    play.go();
+    let (code, shown) = runner.end();
+    assert_eq!(code, Some(0), "{shown}");
+    assert!(!play.stub("s1-2.claim").exists(), "{shown}");
+    let line = "s2 codex default: An order came before this answer. The seat gets a new card.\n";
+    assert_eq!(shown.matches(line).count(), 1, "{shown}");
+    // The step before the order, the step of the order and each later step go on without s1.
+    let closed: Vec<_> = shown
+        .lines()
+        .filter(|line| line.contains(" closed with no answer from "))
+        .collect();
+    let steps = [
+        "Step 1 (fact) closed with no answer from s1.",
+        "Step 2 (option) closed with no answer from s1.",
+        "Step 3 (first vote) closed with no answer from s1.",
+        "Step 4 (objections, round 1 of 2) closed with no answer from s1.",
+        "Step 5 (last vote) closed with no answer from s1.",
+    ];
+    assert_eq!(closed, steps, "{shown}");
+}
+
+#[test]
 fn items_without_a_tool_do_not_end_the_seat() {
     let play = Play::new(3);
     let item = |item: Value| json!({"type":"item.completed","item":item}).to_string();
