@@ -1,6 +1,7 @@
 use hall_core::entry::{Author, EntryNo, SeatId};
 use hall_core::text::{
-    Answer, AnswerError, AnswerInput, Field, FormOfSecret, Text, check_secrets, print,
+    Answer, AnswerError, AnswerInput, Field, FormOfSecret, SecretRefusal, Text, check_secrets,
+    print,
 };
 
 fn relay(input: &str) -> Result<Answer<'_>, AnswerError> {
@@ -120,35 +121,60 @@ fn malformed_heads_do_not_produce_an_answer() {
     ));
 }
 
+fn key_headers() -> impl Iterator<Item = (&'static str, String, FormOfSecret)> {
+    [
+        "PRIVATE KEY",
+        "OPENSSH PRIVATE KEY",
+        "RSA PRIVATE KEY",
+        "EC PRIVATE KEY",
+        "DSA PRIVATE KEY",
+        "ENCRYPTED PRIVATE KEY",
+        "PGP PRIVATE KEY BLOCK",
+    ]
+    .into_iter()
+    .map(|kind| {
+        let value = ["-----BEGIN ", kind, "-----"].concat();
+        (kind, value, FormOfSecret::PrivateKey)
+    })
+}
+
+fn token_cases() -> impl Iterator<Item = (&'static str, String, FormOfSecret)> {
+    use FormOfSecret::{ApiKey, Aws, GitHub, Slack};
+    [
+        ("AKIA", "A2", 8, Aws),
+        ("ASIA", "B3", 8, Aws),
+        ("ghp_", "a4", 18, GitHub),
+        ("gho_", "B5", 18, GitHub),
+        ("ghu_", "c6", 18, GitHub),
+        ("ghs_", "D7", 18, GitHub),
+        ("ghr_", "e8", 18, GitHub),
+        ("github_pat_", "f_", 41, GitHub),
+        ("sk-", "proj-G_2H9", 2, ApiKey),
+        ("xoxb-", "3_5-", 5, Slack),
+        ("xoxp-", "4-6_", 5, Slack),
+        ("xoxa-", "5_7-", 5, Slack),
+        ("xoxr-", "6-8_", 5, Slack),
+        ("xoxs-", "7_9-", 5, Slack),
+        ("AIza", "b-_c0", 7, ApiKey),
+        ("glpat-", "d-_e1", 4, ApiKey),
+        ("npm_", "f2G", 12, ApiKey),
+    ]
+    .into_iter()
+    .map(|(prefix, part, count, form)| (prefix, [prefix, &part.repeat(count)].concat(), form))
+}
+
 #[test]
 fn secrets_are_refused_before_the_answer_form_and_never_echoed() {
-    let cases = [
-        (
-            ["-----BEGIN ", "OPENSSH PRIVATE KEY-----"].concat(),
-            FormOfSecret::PrivateKey,
-        ),
-        (["gh", "p_", &"A".repeat(36)].concat(), FormOfSecret::GitHub),
-        (
-            ["github_", "pat_", &"a".repeat(22), "_", &"B".repeat(59)].concat(),
-            FormOfSecret::GitHub,
-        ),
-        (["AK", "IA", &"B".repeat(16)].concat(), FormOfSecret::Aws),
-        (
-            ["sk-", "proj-", &"d".repeat(40)].concat(),
-            FormOfSecret::ApiKey,
-        ),
-        (["xox", "b-", &"4".repeat(24)].concat(), FormOfSecret::Slack),
-    ];
-    for (value, form) in cases {
+    for (kind, value, form) in key_headers().chain(token_cases()) {
         let refusal = check_secrets([
             (Field::Question, "Safe question"),
             (Field::Option(2), value.as_str()),
         ])
-        .unwrap_err();
-        assert_eq!(refusal.field, Field::Option(2));
-        assert_eq!(refusal.form, form);
-        assert!(!refusal.to_string().contains(&value));
-        assert!(!format!("{refusal:?}").contains(&value));
+        .expect_err(kind);
+        assert_eq!(refusal.field, Field::Option(2), "{kind}");
+        assert_eq!(refusal.form, form, "{kind}");
+        assert!(!refusal.to_string().contains(&value), "{kind}");
+        assert!(!format!("{refusal:?}").contains(&value), "{kind}");
         assert!(matches!(cli(&["?"], &value), Err(AnswerError::Secret(_))));
         assert!(matches!(
             cli(&["?", &value], ""),
@@ -158,6 +184,92 @@ fn secrets_are_refused_before_the_answer_form_and_never_echoed() {
             relay(&format!("?\n{value}")),
             Err(AnswerError::Secret(_))
         ));
+    }
+}
+
+#[test]
+fn signs_next_to_a_value_do_not_change_a_refusal() {
+    for (kind, value, form) in key_headers().chain(token_cases()) {
+        for (left, right) in [
+            ("_", "_"),
+            ("-", "-"),
+            ("__", "__"),
+            ("\"", "\""),
+            ("[", "]"),
+            (".", "."),
+            ("=", "="),
+        ] {
+            for (before, after) in [(left, ""), ("", right), (left, right)] {
+                let text = format!("{before}{value}{after}");
+                assert_eq!(
+                    check_secrets([(Field::Answer, text.as_str())]),
+                    Err(SecretRefusal {
+                        field: Field::Answer,
+                        form
+                    }),
+                    "{kind} ({before}, {after})"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn ordinary_words_paths_and_hashes_are_accepted() {
+    for text in [
+        format!("risk-{}", "a".repeat(30)),
+        format!("task-{}", "b".repeat(30)),
+        format!("disk-based-{}", "c".repeat(30)),
+        "3d2e7b30a90d17b24c9a4b3c8e16747c3f2d819d0e4b33c9e82a7de1a8b75b13".to_owned(),
+        "/reports/2026/first-draft.txt".to_owned(),
+    ] {
+        assert!(check_secrets([(Field::Answer, text.as_str())]).is_ok());
+    }
+}
+
+#[test]
+fn a_token_requires_the_right_length_and_signs() {
+    for (prefix, part, count) in [
+        ("AKIA", "A", 15),
+        ("ASIA", "B", 17),
+        ("ghp_", "a", 35),
+        ("github_pat_", "_", 81),
+        ("sk-", "-", 19),
+        ("xoxb-", "_", 19),
+        ("AIza", "c", 34),
+        ("glpat-", "d", 21),
+        ("npm_", "_", 36),
+    ] {
+        let text = [prefix, &part.repeat(count)].concat();
+        assert!(
+            check_secrets([(Field::Answer, text.as_str())]).is_ok(),
+            "{prefix}"
+        );
+    }
+    for (prefix, count, form) in [
+        ("ghp_", 37, FormOfSecret::GitHub),
+        ("github_pat_", 83, FormOfSecret::GitHub),
+        ("sk-", 21, FormOfSecret::ApiKey),
+        ("xoxb-", 21, FormOfSecret::Slack),
+    ] {
+        let text = [prefix, &"A".repeat(count)].concat();
+        assert_eq!(
+            check_secrets([(Field::Answer, text.as_str())]),
+            Err(SecretRefusal {
+                field: Field::Answer,
+                form
+            }),
+            "{prefix}"
+        );
+    }
+}
+
+#[test]
+fn a_key_header_is_refused_even_next_to_a_letter() {
+    for (kind, value, form) in key_headers() {
+        let text = format!("A{value}B");
+        let refusal = check_secrets([(Field::Answer, text.as_str())]).expect_err(kind);
+        assert_eq!(refusal.form, form, "{kind}");
     }
 }
 

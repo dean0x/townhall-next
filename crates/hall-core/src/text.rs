@@ -747,39 +747,84 @@ fn secret_form(text: &str) -> Option<FormOfSecret> {
             return Some(FormOfSecret::PrivateKey);
         }
     }
-    for word in text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-')) {
-        if ["AKIA", "ASIA"].iter().any(|prefix| {
-            word.strip_prefix(prefix).is_some_and(|key| {
-                key.len() == 16
-                    && key
-                        .bytes()
-                        .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
-            })
-        }) {
-            return Some(FormOfSecret::Aws);
+    let mut at_boundary = true;
+    for (i, sign) in text.char_indices() {
+        if at_boundary && sign.is_ascii_alphabetic() {
+            for &(prefix, form, signs, length) in TOKEN_FORMS {
+                if text[i..]
+                    .strip_prefix(prefix)
+                    .is_some_and(|tail| length.matches(tail, signs))
+                {
+                    return Some(form);
+                }
+            }
         }
-        if ["ghp_", "gho_", "ghu_", "ghs_", "ghr_"]
-            .iter()
-            .any(|prefix| {
-                word.strip_prefix(prefix).is_some_and(|key| {
-                    key.len() >= 36 && key.bytes().all(|c| c.is_ascii_alphanumeric())
-                })
-            })
-            || word
-                .strip_prefix("github_pat_")
-                .is_some_and(|key| key.len() >= 82)
-        {
-            return Some(FormOfSecret::GitHub);
-        }
-        if word.strip_prefix("sk-").is_some_and(|key| key.len() >= 20) {
-            return Some(FormOfSecret::ApiKey);
-        }
-        if ["xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxs-"]
-            .iter()
-            .any(|prefix| word.strip_prefix(prefix).is_some_and(|key| key.len() >= 20))
-        {
-            return Some(FormOfSecret::Slack);
-        }
+        at_boundary = !sign.is_ascii_alphanumeric();
     }
     None
 }
+
+#[derive(Clone, Copy)]
+enum TokenSigns {
+    UpperOrDigit,
+    Alphanumeric,
+    Word,
+}
+
+impl TokenSigns {
+    fn allows(self, byte: u8) -> bool {
+        match self {
+            Self::UpperOrDigit => byte.is_ascii_uppercase() || byte.is_ascii_digit(),
+            Self::Alphanumeric => byte.is_ascii_alphanumeric(),
+            Self::Word => byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum TokenLength {
+    Exact(usize),
+    AtLeast(usize),
+}
+
+impl TokenLength {
+    fn matches(self, tail: &str, signs: TokenSigns) -> bool {
+        let size = match self {
+            Self::Exact(size) | Self::AtLeast(size) => size,
+        };
+        let bytes = tail.as_bytes();
+        let Some(body) = bytes.get(..size) else {
+            return false;
+        };
+        // A dash or underscore can mark the end of a fixed-length value.
+        body.iter().all(|&byte| signs.allows(byte))
+            && (matches!(self, Self::AtLeast(_))
+                || bytes
+                    .get(size)
+                    .is_none_or(|&byte| !signs.allows(byte) || matches!(byte, b'_' | b'-')))
+    }
+}
+
+use FormOfSecret::{ApiKey, Aws, GitHub, Slack};
+use TokenLength::{AtLeast, Exact};
+use TokenSigns::{Alphanumeric, UpperOrDigit, Word};
+
+const TOKEN_FORMS: &[(&str, FormOfSecret, TokenSigns, TokenLength)] = &[
+    ("AKIA", Aws, UpperOrDigit, Exact(16)),
+    ("ASIA", Aws, UpperOrDigit, Exact(16)),
+    ("ghp_", GitHub, Alphanumeric, AtLeast(36)),
+    ("gho_", GitHub, Alphanumeric, AtLeast(36)),
+    ("ghu_", GitHub, Alphanumeric, AtLeast(36)),
+    ("ghs_", GitHub, Alphanumeric, AtLeast(36)),
+    ("ghr_", GitHub, Alphanumeric, AtLeast(36)),
+    ("github_pat_", GitHub, Word, AtLeast(82)),
+    ("sk-", ApiKey, Word, AtLeast(20)),
+    ("xoxb-", Slack, Word, AtLeast(20)),
+    ("xoxp-", Slack, Word, AtLeast(20)),
+    ("xoxa-", Slack, Word, AtLeast(20)),
+    ("xoxr-", Slack, Word, AtLeast(20)),
+    ("xoxs-", Slack, Word, AtLeast(20)),
+    ("AIza", ApiKey, Word, Exact(35)),
+    ("glpat-", ApiKey, Word, Exact(20)),
+    ("npm_", ApiKey, Alphanumeric, Exact(36)),
+];
