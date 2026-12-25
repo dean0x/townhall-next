@@ -1,9 +1,13 @@
 //! The private home of the hall on this computer, the lock, the socket and the start of the process.
 
 use std::env;
-use std::fs::{self, DirBuilder, File, Metadata, OpenOptions, TryLockError};
+#[cfg(not(target_os = "macos"))]
+use std::fs::DirBuilder;
+use std::fs::{self, File, Metadata, OpenOptions, TryLockError};
 use std::io::{self, Read};
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+#[cfg(not(target_os = "macos"))]
+use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -18,7 +22,6 @@ use thiserror::Error;
 const DIR_MODE: u32 = 0o700;
 const FILE_MODE: u32 = 0o600;
 const SOCKET: &str = "hall.sock";
-const LOCK: &str = "serve.lock";
 const LOG: &str = "serve.log";
 
 const START_TIME: Duration = Duration::from_secs(10);
@@ -95,37 +98,83 @@ impl Home {
         Ok(Self { dir, owner })
     }
 
+    pub fn owner(&self) -> u32 {
+        self.owner
+    }
+
     pub fn log_path(&self) -> PathBuf {
         self.dir.join(LOG)
     }
 
+    #[cfg(not(target_os = "macos"))]
+    fn create_dir(&self) -> Result<(), Error> {
+        match DirBuilder::new().mode(DIR_MODE).create(&self.dir) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+            Err(error) => Err(at(&self.dir)(error)),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn create_dir(&self, clear: impl FnOnce(&Path) -> Result<(), Error>) -> Result<(), Error> {
+        use rustix::fs::{CWD, RenameFlags, renameat_with};
+
+        if metadata(&self.dir)?.is_some() {
+            return Ok(());
+        }
+        let parent = self.dir.parent().ok_or(Error::NoHome)?;
+        let stage = tempfile::Builder::new()
+            .prefix(".hall-")
+            .permissions(fs::Permissions::from_mode(DIR_MODE))
+            .tempdir_in(parent)
+            .map_err(at(&self.dir))?;
+        // The final name must not inherit the access list of its parent.
+        clear(stage.path())?;
+        self.check_dir(
+            stage.path(),
+            &fs::symlink_metadata(stage.path()).map_err(at(stage.path()))?,
+        )?;
+        match renameat_with(CWD, stage.path(), CWD, &self.dir, RenameFlags::NOREPLACE) {
+            Ok(()) => {
+                drop(stage.keep());
+                Ok(())
+            }
+            Err(Errno::EXIST) => Ok(()),
+            Err(error) => Err(at(&self.dir)(error.into())),
+        }
+    }
+
     /// Make the folder, or check it with all that it holds. Only the process calls this.
     pub fn prepare(&self) -> Result<(), Error> {
-        match DirBuilder::new().mode(DIR_MODE).create(&self.dir) {
-            Ok(()) => clear_access_list(&self.dir)?,
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
-            Err(error) => return Err(at(&self.dir)(error)),
-        }
-        self.check_dir()?;
+        #[cfg(target_os = "macos")]
+        self.create_dir(access_list::clear)?;
+        #[cfg(not(target_os = "macos"))]
+        self.create_dir()?;
+        self.check_dir(
+            &self.dir,
+            &fs::symlink_metadata(&self.dir).map_err(at(&self.dir))?,
+        )?;
         check_access_list(&self.dir)?;
-        for name in [LOCK, LOG] {
-            let path = self.dir.join(name);
-            if let Some(metadata) = metadata(&path)? {
-                self.check_file(&path, &metadata)?;
-                check_access_list(&path)?;
-            }
+        let path = self.log_path();
+        if let Some(metadata) = metadata(&path)? {
+            self.check_file(&path, &metadata)?;
+            check_access_list(&path)?;
         }
         Ok(())
     }
 
     /// Return nothing if another process serves this home.
     pub fn lock(&self) -> Result<Option<Lock>, Error> {
-        let path = self.dir.join(LOCK);
-        let file = self.open(&path)?;
-        match file.try_lock() {
-            Ok(()) => Ok(Some(Lock { _file: file })),
+        let folder = OpenOptions::new()
+            .read(true)
+            .custom_flags((OFlags::DIRECTORY | OFlags::NOFOLLOW).bits() as i32)
+            .open(&self.dir)
+            .map_err(at(&self.dir))?;
+        self.check_dir(&self.dir, &folder.metadata().map_err(at(&self.dir))?)?;
+        match folder.try_lock() {
+            Ok(()) => Ok(Some(Lock { _file: folder })),
             Err(TryLockError::WouldBlock) => Ok(None),
-            Err(TryLockError::Error(error)) => Err(at(&path)(error)),
+            Err(TryLockError::Error(error)) => Err(at(&self.dir)(error)),
         }
     }
 
@@ -149,10 +198,10 @@ impl Home {
 
     /// Return nothing if no process serves this home. The caller must check the peer user.
     pub fn connect(&self) -> Result<Option<UnixStream>, Error> {
-        if metadata(&self.dir)?.is_none() {
+        let Some(metadata) = metadata(&self.dir)? else {
             return Ok(None);
-        }
-        self.check_dir()?;
+        };
+        self.check_dir(&self.dir, &metadata)?;
         let path = self.dir.join(SOCKET);
         match UnixStream::connect(&path) {
             Ok(socket) => Ok(Some(socket)),
@@ -173,6 +222,7 @@ impl Home {
         let program = env::current_exe().map_err(at(Path::new("hall")))?;
         let mut child = Command::new(&program)
             .args(["serve", "--detached"])
+            .env_clear()
             .env("HALL_HOME", &self.dir)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -195,10 +245,9 @@ impl Home {
         Err(Error::Silent(self.log_path()))
     }
 
-    fn check_dir(&self) -> Result<(), Error> {
-        let metadata = fs::symlink_metadata(&self.dir).map_err(at(&self.dir))?;
-        if !metadata.is_dir() || !self.is_private(&metadata, DIR_MODE) {
-            return Err(not_private(&self.dir, "a folder", DIR_MODE));
+    fn check_dir(&self, path: &Path, metadata: &Metadata) -> Result<(), Error> {
+        if !metadata.is_dir() || !self.is_private(metadata, DIR_MODE) {
+            return Err(not_private(path, "a folder", DIR_MODE));
         }
         Ok(())
     }
@@ -274,17 +323,12 @@ fn last_words(child: &mut Child) -> String {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn clear_access_list(_path: &Path) -> Result<(), Error> {
-    Ok(())
-}
-
-#[cfg(not(target_os = "macos"))]
 fn check_access_list(_path: &Path) -> Result<(), Error> {
     Ok(())
 }
 
 #[cfg(target_os = "macos")]
-use access_list::{check as check_access_list, clear as clear_access_list};
+use access_list::check as check_access_list;
 
 /// The Mac can give other users rights that the mode does not show.
 #[cfg(target_os = "macos")]
@@ -313,7 +357,7 @@ mod access_list {
     }
 
     pub fn clear(path: &Path) -> Result<(), Error> {
-        run("/bin/chmod", &["-N"], Some(path))
+        run("/bin/chmod", &["-h", "-N"], Some(path))
             .map(drop)
             .ok_or_else(|| Error::AccessList(path.to_path_buf()))
     }
@@ -378,6 +422,51 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let home = Home::new(&temp.path().join("state"), geteuid().as_raw()).unwrap();
         (temp, home)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_failed_prepare_leaves_the_home_available_for_a_later_start() {
+        let (_temp, home) = home();
+        let error = home
+            .create_dir(|path| {
+                assert!(!home.dir.exists());
+                Err(Error::AccessList(path.to_path_buf()))
+            })
+            .unwrap_err();
+        assert!(matches!(error, Error::AccessList(_)));
+        assert!(!home.dir.exists());
+        home.prepare().unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_home_that_appears_during_prepare_stays_in_place() {
+        use std::os::unix::fs::DirBuilderExt;
+
+        let (_temp, home) = home();
+        let mut inode = 0;
+        home.create_dir(|_| {
+            fs::DirBuilder::new()
+                .mode(DIR_MODE)
+                .create(&home.dir)
+                .unwrap();
+            inode = fs::metadata(&home.dir).unwrap().ino();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(fs::metadata(&home.dir).unwrap().ino(), inode);
+    }
+
+    #[test]
+    fn a_second_lock_cannot_take_a_held_home() {
+        let (_temp, home) = home();
+        home.prepare().unwrap();
+        let folder = File::open(&home.dir).unwrap();
+        folder.try_lock().unwrap();
+        assert!(home.lock().unwrap().is_none());
+        drop(folder);
+        assert!(home.lock().unwrap().is_some());
     }
 
     #[test]

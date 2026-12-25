@@ -41,6 +41,20 @@ fn serve_opens_a_private_home_and_answers_again() {
 }
 
 #[test]
+fn serve_uses_the_default_home_and_its_own_runtime() {
+    let mut home = Home::new();
+    home.path.set_file_name(".hall");
+    let _stop = home.stop_on_drop();
+    let result = output(
+        home.command(&["serve"])
+            .env_remove("HALL_HOME")
+            .env("TOKIO_WORKER_THREADS", "0"),
+    );
+    assert!(result.status.success(), "{}", text(&result.stderr));
+    assert!(home.greeting().is_some());
+}
+
+#[test]
 fn the_process_gets_parent_process_1_and_its_own_session() {
     let home = Home::new();
     let _stop = home.stop_on_drop();
@@ -61,6 +75,10 @@ fn the_process_gets_parent_process_1_and_its_own_session() {
 #[test]
 fn many_starts_at_the_same_time_give_one_process() {
     let home = Home::new();
+    concurrent_starts(&home);
+}
+
+fn concurrent_starts(home: &Home) {
     let _stop = home.stop_on_drop();
     let mut starts: Vec<_> = (0..8)
         .map(|_| {
@@ -121,21 +139,19 @@ fn a_file_in_place_of_the_socket_is_refused_and_stays() {
 }
 
 #[test]
-fn a_state_file_with_a_wide_mode_or_a_link_is_refused() {
-    for name in ["serve.lock", "serve.log"] {
-        let home = Home::new();
-        make_dir(&home.path, 0o700);
-        let path = home.path.join(name);
-        fs::write(&path, "").unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
-        refused(&home, "mode 0600");
+fn a_log_with_a_wide_mode_or_a_link_is_refused() {
+    let home = Home::new();
+    make_dir(&home.path, 0o700);
+    let path = home.path.join("serve.log");
+    fs::write(&path, "").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    refused(&home, "mode 0600");
 
-        let target = home.path.with_file_name("target");
-        fs::rename(&path, &target).unwrap();
-        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
-        symlink(&target, &path).unwrap();
-        refused(&home, "not a link");
-    }
+    let target = home.path.with_file_name("target");
+    fs::rename(&path, &target).unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+    symlink(&target, &path).unwrap();
+    refused(&home, "not a link");
 }
 
 #[test]
@@ -186,13 +202,13 @@ mod mac {
     }
 
     #[test]
-    fn a_new_home_drops_the_access_list_of_its_parent() {
+    fn concurrent_starts_open_one_home_with_a_clear_access_list() {
         let home = Home::new();
         access(
             home.path.parent().unwrap(),
             "everyone allow read,file_inherit,directory_inherit",
         );
-        let _process = home.serve();
+        concurrent_starts(&home);
         for path in [&home.path, &home.path.join("serve.log")] {
             assert!(!entries(path).contains(" allow "), "{}", entries(path));
         }
