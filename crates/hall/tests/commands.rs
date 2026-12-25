@@ -1,3 +1,5 @@
+#[path = "commands/doors.rs"]
+mod doors;
 #[path = "commands/seal.rs"]
 mod seal;
 mod support;

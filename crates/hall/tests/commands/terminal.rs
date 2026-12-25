@@ -9,6 +9,7 @@ use crate::{Home, open, output, text};
 
 const PID_FILE: &str = "HALL_TEST_TERMINAL_PID";
 const TALK: &str = "HALL_TEST_TERMINAL_TALK";
+const MATRIX: &str = "HALL_TEST_TERMINAL_MATRIX";
 
 #[test]
 fn a_real_terminal_allows_control_only_without_an_agent_mark() {
@@ -22,8 +23,8 @@ fn a_real_terminal_allows_control_only_without_an_agent_mark() {
     assert!(text(&ordered.stdout).contains("person, terminal"));
 
     let refused = terminal(&home, Some(talk), true);
-    assert_eq!(refused.status.code(), Some(5), "{refused:?}");
-    assert!(text(&refused.stdout).contains("Use a terminal or give the lead word"));
+    assert_eq!(refused.status.code(), Some(0), "{refused:?}");
+    assert!(text(&refused.stdout).contains("Checked 110 marked commands."));
 
     let stopped = terminal(&home, None, false);
     assert_eq!(stopped.status.code(), Some(0), "{stopped:?}");
@@ -80,7 +81,7 @@ fn terminal(home: &Home, talk: Option<&str>, marked: bool) -> Output {
         script.env(TALK, talk);
     }
     if marked {
-        script.env("AI_AGENT", "");
+        script.env(MATRIX, "1");
     }
     let out = output(&mut script);
     drop(child.0.take());
@@ -116,6 +117,11 @@ fn terminal_child() {
         fs::metadata(path).is_ok(),
         "The terminal test stopped before launch."
     );
+    if std::env::var_os(MATRIX).is_some() {
+        let talk = std::env::var(TALK).unwrap_or_else(|error| panic!("{error}"));
+        marked_commands(&talk);
+        return;
+    }
     let mut hall = Command::new(env!("CARGO_BIN_EXE_hall"));
     if let Some(talk) = std::env::var_os(TALK) {
         hall.args(["order", "Check the meter.", "--talk"]).arg(talk);
@@ -123,4 +129,33 @@ fn terminal_child() {
         hall.args(["serve", "--stop"]);
     }
     panic!("Could not run hall: {}", hall.exec());
+}
+
+fn marked_commands(talk: &str) {
+    use crate::doors::{MARKS, controls};
+    let ruling = format!("{talk}-o0");
+    let controls = controls(talk, &ruling);
+    let stop = ["serve", "--stop"];
+    let mut count = 0;
+    for mark in MARKS {
+        for value in ["", "1"] {
+            for args in controls.iter().map(Vec::as_slice).chain([stop.as_slice()]) {
+                let result = output(
+                    Command::new(env!("CARGO_BIN_EXE_hall"))
+                        .args(args)
+                        .env(mark, value),
+                );
+                assert_eq!(
+                    result.status.code(),
+                    Some(5),
+                    "{}: {mark}={value:?}: {result:?}",
+                    args[0]
+                );
+                count += 1;
+            }
+        }
+    }
+    let words = output(Command::new(env!("CARGO_BIN_EXE_hall")).args(["due", talk, "--words"]));
+    assert_eq!(words.status.code(), Some(5), "{words:?}");
+    println!("Checked {count} marked commands.");
 }
