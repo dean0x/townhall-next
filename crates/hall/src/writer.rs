@@ -767,23 +767,27 @@ impl Session {
             let mut recovered = BTreeMap::new();
             for id in &touched {
                 let old = self.state.open.get(id);
-                let active = if let Some(saved) = store.replay(id)? {
-                    let projected = projected.open.get(id);
-                    let same = old.is_some_and(|old| old.saved.talk == saved.talk);
-                    changed |= !same && (old.is_some() || !saved.ended);
-                    let anchor = if same {
-                        old.map(|old| old.anchor)
-                    } else {
-                        projected.map(|new| new.anchor)
-                    };
-                    Some(Active {
-                        saved: Arc::new(saved),
-                        anchor: anchor.unwrap_or_else(|| (self.clock.awake)()),
-                        frozen: old.is_some_and(|old| old.frozen),
-                    })
-                } else {
-                    changed |= old.is_some();
-                    None
+                let active = match store.replay(id) {
+                    Ok(Some(saved)) => {
+                        let projected = projected.open.get(id);
+                        let same = old.is_some_and(|old| old.saved.talk == saved.talk);
+                        changed |= !same && (old.is_some() || !saved.ended);
+                        let anchor = if same {
+                            old.map(|old| old.anchor)
+                        } else {
+                            projected.map(|new| new.anchor)
+                        };
+                        Some(Active {
+                            saved: Arc::new(saved),
+                            anchor: anchor.unwrap_or_else(|| (self.clock.awake)()),
+                            frozen: old.is_some_and(|old| old.frozen),
+                        })
+                    }
+                    Ok(None) if old.is_none() => None,
+                    Ok(None) | Err(_) => {
+                        changed |= self.state.damaged.insert(id.clone());
+                        None
+                    }
                 };
                 if let Some(active) = &active {
                     recovered.insert(id.clone(), active.clone());
@@ -792,7 +796,19 @@ impl Session {
             }
             pending
                 .into_iter()
-                .map(|p| {
+                .zip(jobs)
+                .map(|(p, job)| {
+                    let target = match (&p, &job.request) {
+                        (Ok(p), _) => Some(p.active.saved.talk.id()),
+                        (Err(Error::Secret(_) | Error::Word(_)), _) => None,
+                        (_, Request::Talk { id, .. }) => Some(id),
+                        _ => None,
+                    };
+                    if target
+                        .is_some_and(|id| touched.contains(id) && self.state.damaged.contains(id))
+                    {
+                        return Err(Error::Damaged);
+                    }
                     let p = p?;
                     let id = p.active.saved.talk.id();
                     let active = if touched.contains(id) {

@@ -118,6 +118,30 @@ fn order(id: &TalkId, request: &str, text: &str) -> Request {
     )
 }
 
+fn reopen(id: &TalkId, from: &str) -> Request {
+    target(
+        id,
+        Call::Order {
+            id: rid("reopen"),
+            actor: Control::Terminal,
+            text: "Check the route again.".into(),
+            from: Some(from.into()),
+            retire: None,
+        },
+    )
+}
+
+fn too_few(session: &mut Session, seconds: &AtomicU64) -> TalkId {
+    let id = opened(submit(session, opening("short", "Which road?"))).id;
+    seconds.store(1_000, Ordering::SeqCst);
+    assert_eq!(
+        act(submit(session, target(&id, Call::Limit))),
+        Reply::Unchanged
+    );
+    assert!(!session.state.open.contains_key(&id));
+    id
+}
+
 fn seat(n: u16) -> SeatId {
     SeatId::new(n).unwrap()
 }
@@ -1111,6 +1135,131 @@ fn replays_a_ruled_play_with_all_view_and_act_rows() {
         Some(Outcome::Ruled)
     );
     assert!(disk.talk == work.active.saved.talk);
+}
+
+#[cfg(debug_assertions)]
+fn check_reopen(mut writer: Session, id: TalkId, outcome: Outcome, from: &str, step: u16) {
+    let home = writer.home.clone();
+    let reader = Store::reader(&home, owner()).unwrap();
+    let ended = reader.replay(&id).unwrap().unwrap();
+    assert!(ended.ended);
+    assert_eq!(ended.talk.result(MAIN).unwrap().outcome, Some(outcome));
+    assert!(matches!(
+        act(submit(&mut writer, reopen(&id, from))),
+        Reply::Ordered { restart: Some(n), .. } if n == step
+    ));
+    reader
+        .verify(Some(&id), |_, result| result.unwrap())
+        .unwrap();
+    drop(reader);
+    drop(writer);
+
+    let mut writer = session(home, clock().0);
+    assert!(writer.state.open.contains_key(&id));
+    let before = log_rows(&writer.home);
+    writer.hooks.commit = Some(Box::new(|stage| stage == CommitStage::BeforeCommit));
+    assert!(matches!(
+        submit(&mut writer, next(&id, 1)),
+        Err(Error::NotSaved)
+    ));
+    assert_eq!(log_rows(&writer.home), before);
+    writer.hooks.commit = None;
+    assert!(matches!(
+        submit(&mut writer, next(&id, 1)),
+        Ok(Answered::View(_))
+    ));
+    assert_eq!(log_rows(&writer.home), before + 1);
+    let disk = writer.store.as_ref().unwrap().replay(&id).unwrap().unwrap();
+    assert!(!disk.ended);
+    assert!(matches!(
+        disk.talk.entries().next_back().unwrap().row.action,
+        Action::Shown(_)
+    ));
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn an_order_reopens_a_talk_with_too_few_answers_on_disk() {
+    let (_root, home) = home();
+    let (clock, seconds) = clock();
+    let mut writer = session(home, clock);
+    let id = too_few(&mut writer, &seconds);
+    check_reopen(writer, id, Outcome::TooFew, "fact", 1);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn an_order_reopens_a_talk_without_a_ruling_on_disk() {
+    let (_root, home) = home();
+    let (clock, seconds) = clock();
+    let mut writer = session(home, clock);
+    let Request::Open(mut request) = opening("ruling", "Which road?") else {
+        panic!("Expected an open request.");
+    };
+    request.ruling = true;
+    let id = opened(submit(&mut writer, Request::Open(request))).id;
+    for answer in [
+        "fact\nThe road is dry.",
+        "pass",
+        "score A=8 B=3",
+        "pass",
+        "score A=8 B=3",
+    ] {
+        for n in 1..=3 {
+            let request = say(&id, code(&writer, &id, n), answer);
+            assert!(matches!(act(submit(&mut writer, request)), Reply::Saved(_)));
+        }
+    }
+    seconds.store(72 * 3_600, Ordering::SeqCst);
+    assert_eq!(
+        act(submit(&mut writer, target(&id, Call::Limit))),
+        Reply::Unchanged
+    );
+    check_reopen(writer, id, Outcome::NoRuling, "last", 5);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn recovery_leaves_other_talks_available_when_one_talk_has_damage() {
+    let (_root, home) = home();
+    let mut writer = session(home, clock().0);
+    let bad = opened(submit(&mut writer, opening("bad", "Which road?"))).id;
+    let good = opened(submit(&mut writer, opening("good", "Which route?"))).id;
+    writer
+        .store
+        .as_ref()
+        .unwrap()
+        .db
+        .execute(
+            "UPDATE entry SET at=18 WHERE talk=?1 AND n=3",
+            [bad.as_str()],
+        )
+        .unwrap();
+    writer.hooks.commit = Some(Box::new(|stage| stage == CommitStage::BeforeCommit));
+    let jobs = [
+        job(next(&bad, 1)),
+        job(stop(&bad, "bad-stop")),
+        job(next(&good, 1)),
+    ];
+    let (answers, recovered, changed) = writer.process(&jobs).unwrap();
+    assert!(recovered && changed);
+    assert!(matches!(
+        answers.as_slice(),
+        [
+            Err(Error::Damaged),
+            Err(Error::Damaged),
+            Err(Error::NotSaved)
+        ]
+    ));
+    assert_eq!(Error::Damaged.exit(), 5);
+    assert!(writer.state.damaged.contains(&bad));
+    assert!(!writer.state.open.contains_key(&bad));
+    writer.hooks.commit = None;
+    assert_eq!(act(submit(&mut writer, stop(&good, "good-stop"))), saved(5));
+    assert!(matches!(
+        submit(&mut writer, next(&bad, 1)),
+        Err(Error::Damaged)
+    ));
 }
 
 #[test]

@@ -327,8 +327,12 @@ pub fn append(db: &Connection, planned: &Planned, previous: &[u8; 32]) -> Result
             params![row.id, row.n, salt, text],
         )?;
     }
-    let ended = matches!(&planned.draft.row.data.value, Payload::Result(result) if result.outcome.is_some());
-    let changed = db.execute("UPDATE talk SET tail_n=?2, tail_sum=?3, ended=ended OR ?4 WHERE id=?1 AND tail_n=?2-1 AND tail_sum=?5",
+    let ended = match &planned.draft.row.data.value {
+        Payload::Result(result) => Some(result.outcome.is_some()),
+        Payload::Order(order) if order.restart.is_some() => Some(false),
+        _ => None,
+    };
+    let changed = db.execute("UPDATE talk SET tail_n=?2, tail_sum=?3, ended=coalesce(?4, ended) WHERE id=?1 AND tail_n=?2-1 AND tail_sum=?5",
         params![row.id, row.n, sum, ended, previous])?;
     if changed != 1 {
         return Err(Error::Damage);
