@@ -774,6 +774,108 @@ fn below_the_disk_limit_only_orders_stops_and_closes_change_the_log() {
     );
 }
 
+#[test]
+fn free_bytes_uses_the_fragment_size() {
+    let (_root, home) = home();
+    let mut stat = rustix::fs::statvfs(&home).unwrap();
+    stat.f_bavail = 17;
+    stat.f_frsize = 512;
+    stat.f_bsize = 4096;
+    assert_eq!(free_bytes(&stat).unwrap(), 8_704);
+}
+
+#[test]
+fn a_disk_check_error_refuses_new_talks() {
+    let (_root, home) = home();
+    let mut writer = session(home, clock().0);
+    writer.disk = |_| Err(io::ErrorKind::PermissionDenied.into());
+    assert!(matches!(
+        submit(&mut writer, opening("a", "Which road?")),
+        Err(Error::Disk)
+    ));
+}
+
+#[test]
+fn low_space_permits_step_starts_but_not_joins_or_rulings() {
+    let (_root, home) = home();
+    let (clock, seconds) = clock();
+    let mut writer = session(home, clock);
+    let Request::Open(mut request) = opening("a", "Which road?") else {
+        panic!()
+    };
+    request.ruling = true;
+    let id = opened(submit(&mut writer, Request::Open(request))).id;
+    let fact = |writer: &Session, n| say(&id, code(writer, &id, n), "fact\nThe road is dry.");
+    for n in 1..=2 {
+        let request = fact(&writer, n);
+        assert!(matches!(act(submit(&mut writer, request)), Reply::Saved(_)));
+    }
+    writer.disk = below;
+    let join = target(
+        &id,
+        Call::Join {
+            seat: seat(3),
+            family: None,
+            door: Door::Relay,
+        },
+    );
+    assert!(matches!(submit(&mut writer, join), Err(Error::Disk)));
+    seconds.store(1_000, Ordering::SeqCst);
+    assert_eq!(
+        act(submit(&mut writer, target(&id, Call::Limit))),
+        Reply::Unchanged
+    );
+    let disk = |writer: &Session| writer.store.as_ref().unwrap().replay(&id).unwrap().unwrap();
+    assert_eq!(disk(&writer).talk.current(MAIN).unwrap().0.step, 2);
+
+    let send = |writer: &mut Session, n, body| {
+        let request = say(&id, code(writer, &id, n), body);
+        assert!(matches!(act(submit(writer, request)), Reply::Saved(_)));
+    };
+    writer.disk = ample;
+    for n in 1..=3 {
+        send(&mut writer, n, "pass");
+    }
+    send(&mut writer, 1, "score A=8 B=3");
+    writer.disk = below;
+    assert!(matches!(
+        act(submit(&mut writer, order(&id, "order", "Check the route."))),
+        Reply::Ordered {
+            restart: Some(3),
+            ..
+        }
+    ));
+    let current = disk(&writer);
+    assert_eq!(current.talk.current(MAIN).unwrap().0.step, 3);
+    assert!(matches!(
+        current.talk.entries().next_back().unwrap().row.data.value,
+        Payload::Start(_)
+    ));
+
+    writer.disk = ample;
+    for answer in ["score A=8 B=3", "pass", "score A=8 B=3"] {
+        for n in 1..=3 {
+            send(&mut writer, n, answer);
+        }
+    }
+    let rule = || {
+        target(
+            &id,
+            Call::Rule {
+                id: rid("rule"),
+                actor: Control::Terminal,
+                run: 1,
+                choice: OptionId::new(b'A'),
+                reason: "Follow the votes.".into(),
+            },
+        )
+    };
+    writer.disk = below;
+    assert!(matches!(submit(&mut writer, rule()), Err(Error::Disk)));
+    writer.disk = ample;
+    assert!(matches!(act(submit(&mut writer, rule())), Reply::Saved(_)));
+}
+
 fn code_for_second(session: &Session, id: &TalkId) -> Request {
     say(id, code(session, id, 2), "fact\nA second source saw ice.")
 }
@@ -909,6 +1011,64 @@ async fn a_step_limit_commits_without_a_request() {
     );
     writer.shutdown();
     thread.join().unwrap().unwrap();
+}
+
+#[test]
+fn request_size_checks_each_limit() {
+    let open = |options: usize, families: usize| {
+        let Request::Open(mut request) = opening("open", "Which road?") else {
+            panic!()
+        };
+        request.options = vec!["A road".into(); options];
+        request.families = vec![("oak".into(), 1); families];
+        Request::Open(request)
+    };
+    let say = |id_bytes: usize, head: usize, body_bytes: usize| {
+        let id = TalkId::parse(&format!("t{}", "a".repeat(id_bytes - 1))).unwrap();
+        target(
+            &id,
+            Call::Say {
+                code: "code".into(),
+                door: Door::Cli,
+                answer: Answer::Cli {
+                    head: vec!["fact".into(); head],
+                    body: "a".repeat(body_bytes),
+                },
+            },
+        )
+    };
+    let mut missed = Vec::new();
+    for (name, accepted, refused) in [
+        ("options", open(12, 0), open(13, 0)),
+        ("families", open(2, 50), open(2, 51)),
+        ("head", say(5, 128, 0), say(5, 129, 0)),
+        ("id", say(160, 0, 0), say(161, 0, 0)),
+        ("bytes", say(5, 0, 1_049_276), say(5, 0, 1_049_277)),
+    ] {
+        assert!(accepted.size().is_ok(), "{name}");
+        if refused.size() != Err(Error::Input) {
+            missed.push(name);
+        }
+    }
+    assert!(missed.is_empty(), "Limits not enforced: {missed:?}");
+}
+
+#[test]
+fn family_counts_must_fit_the_roster() {
+    let (_root, home) = home();
+    let mut writer = session(home, clock().0);
+    for (count, valid) in [(4, false), (3, true)] {
+        let Request::Open(mut request) = opening("a", "Which road?") else {
+            panic!()
+        };
+        request.families = vec![("oak".into(), count)];
+        let answer = submit(&mut writer, Request::Open(request));
+        if valid {
+            assert!(matches!(answer, Ok(Answered::Opened(_))));
+        } else {
+            assert!(matches!(answer, Err(Error::Input)));
+        }
+    }
 }
 
 #[test]
@@ -1062,6 +1222,119 @@ fn the_open_limit_and_question_duplicate_check_do_not_create_rows() {
         Err(Error::Full)
     ));
     assert_eq!(session.state.open.len(), 200);
+}
+
+#[test]
+fn text_cannot_include_a_word_from_an_ended_talk() {
+    let (_root, home) = home();
+    let (clock, seconds) = clock();
+    let mut writer = session(home.clone(), clock);
+    let id = too_few(&mut writer, &seconds);
+    let loaded = writer.store.as_ref().unwrap().replay(&id).unwrap().unwrap();
+    let seat_word = word(&id, Some(seat(1)), &loaded.key).to_ascii_uppercase();
+    let lead_word = word(&id, None, &loaded.key);
+    let other = opened(submit(&mut writer, opening("other", "Which route?"))).id;
+    let before = log_rows(&home);
+    let mut request = reopen(&id, "fact");
+    let Request::Talk {
+        call: Call::Order { text, .. },
+        ..
+    } = &mut request
+    else {
+        panic!()
+    };
+    *text = format!("Check the route ({seat_word}).");
+    assert!(matches!(
+        submit(&mut writer, request),
+        Err(Error::Word(Field::Order))
+    ));
+    let request = say(
+        &other,
+        code(&writer, &other, 1),
+        &format!("fact\nCheck {lead_word}."),
+    );
+    assert!(matches!(
+        submit(&mut writer, request),
+        Err(Error::Word(Field::Answer))
+    ));
+    assert_eq!(log_rows(&home), before);
+}
+
+#[test]
+fn word_search_counts_only_distinct_candidates_not_in_memory() {
+    let (_root, home) = home();
+    let mut writer = session(home, clock().0);
+    let live = opened(submit(&mut writer, opening("live", "Which route?"))).id;
+    let mut text = String::new();
+    for n in 0..32 {
+        text.push_str(&format!("tlabel{n}-s1-0000000q "));
+    }
+    text.push_str(&"tlabel0-s1-0000000q ".repeat(40));
+    let request = |text: &str| order(&live, "order", text);
+    assert!(matches!(
+        submit(&mut writer, request(&text)),
+        Ok(Answered::Act(_, _))
+    ));
+    text.push_str("tlabel32-lead-0000000q");
+    assert!(matches!(
+        submit(&mut writer, request(&text)),
+        Err(Error::Input)
+    ));
+}
+
+#[test]
+fn text_with_a_word_candidate_is_refused_if_the_key_cannot_be_read() {
+    let (_root, home) = home();
+    let (clock, seconds) = clock();
+    let mut writer = session(home.clone(), clock);
+    let id = too_few(&mut writer, &seconds);
+    writer
+        .store
+        .as_ref()
+        .unwrap()
+        .db
+        .execute("UPDATE talk SET key = X'00' WHERE id=?1", [id.as_str()])
+        .unwrap();
+    let other = opened(submit(&mut writer, opening("other", "Which route?"))).id;
+    let before = log_rows(&home);
+    let request = say(
+        &other,
+        code(&writer, &other, 1),
+        &format!("fact\nLook at {}-s1-0000000q.", id.as_str()),
+    );
+    assert!(matches!(submit(&mut writer, request), Err(Error::Damaged)));
+    assert_eq!(log_rows(&home), before);
+}
+
+#[test]
+fn text_with_an_act_code_does_not_use_the_act() {
+    let (_root, home) = home();
+    let mut writer = session(home.clone(), clock().0);
+    let id = opened(submit(&mut writer, opening("open", "Which route?"))).id;
+    let code = code(&writer, &id, 1);
+    let before = log_rows(&home);
+    let response = submit(
+        &mut writer,
+        say(
+            &id,
+            code.clone(),
+            &format!("fact\nCheck {}.", code.to_ascii_uppercase()),
+        ),
+    );
+    let Err(error) = response else {
+        panic!("The text must be refused.")
+    };
+    assert_eq!(error.exit(), 2);
+    assert!(error.to_string().contains("answer contains an act code"));
+    assert!(!error.to_string().contains(&code));
+    assert_eq!(log_rows(&home), before);
+    assert_eq!(
+        act(submit(
+            &mut writer,
+            say(&id, code, "fact\nThe path is clear.")
+        )),
+        saved(5)
+    );
 }
 
 #[test]

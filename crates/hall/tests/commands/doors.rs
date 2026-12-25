@@ -374,6 +374,34 @@ fn known_text_forms_leave_no_saved_value() {
 }
 
 #[test]
+fn act_codes_in_text_leave_the_card_unused() {
+    let home = Home::new();
+    let _stop = home.stop_on_drop();
+    let opened = open(&home);
+    let seat = field(&opened["seats"][0]["word"]);
+    let input = Input {
+        home: &home,
+        talk: field(&opened["talk"]),
+        lead: field(&opened["lead"]),
+        seat,
+        code: &code(&home, seat),
+    };
+    let before = rows(&home);
+    let value = input.code.to_ascii_uppercase();
+    for &field in FIELDS {
+        refused(&input, field, &value, "an act code", "contains");
+    }
+    let no_word = Input {
+        lead: "invalid",
+        ..input
+    };
+    refused(&no_word, Field::Order, &value, "an act code", "contains");
+    assert_eq!(rows(&home), before);
+    assert!(say(&home, input.code, &["fact"], "The latch works.", 0).starts_with("Saved as e"));
+    assert_eq!(rows(&home), before + 1);
+}
+
+#[test]
 fn words_in_text_leave_the_card_unused() {
     let home = Home::new();
     let _stop = home.stop_on_drop();

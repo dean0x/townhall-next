@@ -310,3 +310,57 @@ fn again_names_another_pending_file() {
     assert_ne!(first.id, again.id);
     assert_eq!(checked(fs::read_dir(dir.path())).count(), 2);
 }
+
+#[test]
+fn an_open_keeps_its_request_file_when_the_words_file_is_missing() {
+    let (_dir, home) = home();
+    let path = home.dir().to_path_buf();
+    checked(runtime()).block_on(async {
+        let listener = checked(UnixListener::bind(path.join("hall.sock")));
+        let call = Command::Open {
+            id: String::new(),
+            question: "Which room?".into(),
+            options: Vec::new(),
+            seats: 3,
+            width: 1,
+            ruling: false,
+            stay: false,
+            again: false,
+            families: Vec::new(),
+        };
+        let worker = tokio::task::spawn_blocking(move || {
+            super::call(
+                &home,
+                Request {
+                    door: Source::Agent,
+                    call,
+                },
+                |_| {},
+            )
+        });
+        checked(
+            timeout(Duration::from_secs(4), async {
+                let (peer, _) = checked(listener.accept().await);
+                let (mut peer, sent) = read_call(peer).await;
+                let decoded: Request = checked(serde_json::from_slice(&sent));
+                let Command::Open { id, .. } = decoded.call else {
+                    panic!("No open call");
+                };
+                let files: Vec<_> = checked(fs::read_dir(&path))
+                    .map(|entry| checked(entry).path())
+                    .filter(|name| {
+                        name.file_name()
+                            .is_some_and(|name| name.to_string_lossy().starts_with(".open-"))
+                    })
+                    .collect();
+                assert_eq!(files.len(), 1);
+                let mut response = Response::text(0, "Opened tabcd.");
+                response.data = Some(serde_json::json!({"words_saved": false}));
+                checked(wire::write(peer.get_mut(), &response).await);
+                assert_eq!(checked(worker.await).exit, 0);
+                assert_eq!(checked(fs::read_to_string(&files[0])), id);
+            })
+            .await,
+        );
+    });
+}

@@ -133,6 +133,8 @@ pub enum Error {
     Damaged,
     #[error("Not saved: {0} contains a seat or lead word. Remove it and send the request again.")]
     Word(Field),
+    #[error("Not saved: {0} contains an act code. Remove it and send the request again.")]
+    ActCode(Field),
     #[error(transparent)]
     Secret(#[from] text::SecretRefusal),
     #[error("Not saved: the disk is nearly full. Free space and run the same command again.")]
@@ -156,7 +158,7 @@ pub enum Error {
 impl Error {
     pub fn exit(&self) -> u8 {
         match self {
-            Self::Input | Self::NoTalk | Self::Word(_) | Self::Secret(_) => 2,
+            Self::Input | Self::NoTalk | Self::Word(_) | Self::ActCode(_) | Self::Secret(_) => 2,
             Self::Duplicate(_) | Self::Full => 3,
             _ => 5,
         }
@@ -300,6 +302,10 @@ type FreeSpace = fn(&Path) -> io::Result<u64>;
 
 pub fn free_space(home: &Path) -> io::Result<u64> {
     let stat = rustix::fs::statvfs(home).map_err(io::Error::from)?;
+    free_bytes(&stat)
+}
+
+fn free_bytes(stat: &rustix::fs::StatVfs) -> io::Result<u64> {
     stat.f_bavail
         .checked_mul(stat.f_frsize)
         .ok_or_else(|| io::ErrorKind::InvalidData.into())
@@ -827,7 +833,7 @@ impl Session {
                 .map(|(p, job)| {
                     let target = match (&p, &job.request) {
                         (Ok(p), _) => Some(p.active.saved.talk.id()),
-                        (Err(Error::Secret(_) | Error::Word(_)), _) => None,
+                        (Err(Error::Secret(_) | Error::Word(_) | Error::ActCode(_)), _) => None,
                         (_, Request::Talk { id, .. }) => Some(id),
                         _ => None,
                     };
@@ -887,7 +893,7 @@ impl Session {
         request: &Request,
         failed_stops: &mut BTreeSet<TalkId>,
     ) -> Result<Pending, Error> {
-        request.check(&self.state)?;
+        request.check(None, &self.state)?;
         if let Request::Talk {
             id,
             call: call @ Call::Stop { .. },
@@ -916,7 +922,7 @@ impl Session {
         request: &Request,
         low: bool,
     ) -> Result<Work, Error> {
-        request.check(state)?;
+        request.check(Some(db), state)?;
         let work = match request {
             Request::Open(open) => self.open(db, state, ended, open)?,
             Request::Talk { id, call } => {
@@ -1384,34 +1390,45 @@ fn valid_families(families: &[(String, u16)], seats: usize) -> bool {
     }) && families.iter().map(|(_, n)| usize::from(*n)).sum::<usize>() <= seats
 }
 
+pub fn open_fields<'a>(
+    id: &'a str,
+    question: &'a str,
+    options: &'a [String],
+    families: &'a [(String, u16)],
+) -> Vec<(Field, &'a str)> {
+    [(Field::Question, question), (Field::AnswerHead, id)]
+        .into_iter()
+        .chain(
+            options
+                .iter()
+                .enumerate()
+                .map(|(i, s)| (Field::Option(i + 1), s.as_str())),
+        )
+        .chain(
+            families
+                .iter()
+                .map(|(name, _)| (Field::Family, name.as_str())),
+        )
+        .collect()
+}
+
 impl Request {
     fn fields(&self) -> Vec<(Field, &str)> {
         match self {
-            Self::Open(open) => [
-                (Field::Question, open.question.as_str()),
-                (Field::AnswerHead, open.id.as_str()),
-            ]
-            .into_iter()
-            .chain(
-                open.options
-                    .iter()
-                    .enumerate()
-                    .map(|(i, s)| (Field::Option(i + 1), s.as_str())),
-            )
-            .chain(
-                open.families
-                    .iter()
-                    .map(|(name, _)| (Field::Family, name.as_str())),
-            )
-            .collect(),
+            Self::Open(open) => open_fields(
+                open.id.as_str(),
+                &open.question,
+                &open.options,
+                &open.families,
+            ),
             Self::Talk { call, .. } => match call {
                 Call::Join { family, .. } => {
                     family.iter().map(|s| (Field::Family, s.as_str())).collect()
                 }
-                Call::Say { code, answer, .. } => {
-                    let mut fields = vec![(Field::AnswerHead, code.as_str())];
+                Call::Say { answer, .. } => {
+                    let mut fields = Vec::new();
                     match answer {
-                        Answer::Relay(s) => fields.push((Field::Answer, s)),
+                        Answer::Relay(s) => fields.push((Field::Answer, s.as_str())),
                         Answer::Cli { head, body } => {
                             fields.extend(head.iter().map(|s| (Field::AnswerHead, s.as_str())));
                             fields.push((Field::Answer, body));
@@ -1452,9 +1469,10 @@ impl Request {
             _ => (),
         }
         let bytes = self
-            .fields()
-            .iter()
-            .try_fold(256usize, |total, (_, s)| {
+            .code()
+            .into_iter()
+            .chain(self.fields().into_iter().map(|(_, s)| s))
+            .try_fold(256usize, |total, s| {
                 total
                     .checked_add(32)?
                     .checked_add(s.len())
@@ -1464,63 +1482,128 @@ impl Request {
         Ok(bytes)
     }
 
-    fn check(&self, state: &Snapshot) -> Result<(), Error> {
+    fn code(&self) -> Option<&str> {
+        match self {
+            Self::Talk {
+                call: Call::Say { code, .. },
+                ..
+            } => Some(code),
+            _ => None,
+        }
+    }
+
+    fn check(&self, db: Option<&Connection>, state: &Snapshot) -> Result<(), Error> {
         self.size()?;
-        check_text(&self.fields(), state)
+        check_fields(&self.fields(), self.code(), state, db)
     }
 }
 
-pub fn check_text(fields: &[(Field, &str)], state: &Snapshot) -> Result<(), Error> {
-    text::check_secrets(fields.iter().copied())?;
-    for &(field, value) in fields {
-        if leaks_word(value, &state.open) {
-            return Err(Error::Word(field));
+pub fn check_text(
+    fields: &[(Field, &str)],
+    code: Option<&str>,
+    state: &Snapshot,
+) -> Result<(), Error> {
+    check_fields(fields, code, state, None)
+}
+
+fn check_fields(
+    fields: &[(Field, &str)],
+    code: Option<&str>,
+    state: &Snapshot,
+    db: Option<&Connection>,
+) -> Result<(), Error> {
+    let input = code.map(|code| (Field::AnswerHead, code));
+    text::check_secrets(input.into_iter().chain(fields.iter().copied()))?;
+    let mut keys = BTreeMap::new();
+    for (field, value, allow_code) in input
+        .into_iter()
+        .map(|(f, v)| (f, v, true))
+        .chain(fields.iter().map(|&(f, v)| (f, v, false)))
+    {
+        let value = value.to_ascii_lowercase();
+        for (start, _) in value.match_indices('t') {
+            let rest = &value[start..];
+            let prefix = &rest[..rest.floor_char_boundary(160)];
+            let Some((id, tail)) = prefix.split_once('-') else {
+                continue;
+            };
+            let Some((role, tail)) = tail.split_once('-') else {
+                continue;
+            };
+            let Some(id) = TalkId::parse(id) else {
+                continue;
+            };
+            let seat = match role {
+                "lead" => None,
+                _ => {
+                    let Some(seat) = role
+                        .strip_prefix('s')
+                        .and_then(|s| s.parse().ok())
+                        .and_then(SeatId::new)
+                    else {
+                        continue;
+                    };
+                    Some(seat)
+                }
+            };
+            if !allow_code && seat.is_some() && act_tail(tail) {
+                return Err(Error::ActCode(field));
+            }
+            if !tag_prefix(tail) {
+                continue;
+            }
+            let key = if let Some(active) = state.open.get(&id) {
+                if seat.is_some_and(|seat| {
+                    active
+                        .saved
+                        .talk
+                        .roster()
+                        .is_none_or(|r| !r.seats.contains(&seat))
+                }) {
+                    continue;
+                }
+                Some(active.saved.key)
+            } else if let Some(db) = db {
+                if let Some(key) = keys.get(&id) {
+                    *key
+                } else {
+                    if keys.len() == 32 {
+                        return Err(Error::Input);
+                    }
+                    let key = store::talk_key(db, &id).map_err(|_| Error::Damaged)?;
+                    keys.insert(id.clone(), key);
+                    key
+                }
+            } else {
+                None
+            };
+            if key.is_some_and(|key| rest.starts_with(&word(&id, seat, &key))) {
+                return Err(Error::Word(field));
+            }
         }
     }
     Ok(())
 }
 
-fn leaks_word(value: &str, open: &BTreeMap<TalkId, Active>) -> bool {
-    let value = value.to_ascii_lowercase();
-    value.match_indices('t').any(|(start, _)| {
-        let value = &value[start..];
-        let Some((id, tail)) = value
-            .split_at(value.len().min(160).min(value.floor_char_boundary(160)))
-            .0
-            .split_once('-')
-        else {
-            return false;
-        };
-        let Some(id) = TalkId::parse(id) else {
-            return false;
-        };
-        let Some(active) = open.get(&id) else {
-            return false;
-        };
-        let Some((role, _)) = tail.split_once('-') else {
-            return false;
-        };
-        let seat = if role == "lead" {
-            None
-        } else {
-            let Some(seat) = role
-                .strip_prefix('s')
-                .and_then(|s| s.parse().ok())
-                .and_then(SeatId::new)
-            else {
-                return false;
-            };
-            if active
-                .saved
-                .talk
-                .roster()
-                .is_none_or(|r| !r.seats.contains(&seat))
-            {
-                return false;
-            }
-            Some(seat)
-        };
-        value.starts_with(&word(&id, seat, &active.saved.key))
+fn tag_prefix(tail: &str) -> bool {
+    tail.as_bytes()
+        .get(..8)
+        .is_some_and(|tag| tag.iter().all(|byte| TAG_ALPHABET.contains(byte)))
+}
+
+fn act_tail(tail: &str) -> bool {
+    let pair = |part: &str| {
+        part.split_once('.').is_some_and(|(a, b)| {
+            [a, b]
+                .into_iter()
+                .all(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
+        })
+    };
+    tail.split_once("-o").is_some_and(|(step, tail)| {
+        pair(step)
+            && tail
+                .split_once('-')
+                .is_some_and(|(order, tag)| pair(order) && tag_prefix(tag))
     })
 }
 

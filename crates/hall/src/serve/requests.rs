@@ -189,8 +189,12 @@ impl Dispatch {
 
     pub async fn call(&self, source: Source, command: Command) -> Result<Response> {
         let fields = before_access(&command);
-        if !fields.is_empty() {
-            writer::check_text(&fields, &self.snapshot())?;
+        let code = match &command {
+            Command::Say { code, .. } => Some(code.as_str()),
+            _ => None,
+        };
+        if !fields.is_empty() || code.is_some() {
+            writer::check_text(&fields, code, &self.snapshot())?;
         }
         let need = door::needs(&command);
         let door = source.into();
@@ -651,13 +655,18 @@ fn before_access(call: &Command) -> Vec<(Field, &str)> {
             .iter()
             .map(|family| (Field::Family, family.as_str()))
             .collect(),
-        Command::Say { code, head, body } => [
-            (Field::AnswerHead, code.as_str()),
-            (Field::Answer, body.as_str()),
-        ]
-        .into_iter()
-        .chain(head.iter().map(|value| (Field::AnswerHead, value.as_str())))
-        .collect(),
+        Command::Open {
+            id,
+            question,
+            options,
+            families,
+            ..
+        } => writer::open_fields(id, question, options, families),
+        Command::Say { head, body, .. } => head
+            .iter()
+            .map(|value| (Field::AnswerHead, value.as_str()))
+            .chain([(Field::Answer, body.as_str())])
+            .collect(),
         Command::Order { id, text, from, .. } => [
             (Field::AnswerHead, id.as_str()),
             (Field::Order, text.as_str()),

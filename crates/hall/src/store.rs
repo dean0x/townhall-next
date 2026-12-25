@@ -285,6 +285,14 @@ pub fn exists(db: &Connection, id: &TalkId) -> Result<bool, Error> {
     )?)
 }
 
+pub fn talk_key(db: &Connection, id: &TalkId) -> Result<Option<[u8; 32]>, Error> {
+    Ok(db
+        .query_row("SELECT key FROM talk WHERE id = ?1", [id.as_str()], |r| {
+            r.get(0)
+        })
+        .optional()?)
+}
+
 pub fn find_open(db: &Connection, id: &RequestId) -> Result<Option<TalkId>, Error> {
     let found: Option<String> = db
         .query_row(
