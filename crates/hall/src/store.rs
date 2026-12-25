@@ -22,6 +22,7 @@ use thiserror::Error;
 use crate::host;
 
 const NAME: &str = "hall.db";
+const STAGE: &str = ".hall.db.stage";
 const VERSION: i64 = 1;
 const MAX_ROWS: i64 = 100_000;
 const MAX_FIELD: usize = 1024 * 1024;
@@ -170,40 +171,119 @@ fn inspect(db: &Connection) -> Result<i64, Error> {
     }
 }
 
+fn configure_writer(db: &Connection) -> Result<(), Error> {
+    configure(db)?;
+    let mode: String = db.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))?;
+    if mode != "wal" {
+        return Err(Error::Journal);
+    }
+    db.pragma_update(None, "synchronous", "FULL")?;
+    db.pragma_update(None, "fullfsync", true)?;
+    db.pragma_update(None, "secure_delete", true)?;
+    for (name, wanted) in [
+        ("synchronous", 2i64),
+        ("fullfsync", 1),
+        ("secure_delete", 1),
+        ("foreign_keys", 1),
+    ] {
+        if db.pragma_query_value(None, name, |r| r.get::<_, i64>(0))? != wanted {
+            return Err(Error::Journal);
+        }
+    }
+    Ok(())
+}
+
+fn make_schema(db: &mut Connection) -> Result<(), Error> {
+    let tx = db.transaction()?;
+    tx.execute_batch(SCHEMA)?;
+    tx.pragma_update(None, "user_version", VERSION)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn install(stage: &Path, path: &Path) -> Result<(), Error> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    renameat_with(CWD, stage, CWD, path, RenameFlags::NOREPLACE).map_err(io::Error::from)?;
+    Ok(())
+}
+
+fn create(home: &Path, path: &Path, owner: u32) -> Result<(), Error> {
+    let stage = path.with_file_name(STAGE);
+    let parts = [
+        side(&stage, "-journal"),
+        side(&stage, "-wal"),
+        side(&stage, "-shm"),
+        stage.clone(),
+    ];
+    let mut old = Vec::new();
+    for file in parts {
+        if host::check_store_path(&file, false, owner)? {
+            old.push(file);
+        }
+    }
+    for file in old {
+        fs::remove_file(file)?;
+    }
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&stage)?;
+    let mut db = Connection::open_with_flags(&stage, WRITE)?;
+    configure_writer(&db)?;
+    make_schema(&mut db)?;
+    let store = Store { db };
+    store.checkpoint()?;
+    store.db.close().map_err(|(_, error)| error)?;
+    File::open(&stage)?.sync_all()?;
+    install(&stage, path)?;
+    File::open(home)?.sync_all()?;
+    Ok(())
+}
+
 impl Store {
-    pub fn open(home: &Path, owner: u32) -> Result<Self, Error> {
-        let path = path(home, owner)?;
-        let (exists, sides) = file_state(&path, owner)?;
+    pub fn initialize(home: &host::Home, _lock: &host::Lock) -> Result<Self, Error> {
+        let path = path(home.dir(), home.owner())?;
+        let (exists, sides) = file_state(&path, home.owner())?;
         if !exists {
             if sides != (false, false) || side(&path, "-journal").exists() {
                 return Err(Error::Schema);
             }
-            OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&path)?
-                .sync_all()?;
-            File::open(home)?.sync_all()?;
+            create(home.dir(), &path, home.owner())?;
+        }
+        Self::open_writer(home.dir(), home.owner(), true)
+    }
+
+    pub fn reopen(home: &Path, owner: u32) -> Result<Self, Error> {
+        Self::open_writer(home, owner, false)
+    }
+
+    fn open_writer(home: &Path, owner: u32, allow_empty: bool) -> Result<Self, Error> {
+        let path = path(home, owner)?;
+        let (exists, sides) = file_state(&path, owner)?;
+        if !exists {
+            return Err(io::Error::from(io::ErrorKind::NotFound).into());
         }
         let version = inspect(&read_db(&path, sides)?)?;
-        let mut db = Connection::open_with_flags(&path, WRITE)?;
-        configure(&db)?;
-        let mode: String = db.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))?;
-        if mode != "wal" {
-            return Err(Error::Journal);
+        if version == 0 && !allow_empty {
+            return Err(Error::Schema);
         }
-        db.pragma_update(None, "synchronous", "FULL")?;
-        db.pragma_update(None, "fullfsync", true)?;
-        db.pragma_update(None, "secure_delete", true)?;
+        let mut db = Connection::open_with_flags(&path, WRITE)?;
+        configure_writer(&db)?;
         if version == 0 {
-            let tx = db.transaction()?;
-            tx.execute_batch(SCHEMA)?;
-            tx.pragma_update(None, "user_version", VERSION)?;
-            tx.commit()?;
+            make_schema(&mut db)?;
         }
         file_state(&path, owner)?;
         Ok(Self { db })
+    }
+
+    #[cfg(test)]
+    pub fn open(home: &Path, owner: u32) -> Result<Self, Error> {
+        let home = host::Home::new(home, owner)?;
+        let lock = home
+            .lock()?
+            .ok_or_else(|| io::Error::from(io::ErrorKind::WouldBlock))?;
+        Self::initialize(&home, &lock)
     }
 
     pub fn reader(home: &Path, owner: u32) -> Result<Self, Error> {

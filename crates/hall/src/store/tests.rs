@@ -14,7 +14,8 @@ pub(crate) fn home() -> (tempfile::TempDir, std::path::PathBuf) {
 #[test]
 fn makes_a_private_store() {
     let (_root, home) = home();
-    let _store = Store::open(&home, owner()).unwrap();
+    let store = Store::open(&home, owner()).unwrap();
+    assert_writer_settings(&store.db);
     let files = fs::read_dir(home)
         .unwrap()
         .collect::<Result<Vec<_>, _>>()
@@ -26,6 +27,158 @@ fn makes_a_private_store() {
             0o600
         );
     }
+}
+
+fn assert_writer_settings(db: &Connection) {
+    for (name, wanted) in [
+        ("synchronous", 2i64),
+        ("fullfsync", 1),
+        ("secure_delete", 1),
+        ("foreign_keys", 1),
+    ] {
+        assert_eq!(
+            db.pragma_query_value(None, name, |r| r.get::<_, i64>(0))
+                .unwrap(),
+            wanted,
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn the_writer_sets_each_value_from_a_contrary_value() {
+    let (_root, home) = home();
+    let file = home.join("sample.db");
+    private_file(&file);
+    let db = Connection::open(&file).unwrap();
+    let mut missed = Vec::new();
+    for name in ["synchronous", "fullfsync", "secure_delete", "foreign_keys"] {
+        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA fullfsync=ON; PRAGMA secure_delete=ON; PRAGMA foreign_keys=ON").unwrap();
+        db.pragma_update(None, name, "OFF").unwrap();
+        if configure_writer(&db).is_err() {
+            missed.push(name);
+        } else {
+            assert_writer_settings(&db);
+        }
+    }
+    assert!(missed.is_empty(), "Settings not applied: {missed:?}");
+}
+
+#[test]
+fn a_stage_does_not_replace_an_existing_store() {
+    let (_root, home) = home();
+    let path = home.join(NAME);
+    let stage = home.join(STAGE);
+    private_file(&path);
+    private_file(&stage);
+    fs::write(&path, b"Existing store").unwrap();
+    fs::write(&stage, b"New store").unwrap();
+    assert!(
+        matches!(install(&stage, &path), Err(Error::Io(e)) if e.kind() == io::ErrorKind::AlreadyExists)
+    );
+    assert_eq!(fs::read(&path).unwrap(), b"Existing store");
+    assert_eq!(fs::read(&stage).unwrap(), b"New store");
+}
+
+#[test]
+fn a_leftover_stage_does_not_block_creation() {
+    let (_root, home) = home();
+    let stage = home.join(".hall.db.stage");
+    let journal = side(&stage, "-journal");
+    for path in [&stage, &journal] {
+        private_file(path);
+        fs::write(path, b"Incomplete file").unwrap();
+    }
+    let mut store = Store::open(&home, owner()).unwrap();
+    assert!(!stage.exists());
+    assert!(!journal.exists());
+    let good = sample(&mut store.db, "tgood", "open");
+    drop(store);
+    assert!(
+        Store::reader(&home, owner())
+            .unwrap()
+            .replay(&good)
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
+fn a_foreign_stage_object_is_not_changed() {
+    let (_root, home) = home();
+    let stage = home.join(".hall.db.stage");
+    let journal = side(&stage, "-journal");
+    private_file(&stage);
+    fs::write(&stage, b"Incomplete file").unwrap();
+    let target = home.join("target");
+    private_file(&target);
+    symlink(&target, &journal).unwrap();
+    assert_private_refusal(&home, ".hall.db.stage-journal");
+    assert!(!home.join(NAME).exists());
+    assert_eq!(fs::read(stage).unwrap(), b"Incomplete file");
+    assert_eq!(fs::read_link(journal).unwrap(), target);
+}
+
+#[test]
+fn an_orphaned_wal_does_not_create_a_store() {
+    let (_root, home) = home();
+    let path = home.join(NAME);
+    let extra = side(&path, "-wal");
+    private_file(&extra);
+    fs::write(&extra, b"Other file").unwrap();
+    assert!(matches!(Store::open(&home, owner()), Err(Error::Schema)));
+    assert!(!path.exists());
+    assert_eq!(fs::read(extra).unwrap(), b"Other file");
+}
+
+#[test]
+fn a_foreign_journal_does_not_change_the_store() {
+    let (_root, home) = home();
+    drop(Store::open(&home, owner()).unwrap());
+    let path = home.join(NAME);
+    let journal = side(&path, "-journal");
+    private_file(&journal);
+    fs::write(&journal, b"Other file").unwrap();
+    let before = fs::read(&path).unwrap();
+    assert!(matches!(Store::open(&home, owner()), Err(Error::Schema)));
+    assert_eq!(fs::read(&path).unwrap(), before);
+    assert_eq!(fs::read(journal).unwrap(), b"Other file");
+}
+
+#[test]
+fn a_different_version_one_schema_is_not_changed() {
+    let (_root, home) = home();
+    drop(Store::open(&home, owner()).unwrap());
+    let file = home.join(NAME);
+    let db = Connection::open(&file).unwrap();
+    db.execute_batch("DROP INDEX one_act").unwrap();
+    drop(db);
+    let before = fs::read(&file).unwrap();
+    assert!(matches!(Store::open(&home, owner()), Err(Error::Schema)));
+    assert_eq!(fs::read(file).unwrap(), before);
+    assert_eq!(fs::read_dir(home).unwrap().count(), 1);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_store_with_an_access_list_is_not_changed() {
+    let (_root, home) = home();
+    let path = home.join(NAME);
+    private_file(&path);
+    assert!(
+        std::process::Command::new("/bin/chmod")
+            .args(["+a", "everyone allow read"])
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let expected = home.canonicalize().unwrap().join(NAME);
+    assert!(
+        matches!(Store::open(&home, owner()), Err(Error::Private(host::Error::AccessList(rejected))) if rejected == expected)
+    );
+    assert!(fs::read(&path).unwrap().is_empty());
+    assert_eq!(fs::read_dir(home).unwrap().count(), 1);
 }
 
 fn private_file(path: &Path) {
@@ -138,12 +291,16 @@ fn sample(db: &mut Connection, label: &str, request: &str) -> TalkId {
 
 #[test]
 fn verify_finds_changed_lost_or_moved_rows_without_touching_other_talks() {
+    let mut missed = Vec::new();
     for sql in [
         "UPDATE entry SET at = at + 1 WHERE talk=?1 AND n=4",
         "UPDATE entry SET door = 'relay' WHERE talk=?1 AND n=1",
         "UPDATE body SET text = 'Changed.' WHERE talk=?1 AND n=2",
         "DELETE FROM entry WHERE talk=?1 AND n=3",
         "DELETE FROM entry WHERE talk=?1 AND n=4",
+        "INSERT INTO entry SELECT talk, 41, run, ord, step, lap, panel, grp, seat, slot, rev, part, act, kind, late, at, used, door, rid, hash, sum, data FROM entry WHERE talk=?1 AND n=4",
+        "INSERT INTO body VALUES (?1, 41, zeroblob(32), 'Another line.')",
+        "UPDATE talk SET ended=1 WHERE id=?1",
         "UPDATE entry SET n=n+100 WHERE talk=?1 AND n IN(3,4); UPDATE entry SET n=107-n WHERE talk=?1 AND n>=100;",
     ] {
         let (_root, home) = home();
@@ -155,22 +312,26 @@ fn verify_finds_changed_lost_or_moved_rows_without_touching_other_talks() {
         for statement in sql.split(';').filter(|s| !s.trim().is_empty()) {
             store.db.execute(statement, [bad.as_str()]).unwrap();
         }
+        let files = [home.join(NAME), home.join("hall.db-wal")];
+        let before = files.each_ref().map(|path| fs::read(path).unwrap());
         let reader = Store::reader(&home, owner()).unwrap();
         let mut checked = Vec::new();
         reader
             .verify(None, |id, result| {
+                assert!(matches!(result, Ok(()) | Err(Error::Damage)));
                 checked.push((id.to_owned(), result.is_ok()))
             })
             .unwrap();
-        assert_eq!(
-            checked,
-            [
+        if checked
+            != [
                 (bad.as_str().to_owned(), false),
-                (good.as_str().to_owned(), true)
-            ],
-            "{sql}"
-        );
-        assert!(reader.replay(&bad).is_err());
+                (good.as_str().to_owned(), true),
+            ]
+            || !matches!(reader.replay(&bad), Err(Error::Damage))
+        {
+            missed.push(sql);
+        }
+        assert_eq!(files.each_ref().map(|path| fs::read(path).unwrap()), before);
         assert_eq!(
             reader
                 .replay(&good)
@@ -182,6 +343,7 @@ fn verify_finds_changed_lost_or_moved_rows_without_touching_other_talks() {
             4
         );
     }
+    assert!(missed.is_empty(), "Rows not reported: {missed:?}");
 }
 
 #[test]

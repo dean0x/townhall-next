@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use hall_core::engine::Refusal;
 use hall_core::talk::{Outcome, Payload};
 
+use super::start_for_test as start;
 use super::*;
 
 fn home() -> (tempfile::TempDir, PathBuf) {

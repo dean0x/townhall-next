@@ -88,9 +88,13 @@ fn run_locked(home: &Home, lock: &host::Lock, log: &mut File) -> Result<(), Erro
         #[cfg(not(debug_assertions))]
         let hooks = writer::Hooks::default();
         // While replay takes place, the socket keeps its pending connections.
+        let store = crate::store::Store::initialize(home, lock)
+            .map_err(writer::Failure::from)
+            .map_err(start_error)?;
         let (writer, thread) = writer::start(
             home.dir().to_path_buf(),
             home.owner(),
+            store,
             Clock::default(),
             writer::free_space,
             hooks,

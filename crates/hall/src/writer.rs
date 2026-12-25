@@ -347,7 +347,8 @@ impl From<store::Error> for Failure {
     }
 }
 
-pub fn start(
+#[cfg(test)]
+pub fn start_for_test(
     home: PathBuf,
     owner: u32,
     clock: Clock,
@@ -355,6 +356,17 @@ pub fn start(
     hooks: Hooks,
 ) -> Result<(Writer, JoinHandle<Result<(), Failure>>), store::Error> {
     let store = Store::open(&home, owner)?;
+    start(home, owner, store, clock, disk, hooks)
+}
+
+pub fn start(
+    home: PathBuf,
+    owner: u32,
+    store: Store,
+    clock: Clock,
+    disk: FreeSpace,
+    hooks: Hooks,
+) -> Result<(Writer, JoinHandle<Result<(), Failure>>), store::Error> {
     let session = Session::load(home, owner, store, clock, disk, hooks)?;
     let (notify, state) = watch::channel(Arc::new(session.state.clone()));
     let (send, receive) = mpsc::sync_channel(QUEUE);
@@ -788,7 +800,7 @@ impl Session {
                 self.ended.remove(id);
             }
             drop(store);
-            store = Store::open(&self.home, self.owner)?;
+            store = Store::reopen(&self.home, self.owner)?;
             changed = false;
             let mut state = self.state.clone();
             let mut recovered = BTreeMap::new();
