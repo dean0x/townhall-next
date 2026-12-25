@@ -428,9 +428,11 @@ fn an_empty_answer_and_a_time_limit_have_the_last_error_text() {
         (vec![error(&key)], None),
         (vec![], None),
     ] {
+        let reported = !events.is_empty();
         let events = [events, vec![done.clone()]].concat();
         let report = script(&events, "").run(Form::Agent(Program::Codex));
         assert_eq!(report.result, Err(Failure::Empty));
+        assert_eq!(report.reported, reported, "{events:?}");
         assert_eq!(report.error.as_deref(), expected, "{events:?}");
     }
     for (events, expected) in [
@@ -443,6 +445,7 @@ fn an_empty_answer_and_a_time_limit_have_the_last_error_text() {
         let (report, _) = script.start(Form::Agent(Program::Codex), limit, None);
         let report = report.recv_timeout(TIME).unwrap();
         assert_eq!(report.result, Err(Failure::Time));
+        assert!(report.reported, "{events:?}");
         assert_eq!(report.error.as_deref(), expected, "{events:?}");
     }
 }

@@ -234,6 +234,8 @@ pub struct Report {
     pub notes: Vec<Option<String>>,
     /// The last error text of a program with no answer, if no note has it.
     pub error: Option<String>,
+    /// The program reported an error, also one that can not be shown.
+    pub reported: bool,
     pub tokens: Option<u64>,
     pub price: Option<f64>,
     pub time: Duration,
@@ -345,6 +347,7 @@ fn watch(
     Report {
         result,
         error: reader.unseen_reason().cloned(),
+        reported: reader.reported,
         notes: reader.notes,
         tokens: reader.tokens,
         price: reader.price,
@@ -503,6 +506,7 @@ struct Reader {
     done: bool,
     /// The last error text that the program gave and that can be shown.
     error: Option<String>,
+    reported: bool,
     notes: Vec<Option<String>>,
     tokens: Option<u64>,
     price: Option<f64>,
@@ -516,6 +520,7 @@ impl Reader {
             answer: None,
             done: false,
             error: None,
+            reported: false,
             notes: Vec::new(),
             tokens: None,
             price: None,
@@ -568,6 +573,7 @@ impl Reader {
                         self.answer = field("text").and_then(Value::as_str).map(str::to_owned);
                     }
                     "error" if kind == "item.completed" => {
+                        self.reported = true;
                         if self.notes.len() < NOTES {
                             self.notes.push(shown(field("message")));
                         }
@@ -590,6 +596,7 @@ impl Reader {
     }
 
     fn set_error(&mut self, text: Option<&Value>) {
+        self.reported = true;
         if let Some(text) = shown(text) {
             self.error = Some(text);
         }

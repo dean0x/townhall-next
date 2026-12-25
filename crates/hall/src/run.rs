@@ -145,6 +145,8 @@ struct Seat {
     tries: u16,
     /// The number of failed programs for this act.
     failed: usize,
+    /// The number of tries for this act that failed because of the program itself.
+    faults: u16,
     after: Option<Instant>,
     /// The reason of the last refusal, for the next card of this act.
     reason: Option<String>,
@@ -163,6 +165,13 @@ struct Seat {
     start: u64,
 }
 
+impl Seat {
+    /// No try of this act is left, and each one failed because of the program itself.
+    fn is_broken(&self, retries: u16) -> bool {
+        self.tries > retries && self.faults == self.tries
+    }
+}
+
 #[derive(Deserialize)]
 struct Due {
     run: u32,
@@ -174,6 +183,27 @@ struct Due {
     order: u32,
     no_answer: Vec<NoAnswer>,
     next: String,
+}
+
+/// Why a try failed.
+enum Cause {
+    /// The program did not start, or it ended with an error.
+    Program,
+    /// The program gave no answer and reported an error.
+    Reported,
+    /// The output of the program was too long.
+    Output,
+    /// The program works, but it gave no right answer.
+    Answer,
+}
+
+/// What the due seats of one program show about it in this act.
+enum Health {
+    /// A seat can still answer, so it is too early to say.
+    Early,
+    Works,
+    /// Each try of each of these seats failed because of the program itself.
+    Broken(Vec<SeatId>),
 }
 
 /// The place of a seat in the list of the runner.
@@ -585,6 +615,7 @@ impl Runner<'_> {
             seat.order = order;
             seat.tries = 0;
             seat.failed = 0;
+            seat.faults = 0;
             seat.after = None;
             seat.reason = None;
             seat.silent = false;
@@ -593,7 +624,8 @@ impl Runner<'_> {
     }
 
     /// Tell the hall which seats give no answer for this act, so that the step does not wait for
-    /// them. Return true if a call went out.
+    /// them. Return true if a call went out. If a program is out of order and the step waits for
+    /// it, this is the end of the runner, but only after the other seats had their time.
     fn say_silent(&mut self, due: &Due) -> Step<bool> {
         let at = At {
             run: due.run,
@@ -601,7 +633,12 @@ impl Runner<'_> {
             lap: due.lap,
             order: due.order,
         };
+        let programs = [
+            (Program::Claude, self.health(Program::Claude, due)?),
+            (Program::Codex, self.health(Program::Codex, due)?),
+        ];
         let mut sent = false;
+        let mut waits = false;
         for &name in &due.seats {
             let Some(seat) = self.seats.get(index(name)) else {
                 continue;
@@ -609,13 +646,15 @@ impl Runner<'_> {
             if !(seat.silent || seat.barred) || seat.told || seat.running.is_some() {
                 continue;
             }
-            // A process that still has the lock can be an agent of this seat, so the step waits.
-            let text = due.holding.contains(&name).then(|| {
-                format!(
-                    "A program of an earlier start of {name} can still work, so the step waits."
-                )
-            });
-            let Some(lock) = self.lock(index(name), text)? else {
+            let program = self.models[seat.model].tool.program;
+            let works = programs
+                .iter()
+                .any(|(other, health)| *other == program && matches!(health, Health::Works));
+            if !seat.barred && seat.is_broken(self.retries) && !works {
+                continue;
+            }
+            let Some(lock) = self.lock_ended(name, due)? else {
+                waits = true;
                 continue;
             };
             let reply = self.reach(|| Command::Silent {
@@ -634,7 +673,84 @@ impl Runner<'_> {
             self.seats[index(name)].told = true;
             sent = true;
         }
-        Ok(sent)
+        let early = programs
+            .iter()
+            .any(|(_, health)| matches!(health, Health::Early));
+        if sent || waits || early {
+            return Ok(sent);
+        }
+        let broken: Vec<_> = programs
+            .iter()
+            .filter_map(|(program, health)| match health {
+                Health::Broken(seats) => Some((*program, seats.as_slice())),
+                _ => None,
+            })
+            .collect();
+        let holds = |seat: &SeatId| due.holding.contains(seat);
+        if broken.iter().any(|(_, seats)| seats.iter().any(holds)) {
+            return Err(self.out_of_order(&broken));
+        }
+        Ok(false)
+    }
+
+    /// Look at all due seats of one program together. Else the result would depend on the seat
+    /// that fails first.
+    fn health(&mut self, program: Program, due: &Due) -> Step<Health> {
+        let seat = |name: &SeatId| self.seats.get(index(*name));
+        let mut names = due.seats.clone();
+        names.retain(|name| {
+            seat(name)
+                .is_some_and(|seat| !seat.barred && self.models[seat.model].tool.program == program)
+        });
+        names.sort_unstable();
+        let mut seats = names.iter().filter_map(seat);
+        if seats.any(|seat| seat.running.is_some() || !seat.silent) {
+            return Ok(Health::Early);
+        }
+        let mut broken = names.clone();
+        broken.retain(|name| seat(name).is_some_and(|seat| seat.is_broken(self.retries)));
+        if broken.is_empty() {
+            return Ok(Health::Works);
+        }
+        let all_broken = broken.len() == names.len();
+        for name in names {
+            // Another runner can have an agent for this seat.
+            if self.lock_ended(name, due)?.is_none() {
+                return Ok(Health::Early);
+            }
+        }
+        Ok(if all_broken {
+            Health::Broken(broken)
+        } else {
+            Health::Works
+        })
+    }
+
+    fn out_of_order(&self, broken: &[(Program, &[SeatId])]) -> Response {
+        let talk = &self.talk;
+        let mut text = String::new();
+        let mut commands = String::new();
+        for (program, seats) in broken {
+            let names: Vec<_> = seats.iter().map(ToString::to_string).collect();
+            text.push_str(&format!(
+                "No agent of {} could work: {}.\n",
+                program.name(),
+                names.join(", ")
+            ));
+            for name in names {
+                commands.push_str(&format!("hall silent {talk} {name}\n"));
+            }
+        }
+        Response::text(
+            1,
+            format!(
+                "{text}{talk} is open, and nothing saved is lost.
+Repair the program, then run the same command again.
+Or let the step go on without these seats. Run these commands in a terminal, then run the same command again:
+{commands}Without a terminal, add --lead and the lead word to each hall silent.
+If too few other seats answered, hall silent ends the talk."
+            ),
+        )
     }
 
     /// Start agents for due seats. Return false if the cap stopped one of them.
@@ -662,6 +778,15 @@ impl Runner<'_> {
             }
         }
         Ok(true)
+    }
+
+    /// Take the lock of a seat that gets no more start. A process that still has it can be an
+    /// agent of this seat, so the step waits.
+    fn lock_ended(&mut self, name: SeatId, due: &Due) -> Step<Option<File>> {
+        let text = due.holding.contains(&name).then(|| {
+            format!("A program of an earlier start of {name} can still work, so the step waits.")
+        });
+        self.lock(index(name), text)
     }
 
     /// Take the lock of a seat. If another program has it, show `text`, but only one time.
@@ -746,7 +871,7 @@ impl Runner<'_> {
                 lock,
             });
         } else {
-            self.fail(i, "The program did not start.", true);
+            self.fail(i, "The program did not start.", Cause::Program);
         }
         Ok(true)
     }
@@ -842,6 +967,11 @@ impl Runner<'_> {
             .error
             .as_ref()
             .map_or_else(String::new, |text| format!(" It reported: {text}"));
+        let no_answer = if report.reported {
+            Cause::Reported
+        } else {
+            Cause::Answer
+        };
         // An agent that started before the newest order takes no try of this order.
         let old = running.order != self.seats[i].order;
         match &report.result {
@@ -867,12 +997,14 @@ impl Runner<'_> {
                 self.fail(
                     i,
                     &format!("It reached its time limit after {time} s.{reported}"),
-                    false,
+                    no_answer,
                 );
             }
-            Err(Failure::Empty) => self.fail(i, &format!("It gave no answer.{reported}"), false),
-            Err(Failure::Size) => self.fail(i, "Its output was too long.", true),
-            Err(Failure::Program(reason)) => self.fail(i, reason, true),
+            Err(Failure::Empty) => {
+                self.fail(i, &format!("It gave no answer.{reported}"), no_answer);
+            }
+            Err(Failure::Size) => self.fail(i, "Its output was too long.", Cause::Output),
+            Err(Failure::Program(reason)) => self.fail(i, reason, Cause::Program),
             Err(Failure::Event(kind)) => {
                 self.seats[i].barred = true;
                 self.line(
@@ -924,7 +1056,11 @@ impl Runner<'_> {
     fn refuse(&mut self, i: usize, reason: String) {
         // The next lines tell only the agent what to write.
         let cause = reason.lines().next().unwrap_or_default();
-        self.fail(i, &format!("The hall refused the answer. {cause}"), false);
+        self.fail(
+            i,
+            &format!("The hall refused the answer. {cause}"),
+            Cause::Answer,
+        );
         self.seats[i].reason = Some(reason);
     }
 
@@ -951,18 +1087,24 @@ impl Runner<'_> {
         }
     }
 
-    fn fail(&mut self, i: usize, reason: &str, program: bool) {
+    fn fail(&mut self, i: usize, reason: &str, cause: Cause) {
         let most = self.retries + 1;
         let seat = &mut self.seats[i];
         seat.tries += 1;
-        if program {
+        if matches!(cause, Cause::Program | Cause::Output) {
             seat.after = Some(Instant::now() + pause(seat.failed));
             seat.failed += 1;
         }
+        if matches!(cause, Cause::Program | Cause::Reported) {
+            seat.faults += 1;
+        }
         seat.silent = seat.tries >= most;
         let (tries, silent) = (seat.tries, seat.silent);
+        let broken = seat.is_broken(self.retries);
         self.line(i, &format!("Try {tries} of {most} failed. {reason}"));
-        if silent {
+        if broken {
+            self.line(i, "This seat has no try left in this step.");
+        } else if silent {
             self.line(i, "This seat gives no answer in this step.");
         }
     }

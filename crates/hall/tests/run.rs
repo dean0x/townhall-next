@@ -719,7 +719,10 @@ fn an_empty_answer_shows_the_last_error_text_one_time() {
         "s2 codex default: Codex reported: No contact.
 s2 codex default: Try 1 of 1 failed. It gave no answer.\n",
     );
-    runner.stop();
+    // Both texts are faults of the program, also the one that a note shows.
+    let (code, shown) = runner.end();
+    assert_eq!(code, Some(1), "{shown}");
+    assert!(shown.contains("\nNo agent of codex could work: s1, s2.\n"));
 }
 
 #[test]
@@ -798,20 +801,38 @@ fn a_time_limit_ends_the_agent_and_its_child_but_no_other_program() {
     for n in 1..=2 {
         assert!(test_kill_process(play.pid(n, "child")).is_ok());
     }
-    for (seat, reported) in [
-        ("s1 claude opus", ""),
-        ("s2 codex default", " It reported: Reconnecting."),
+    for (seat, reported, last) in [
+        (
+            "s1 claude opus",
+            "",
+            "This seat gives no answer in this step.",
+        ),
+        (
+            "s2 codex default",
+            " It reported: Reconnecting.",
+            "This seat has no try left in this step.",
+        ),
     ] {
         runner.says(&format!(
             "{seat}: Try 1 of 1 failed. It reached its time limit after 1 s.{reported}\n"
         ));
-        runner.says(&format!("{seat}: This seat gives no answer in this step."));
+        runner.says(&format!("{seat}: {last}"));
     }
     for n in 1..=2 {
         assert!(is_gone(play.pid(n, "pid")) && is_gone(play.pid(n, "child")));
     }
     assert!(test_kill_process(Pid::from_child(&other.0)).is_ok());
-    runner.stop();
+    // Only the program that reported an error is out of order.
+    let (code, shown) = runner.end();
+    assert_eq!(code, Some(1), "{shown}");
+    assert!(shown.contains("\nNo agent of codex could work: s2.\n"));
+    assert!(!shown.contains("No agent of claude"), "{shown}");
+    let why = why(&play);
+    assert!(
+        why.contains("silent: s1 gives no answer in step 1"),
+        "{why}"
+    );
+    assert!(!why.contains("silent: s2"), "{why}");
 }
 
 #[cfg(not(debug_assertions))]
@@ -1256,4 +1277,160 @@ fn the_answers_of_other_seats_come_in_after_a_seat_is_silent() {
     }
     runner.says("Step 1 (fact) closed with no answer from s3.");
     runner.stop();
+}
+
+#[test]
+fn a_program_out_of_order_ends_the_runner_and_the_talk_stays_open() {
+    let play = Play::new(3);
+    play.mode("all", "fail\nNo login for this program.");
+    let args = ["--claude", "opus=3", "--retries", "0"];
+    let (code, shown) = play.start(&args).end();
+    assert_eq!(code, Some(1), "{shown}");
+    let talk = &play.talk;
+    let end = format!(
+        "
+No agent of claude could work: s1, s2, s3.
+{talk} is open, and nothing saved is lost.
+Repair the program, then run the same command again.
+Or let the step go on without these seats. Run these commands in a terminal, then run the same command again:
+hall silent {talk} s1
+hall silent {talk} s2
+hall silent {talk} s3
+Without a terminal, add --lead and the lead word to each hall silent.
+If too few other seats answered, hall silent ends the talk.
+"
+    );
+    assert!(shown.ends_with(&end), "{shown}");
+    for n in 1..=3 {
+        let line = format!("s{n} claude opus: This seat has no try left in this step.\n");
+        assert_eq!(shown.matches(&line).count(), 1, "{shown}");
+    }
+    assert!(!shown.contains("gives no answer"), "{shown}");
+    assert!(shown.contains("\nStarts: 3 of 36.\n"), "{shown}");
+    assert!(!why(&play).contains(" silent"));
+
+    fs::remove_file(play.stub("all")).unwrap();
+    let (code, shown) = play.start(&args).end();
+    assert_eq!(code, Some(0), "{shown}");
+    assert!(shown.ends_with(&format!("{talk} ended. Run hall result {talk}.\n")));
+    assert!(!shown.contains("closed with no answer"), "{shown}");
+}
+
+#[test]
+fn the_other_seats_answer_before_a_program_out_of_order_ends_the_runner() {
+    let play = Play::new(4);
+    play.mode("s1", "hold");
+    play.mode("s2.1", "text\nA wrong form.");
+    play.mode("s3", "fail");
+    let args = ["--claude", "opus=2", "--codex", "default=1"];
+    let runner = play.start(&[&args[..], &["--retries", "1"]].concat());
+    runner.says("s3 codex default: This seat has no try left in this step.");
+    runner.says("s2 claude opus: Saved as e");
+    // The runner looks each second.
+    std::thread::sleep(Duration::from_millis(2500));
+    assert!(!runner.text().contains("No agent of"), "{}", runner.text());
+    play.go();
+    let (code, shown) = runner.end();
+    assert_eq!(code, Some(1), "{shown}");
+    let saved = shown.find("s1 claude opus: Saved as e");
+    assert!(saved.is_some_and(|saved| saved < shown.find("\nNo agent of codex").unwrap()));
+    assert!(!shown.contains("agents ended"), "{shown}");
+    assert!(!why(&play).contains(" silent"));
+
+    // The commands of the text let the step go on without the seat.
+    let commands: Vec<Vec<_>> = shown
+        .lines()
+        .filter_map(|line| line.strip_prefix("hall silent "))
+        .map(|line| line.split(' ').collect())
+        .collect();
+    assert_eq!(commands, [[&*play.talk, "s3"]]);
+    let silent = |seat| {
+        let args = ["silent", &play.talk, seat, "--lead", &play.lead];
+        exit(&play.home.run(&args), 0);
+    };
+    silent("s3");
+    let runner = play.start(&args);
+    runner.says("s3 codex default: This seat has no try left in this step.");
+    // The step waits only for s4, which this runner does not carry.
+    std::thread::sleep(Duration::from_millis(2500));
+    assert!(!runner.text().contains("No agent of"), "{}", runner.text());
+    silent("s4");
+    let (code, shown) = runner.end();
+    // Codex still fails, but no later step waits for its seat.
+    assert_eq!(code, Some(0), "{shown}");
+    assert!(!shown.contains("No agent of"), "{shown}");
+    assert!(shown.ends_with(&format!("{0} ended. Run hall result {0}.\n", play.talk)));
+}
+
+#[test]
+fn a_refused_answer_shows_that_the_program_works() {
+    let play = Play::new(3);
+    play.mode("s1", "fail");
+    play.mode("s2", "late\nA wrong form.");
+    let runner = play.start(&["--claude", "opus=2", "--retries", "0"]);
+    runner.says("s1 claude opus: This seat has no try left in this step.");
+    // The other seat can still answer, so it is too early for an act. The runner looks each second.
+    std::thread::sleep(Duration::from_millis(2500));
+    assert!(!why(&play).contains(" silent"), "{}", runner.text());
+    play.go();
+    runner.says("s2 claude opus: This seat gives no answer in this step.");
+    let silent = |n| why(&play).contains(&format!("silent: s{n} gives no answer in step 1"));
+    let both = wait_until(|| silent(1) && silent(2));
+    assert!(both, "{}", runner.text());
+    // An order gives new tries, and the old faults do not count.
+    let order = ["order", "Think of the spare key.", "--talk", &play.talk];
+    let order = [&order[..], &["--lead", &play.lead]].concat();
+    exit(&play.home.run(&order), 0);
+    let broken = "s1 claude opus: This seat has no try left in this step.";
+    let again = wait_until(|| runner.text().matches(broken).count() == 2);
+    assert!(again, "{}", runner.text());
+    let shown = runner.stop();
+    assert!(!shown.contains("No agent of"), "{shown}");
+}
+
+#[test]
+fn an_agent_of_another_runner_can_still_answer_for_a_program_out_of_order() {
+    let play = Play::new(3);
+    play.mode("s1.1", "fail");
+    // This agent holds until its runner stops.
+    play.mode("s1.2", "bare");
+    // The program ends with no result after the sign of the test.
+    play.mode("s2", "raw\nNo result.");
+    let first = play.start(&["--claude", "opus=2", "--retries", "0"]);
+    first.says("s1 claude opus: This seat has no try left in this step.");
+    let second = play.start(&["--claude", "opus=1"]);
+    let holds = wait_until(|| play.stub("s1-2").exists());
+    assert!(holds, "{}", second.text());
+    play.go();
+    first.says("s2 claude opus: This seat has no try left in this step.");
+    first.says("A program of an earlier start of s1 can still work, so the step waits.");
+    assert!(!first.text().contains("No agent of"), "{}", first.text());
+    second.stop();
+    let (code, shown) = first.end();
+    assert_eq!(code, Some(1), "{shown}");
+    assert!(shown.contains("\nNo agent of claude could work: s1, s2.\n"));
+    assert!(!why(&play).contains(" silent"));
+}
+
+#[test]
+fn a_program_that_left_its_group_holds_the_end_for_a_program_out_of_order() {
+    let play = Play::new(3);
+    play.mode("s1", "stray");
+    play.mode("s2", "fail");
+    let args = ["--claude", "opus=1", "--codex", "default=1"];
+    let runner = play.start(&[&args[..], &["--retries", "0"]].concat());
+    runner.says("s2 codex default: This seat has no try left in this step.");
+    runner.says("A program of an earlier start of s1 can still work, so the step waits.");
+    assert!(!runner.text().contains("No agent of"), "{}", runner.text());
+    let stray = (1..=2).find(|n| play.stub(&format!("start-{n}/child")).exists());
+    kill_process(play.pid(stray.unwrap(), "child"), Signal::KILL).unwrap();
+    let (code, shown) = runner.end();
+    assert_eq!(code, Some(1), "{shown}");
+    assert!(shown.contains("\nNo agent of codex could work: s2.\n"));
+    let why = why(&play);
+    assert!(
+        why.contains("silent: s1 gives no answer in step 1"),
+        "{why}"
+    );
+    assert!(!why.contains("silent: s2"), "{why}");
 }
