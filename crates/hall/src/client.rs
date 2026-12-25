@@ -14,6 +14,7 @@ use tokio::time::{sleep, timeout};
 use crate::host::{Error, Home};
 use crate::wire::{self, Command, Greeting, Hello, Lines, Request, Response};
 
+const NO_PROCESS_TO_STOP: &str = "The hall is not open. There is nothing to stop.";
 const RETRY: Duration = Duration::from_secs(10);
 const FIRST: Duration = Duration::from_secs(15);
 pub(super) const WAIT: Duration = Duration::from_secs(110);
@@ -42,8 +43,12 @@ pub fn greet(home: &Home) -> Result<Greeting, Error> {
     })
 }
 
-/// Send one command. Follow delivers its intermediate views to the caller.
-pub fn call(home: &Home, request: Request, mut follow: impl FnMut(&Response)) -> Response {
+/// Send one command. End the follow if the caller can not show a view.
+pub fn call(
+    home: &Home,
+    request: Request,
+    mut follow: impl FnMut(&Response) -> io::Result<()>,
+) -> Response {
     match run(home, request, &mut follow) {
         Ok(response) => response,
         Err(error) => Response::text(5, error.to_string()),
@@ -53,12 +58,12 @@ pub fn call(home: &Home, request: Request, mut follow: impl FnMut(&Response)) ->
 fn run(
     home: &Home,
     mut request: Request,
-    follow: &mut impl FnMut(&Response),
+    follow: &mut impl FnMut(&Response) -> io::Result<()>,
 ) -> Result<Response, Error> {
     let runtime = runtime()?;
     let Some(socket) = initial(home, request.call.may_start())? else {
         let text = match &request.call {
-            Command::ServeStop {} => "The hall is not open. There is nothing to stop.",
+            Command::ServeStop {} => NO_PROCESS_TO_STOP,
             call if call.is_read() => "Nothing shown. Run hall serve.",
             _ => "Nothing was saved. Run hall serve.",
         };
@@ -138,9 +143,13 @@ impl Attempt<'_> {
         socket: Local,
         first: Duration,
         retry_end: Option<Instant>,
-        follow: &mut impl FnMut(&Response),
+        follow: &mut impl FnMut(&Response) -> io::Result<()>,
     ) -> Result<Option<Response>, Error> {
-        let socket = connected(self.home, socket)?;
+        let socket = match connected(self.home, socket) {
+            Ok(socket) => socket,
+            Err(Error::Silent(_)) => return Ok(None),
+            Err(error) => return Err(error),
+        };
         let (input, mut output) = socket.into_split();
         let mut lines = Lines::new(BufReader::new(input));
         let stop = matches!(self.command, Command::ServeStop {});
@@ -176,7 +185,9 @@ impl Attempt<'_> {
                     if !matches!(self.command, Command::Watch { follow: true, .. }) {
                         return Ok(None);
                     }
-                    follow(&response);
+                    if follow(&response).is_err() {
+                        return Ok(Some(Response::text(0, "")));
+                    }
                     deadline = None;
                 }
                 Ok(Some(response)) => return Ok(Some(response)),
@@ -186,7 +197,10 @@ impl Attempt<'_> {
         Ok(None)
     }
 
-    async fn retry(&self, follow: &mut impl FnMut(&Response)) -> Result<Response, Error> {
+    async fn retry(
+        &self,
+        follow: &mut impl FnMut(&Response) -> io::Result<()>,
+    ) -> Result<Response, Error> {
         let mut retry = Retry::new(Instant::now(), jitter(46));
         let end = retry.end;
         sleep(jitter(1001)).await;
@@ -196,6 +210,9 @@ impl Attempt<'_> {
                 break;
             }
             let socket = match self.home.connect()? {
+                None if matches!(self.command, Command::ServeStop {}) => {
+                    return Ok(Response::text(5, NO_PROCESS_TO_STOP));
+                }
                 None if can_start => {
                     can_start = false;
                     match self.home.start_until(end) {
@@ -282,10 +299,22 @@ fn connected(home: &Home, socket: Local) -> Result<UnixStream, Error> {
     };
     socket.set_nonblocking(true).map_err(at)?;
     let socket = UnixStream::from_std(socket).map_err(at)?;
-    if !wire::is_user(&socket, home.owner()).map_err(at)? {
-        return Err(Error::OtherUser);
-    }
+    check_peer(home, wire::is_user(&socket, home.owner()))?;
     Ok(socket)
+}
+
+fn check_peer(home: &Home, peer: io::Result<bool>) -> Result<(), Error> {
+    match peer {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(Error::OtherUser),
+        Err(source) if source.kind() == io::ErrorKind::NotConnected => {
+            Err(Error::Silent(home.log_path()))
+        }
+        Err(source) => Err(Error::Io {
+            path: home.log_path(),
+            source,
+        }),
+    }
 }
 
 async fn greeting(

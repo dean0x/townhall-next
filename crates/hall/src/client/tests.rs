@@ -81,7 +81,7 @@ fn repeats_the_exact_bytes_after_a_receipt_is_lost() {
                         lead: None,
                     },
                 },
-                |_| {},
+                |_| Ok(()),
             )
         });
         let receipt = "Saved as e7.";
@@ -158,7 +158,7 @@ fn a_seat_command_with_no_process_does_not_start_one() {
                 door: Source::Agent,
                 call: call_to_make,
             },
-            |_| {},
+            |_| Ok(()),
         );
         assert_eq!(answer.exit, 5);
         assert!(answer.text.ends_with("Run hall serve."), "{}", answer.text);
@@ -203,7 +203,7 @@ fn an_open_keeps_its_id_until_an_answer_confirms_the_save() {
                             families: Vec::new(),
                         },
                     },
-                    |_| {},
+                    |_| Ok(()),
                 )
             })
         };
@@ -250,7 +250,7 @@ fn stop_uses_the_stable_hello_with_a_new_greeting() {
                     door: Source::Terminal,
                     call: Command::ServeStop {},
                 },
-                |_| {},
+                |_| Ok(()),
             )
         });
         checked(
@@ -278,6 +278,92 @@ fn stop_uses_the_stable_hello_with_a_new_greeting() {
                 assert_eq!(checked(client.await).exit, 0);
             })
             .await,
+        );
+    });
+}
+
+#[test]
+fn a_peer_that_closed_before_the_greeting_counts_as_lost_contact() {
+    let (_dir, home) = home();
+    checked(runtime()).block_on(async {
+        let listener = checked(UnixListener::bind(home.dir().join("hall.sock")));
+        let socket = checked(Local::connect(home.dir().join("hall.sock")));
+        let (peer, _) = checked(checked(
+            timeout(Duration::from_secs(4), listener.accept()).await,
+        ));
+        drop(peer);
+        let command = Command::ServeStop {};
+        let attempt = Attempt {
+            home: &home,
+            bytes: b"",
+            command: &command,
+        };
+        assert!(
+            checked(
+                attempt
+                    .send(socket, Duration::from_secs(4), None, &mut |_| Ok(()))
+                    .await
+            )
+            .is_none()
+        );
+    });
+    assert!(matches!(
+        check_peer(&home, Err(io::ErrorKind::NotConnected.into())),
+        Err(Error::Silent(_))
+    ));
+    for kind in [io::ErrorKind::PermissionDenied, io::ErrorKind::InvalidInput] {
+        assert!(
+            matches!(check_peer(&home, Err(kind.into())), Err(Error::Io { source, .. }) if source.kind() == kind)
+        );
+    }
+}
+
+#[test]
+fn a_stop_with_lost_contact_reports_that_the_hall_is_not_open() {
+    let (_dir, home) = home();
+    checked(runtime()).block_on(async {
+        let listener = checked(UnixListener::bind(home.dir().join("hall.sock")));
+        let client = tokio::task::spawn_blocking(move || {
+            call(
+                &home,
+                Request {
+                    door: Source::Terminal,
+                    call: Command::ServeStop {},
+                },
+                |_| Ok(()),
+            )
+        });
+        checked(
+            timeout(Duration::from_secs(4), async {
+                let (peer, _) = checked(listener.accept().await);
+                let mut lines = BufReader::new(peer);
+                checked(
+                    wire::write(
+                        lines.get_mut(),
+                        &Greeting {
+                            protocol: 1,
+                            version: "test".into(),
+                        },
+                    )
+                    .await,
+                );
+                let mut hello = String::new();
+                assert!(checked(lines.read_line(&mut hello).await) > 0);
+                assert!(
+                    checked(serde_json::from_str::<Hello>(&hello))
+                        .stop
+                        .is_some()
+                );
+                drop(listener);
+                drop(lines);
+            })
+            .await,
+        );
+        let response = checked(checked(timeout(Duration::from_secs(4), client).await));
+        assert_eq!(response.exit, 5);
+        assert_eq!(
+            response.text,
+            "The hall is not open. There is nothing to stop."
         );
     });
 }

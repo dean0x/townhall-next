@@ -220,6 +220,51 @@ fn non_utf8_and_unknown_names_have_safe_diagnostics() {
 }
 
 #[test]
+fn diagnostics_name_only_the_argument_place() {
+    let home = Home::new();
+    let lead = "TABCD-LEAD-01234567";
+    let seat = "tabcd-s3-87654321";
+    let act = "TABCD-S3-1.2-O0.0-01234567";
+    let inline = format!("--lead={lead}");
+    let flag = format!("--{act}");
+    for (args, first) in [
+        (
+            &["order", "Use the east room.", "--talk", "tabcd", &inline][..],
+            "Unknown flag '--lead'.",
+        ),
+        (&["next", "seat", &flag][..], "Unknown flag."),
+        (&[seat][..], "Unknown command."),
+        (&[act][..], "Unknown command."),
+        (&["next", "seat", lead][..], "Too many arguments."),
+    ] {
+        for as_json in [false, true] {
+            let mut command = home.command(&[]);
+            if as_json {
+                command.arg("--json");
+            }
+            let out = output(command.args(args));
+            let message = answer(&out, 2);
+            let value;
+            let diagnostic = if as_json {
+                value = json(&out, 2);
+                value["text"]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("Expected diagnostic text."))
+            } else {
+                message
+            };
+            assert_eq!(diagnostic.lines().next(), Some(first));
+            assert!(
+                ![lead, seat, act]
+                    .iter()
+                    .any(|value| diagnostic.contains(value))
+            );
+        }
+    }
+    assert!(!home.path.exists());
+}
+
+#[test]
 fn the_flag_end_marks_a_text_argument() {
     let home = Home::new();
     let _server = home.serve();
@@ -402,6 +447,86 @@ fn a_talk_runs_from_open_to_the_ruling() {
     assert!(run(&home, &["why", talk, "e1"], 0).contains("cache"));
     assert!(run(&home, &["watch", "--follow", talk], 0).contains(talk));
     assert!(run(&home, &["verify", talk], 0).contains("Checked 1 talk"));
+}
+
+#[tokio::test]
+async fn watch_exits_quietly_if_its_output_pipe_closes() {
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixListener;
+    use tokio::time::timeout;
+
+    let home = Home::new();
+    support::make_dir(&home.path, 0o700);
+    let listener =
+        UnixListener::bind(home.path.join("hall.sock")).unwrap_or_else(|error| panic!("{error}"));
+    let mut child = support::Process(
+        home.command(&["watch", "--follow"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap_or_else(|error| panic!("{error}")),
+    );
+    drop(child.0.stdout.take());
+    timeout(Duration::from_secs(3), async {
+        let (socket, _) = listener
+            .accept()
+            .await
+            .unwrap_or_else(|error| panic!("{error}"));
+        let mut peer = BufReader::new(socket);
+        peer.get_mut()
+            .write_all(b"{\"protocol\":1,\"version\":\"test\"}\n")
+            .await
+            .unwrap_or_else(|error| panic!("{error}"));
+        let mut line = String::new();
+        assert_ne!(
+            peer.read_line(&mut line)
+                .await
+                .unwrap_or_else(|error| panic!("{error}")),
+            0
+        );
+        line.clear();
+        assert_ne!(
+            peer.read_line(&mut line)
+                .await
+                .unwrap_or_else(|error| panic!("{error}")),
+            0
+        );
+        let request: Value = serde_json::from_str(&line).unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(request["call"]["op"], "watch");
+        assert_eq!(request["call"]["follow"], true);
+        peer.get_mut()
+            .write_all(b"{\"exit\":0,\"text\":\"A talk is open.\",\"more\":true}\n")
+            .await
+            .unwrap_or_else(|error| panic!("{error}"));
+        line.clear();
+        assert_eq!(
+            peer.read_line(&mut line)
+                .await
+                .unwrap_or_else(|error| panic!("{error}")),
+            0
+        );
+    })
+    .await
+    .unwrap_or_else(|_| panic!("The client did not close the connection."));
+    assert!(child.wait().success());
+    let mut errors = String::new();
+    child
+        .0
+        .stderr
+        .take()
+        .unwrap_or_else(|| panic!("No error stream."))
+        .read_to_string(&mut errors)
+        .unwrap_or_else(|error| panic!("{error}"));
+    assert!(errors.is_empty(), "{errors}");
+    let listener = listener
+        .into_std()
+        .unwrap_or_else(|error| panic!("{error}"));
+    assert!(
+        matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock)
+    );
 }
 
 #[test]

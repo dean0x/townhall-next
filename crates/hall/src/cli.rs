@@ -189,7 +189,7 @@ pub fn run(args: &[OsString]) -> ExitCode {
         Err(error) => error,
     };
     let exit = response.exit;
-    emit(&response, json);
+    drop(emit(&response, json));
     ExitCode::from(exit)
 }
 
@@ -197,7 +197,7 @@ pub fn detached() -> ExitCode {
     match Home::discover().and_then(|home| serve::run(&home)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            emit(&offline(error), false);
+            drop(emit(&offline(error), false));
             ExitCode::from(5)
         }
     }
@@ -215,23 +215,21 @@ fn execute(call: Command, json: bool) -> Response {
             Err(error) => offline(error),
         },
         Ok(home) => client::call(&home, Request { door: source, call }, |view| {
-            if !json {
-                emit(view, false);
-            }
+            if json { Ok(()) } else { emit(view, false) }
         }),
         Err(error) => offline(error),
     }
 }
 
-fn emit(response: &Response, json: bool) {
+fn emit(response: &Response, json: bool) -> io::Result<()> {
     if response.exit == 0 {
-        write(&mut io::stdout().lock(), response, json);
+        write(&mut io::stdout().lock(), response, json)
     } else {
-        write(&mut io::stderr().lock(), response, json);
+        write(&mut io::stderr().lock(), response, json)
     }
 }
 
-fn write(out: &mut impl Write, response: &Response, json: bool) {
+fn write(out: &mut impl Write, response: &Response, json: bool) -> io::Result<()> {
     fn line(out: &mut impl Write, text: &str) -> io::Result<()> {
         out.write_all(text.as_bytes())?;
         if !text.ends_with('\n') {
@@ -240,11 +238,12 @@ fn write(out: &mut impl Write, response: &Response, json: bool) {
         out.flush()
     }
     if json {
-        if let Ok(text) = serde_json::to_string(response) {
-            drop(line(out, &text));
-        }
+        let text = serde_json::to_string(response)?;
+        line(out, &text)
     } else if !response.text.is_empty() {
-        drop(line(out, &response.text));
+        line(out, &response.text)
+    } else {
+        Ok(())
     }
 }
 
@@ -288,13 +287,50 @@ fn parse(
 
 // A name is useful in a diagnostic, but a whole argument can contain text.
 fn label(word: &str) -> String {
-    if text::check_secrets([(Field::AnswerHead, word)]).is_err() {
+    if holds_hall_word(word) || text::check_secrets([(Field::AnswerHead, word)]).is_err() {
         return String::new();
     }
     const MAX: usize = 32;
     let short: String = word.chars().take(MAX).collect();
     let suffix = if short.len() < word.len() { "..." } else { "" };
     format!(" '{}{suffix}'", text::escape(&short))
+}
+
+fn holds_hall_word(value: &str) -> bool {
+    let value = value.to_ascii_lowercase();
+    let tag = |part: &str| {
+        part.as_bytes().get(..8).is_some_and(|head| {
+            head.iter()
+                .all(|byte| hall_core::integrity::TAG_ALPHABET.contains(byte))
+        })
+    };
+    let pair = |part: &str| {
+        part.split_once('.')
+            .is_some_and(|(a, b)| digits::<u32>(a).is_some() && digits::<u32>(b).is_some())
+    };
+    value.match_indices('t').any(|(start, _)| {
+        let tail = &value[start..];
+        let mut parts = tail[..tail.floor_char_boundary(160)].splitn(5, '-');
+        let (Some(id), Some(role), Some(third)) = (parts.next(), parts.next(), parts.next()) else {
+            return false;
+        };
+        if TalkId::parse(id).is_none() {
+            return false;
+        }
+        if role == "lead" {
+            return tag(third);
+        }
+        role.strip_prefix('s')
+            .and_then(digits::<u16>)
+            .is_some_and(|seat| seat != 0)
+            && (tag(third)
+                || pair(third)
+                    && parts
+                        .next()
+                        .and_then(|order| order.strip_prefix('o'))
+                        .is_some_and(pair)
+                    && parts.next().is_some_and(tag))
+    })
 }
 
 #[derive(Default)]
@@ -332,7 +368,10 @@ fn fields<'a>(
             .flags
             .iter()
             .find(|(flag, _)| *flag == word)
-            .ok_or_else(|| spec.wrong(&format!("Unknown flag{}.", label(word))))?;
+            .ok_or_else(|| {
+                let name = word.split_once('=').map_or(word, |(name, _)| name);
+                spec.wrong(&format!("Unknown flag{}.", label(name)))
+            })?;
         let found = args.flags.entry(word).or_default();
         if !found.is_empty() && !matches!(kind, Repeat) {
             return Err(spec.wrong(&format!("Use {word} only once.")));
