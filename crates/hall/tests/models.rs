@@ -416,6 +416,8 @@ fn the_rehearsal_counts_the_refused_answers_and_shows_no_text() {
     assert!(!all.contains("Marker"));
     let line = "Files of refused answers in the folder refused: 2.\n";
     assert!(all.contains(line), "{all}");
+    // A refused answer has a number of tokens too.
+    assert!(all.contains("Starts not in these totals: 0. "), "{all}");
     assert_eq!(fs::read_dir(out.join("refused")).unwrap().count(), 2);
 }
 

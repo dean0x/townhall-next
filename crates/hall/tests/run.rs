@@ -456,7 +456,7 @@ fn json_has_one_response_and_no_folder_stays() {
             {"program":"claude", "model":"opus", "tokens":part * 120, "price":part as f64 * 0.25},
             {"program":"claude", "model":"small", "tokens":part * 120, "price":part as f64 * 0.25},
             {"program":"codex", "model":"default", "tokens":part * 1050, "price":null},
-        ]}})
+        ], "not_in_totals":0}})
     );
     let mut all = shown.to_owned();
     all += &fs::read_to_string(play.home.path.join("serve.log")).unwrap();
@@ -887,6 +887,12 @@ fn a_second_runner_starts_no_second_agent_and_the_cap_holds_over_both() {
         ),
         "{shown}"
     );
+    let missing = |n| {
+        format!(
+            "\nNot in these totals: {n} starts. Another runner made them, or they gave no number of tokens.\n"
+        )
+    };
+    assert!(shown.contains(&missing(3)), "{shown}");
     for n in 1..=3 {
         assert_eq!(shown.matches(&line(n)).count(), 1);
     }
@@ -897,7 +903,25 @@ fn a_second_runner_starts_no_second_agent_and_the_cap_holds_over_both() {
     assert_eq!(code, Some(1), "{shown}");
     assert!(shown.contains("Starts: at most 7, 5 used."));
     assert!(shown.contains("--starts 16."));
+    assert!(shown.contains(&missing(5)), "{shown}");
     assert_eq!(play.starts(), 7);
+}
+
+#[test]
+fn the_totals_name_the_starts_that_another_runner_made_later() {
+    let play = Play::new(3);
+    play.mode("all", "hold");
+    let first = play.start(&["--claude", "opus=1"]);
+    play.ready(1);
+    let second = play.start(&["--claude", "opus=3"]);
+    play.ready(3);
+    let shown = first.stop();
+    assert!(shown.contains("\nStarts: 3 of 36.\n"), "{shown}");
+    assert!(
+        shown.contains("\nNot in these totals: 3 starts. "),
+        "{shown}"
+    );
+    second.stop();
 }
 
 #[test]
@@ -991,6 +1015,10 @@ fn each_signal_ends_all_agents() {
             ),
             "{shown}"
         );
+        assert!(
+            shown.contains("\nNot in these totals: 3 starts. "),
+            "{shown}"
+        );
         for n in 1..=3 {
             assert!(is_reaped(play.pid(n, "pid")) && is_gone(play.pid(n, "child")));
         }
@@ -1011,8 +1039,11 @@ fn a_new_codex_version_passes_one_check() {
         assert_eq!(out.status.code(), Some(1), "{out:?}");
         text(&out.stdout).to_owned() + text(&out.stderr)
     };
+    let missing =
+        "\nNot in these totals: 1 start. Another runner made it, or it gave no number of tokens.\n";
     let shown = run("1");
     assert!(!shown.contains("is new to the hall"));
+    assert!(shown.contains(missing), "{shown}");
     let screen = format!(
         "Talk {}, 3 seats.
 Starts: at most 1, 0 used.
@@ -1034,6 +1065,9 @@ s1 codex gpt-9: ",
     let shown = run("2");
     assert!(shown.contains(LINE), "{shown}");
     assert!(shown.contains("reached its cap of starts (2)"), "{shown}");
+    // The check start gave its numbers.
+    assert!(shown.contains("\ncodex gpt-9: 1050 tokens.\n"), "{shown}");
+    assert!(shown.contains(missing), "{shown}");
     assert_eq!(
         (play.starts(), play.started(2, "seat")),
         (2, "check\n".into())

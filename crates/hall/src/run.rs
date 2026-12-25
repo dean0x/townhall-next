@@ -96,11 +96,14 @@ impl Model {
 struct Total {
     tokens: Option<u64>,
     price: Option<f64>,
+    /// The number of reports that had a number of tokens.
+    reports: u64,
 }
 
 impl Total {
     fn add(&mut self, report: &Report) {
         if let Some(n) = report.tokens {
+            self.reports += 1;
             self.tokens = Some(self.tokens.unwrap_or(0).saturating_add(n));
         }
         if let Some(price) = report.price {
@@ -260,8 +263,9 @@ pub fn run(home: &Home, door: Source, options: Options, show: &mut dyn FnMut(&st
         }
         Ok(response) | Err(response) => response,
     };
-    runner.show_totals();
-    response.data = Some(runner.data());
+    let missing = runner.missing();
+    runner.show_totals(&missing);
+    response.data = Some(runner.data(missing.ok()));
     response
 }
 
@@ -760,7 +764,7 @@ impl Runner<'_> {
     }
 
     /// Start one program and wait for its end. Nothing if it did not start.
-    fn once(&mut self, launch: Launch<'_>) -> Step<Option<Report>> {
+    fn once(&mut self, model: usize, launch: Launch<'_>) -> Step<Option<Report>> {
         let limit = launch.time + END_TIME;
         let is_agent = matches!(launch.form, Form::Agent(_));
         let halt = Halt {
@@ -772,6 +776,10 @@ impl Runner<'_> {
             drop(send.send(report));
         });
         let report = started.ok().and_then(|_| receive.recv_timeout(limit).ok());
+        // A stop drops the report, but not its numbers.
+        if let Some(report) = &report {
+            self.totals[model].add(report);
+        }
         if self.is_stopped() && is_agent && report.is_some() {
             self.ended += 1;
         }
@@ -980,15 +988,34 @@ impl Runner<'_> {
         running
     }
 
-    fn show_totals(&mut self) {
+    /// Read the saved number of starts again, and count those that are not in the totals. All
+    /// runners of this talk add to the saved number.
+    fn missing(&mut self) -> Result<u64, Error> {
+        self.used = self.count.read()?;
+        let reports: u64 = self.totals.iter().map(|total| total.reports).sum();
+        Ok(self.used.saturating_sub(reports))
+    }
+
+    fn show_totals(&mut self, missing: &Result<u64, Error>) {
         let mut text = format!("Starts: {} of {}.", self.used, self.cap);
         for (model, total) in self.models.iter().zip(&self.totals) {
             text.push_str(&format!("\n{}: {}.", model.label(), total.text()));
         }
+        match missing {
+            Ok(0) => (),
+            Ok(1) => text.push_str(
+                "\nNot in these totals: 1 start. Another runner made it, or it gave no number of tokens.",
+            ),
+            Ok(n) => text.push_str(&format!(
+                "\nNot in these totals: {n} starts. Another runner made them, or they gave no number of tokens."
+            )),
+            Err(error) => text.push_str(&format!("\nStarts can be absent from these totals. {error}")),
+        }
         (self.show)(&text);
     }
 
-    fn data(&self) -> serde_json::Value {
+    /// `missing` is absent if the hall could not read the number of starts.
+    fn data(&self, missing: Option<u64>) -> serde_json::Value {
         let models: Vec<_> = self
             .models
             .iter()
@@ -1002,7 +1029,13 @@ impl Runner<'_> {
                 })
             })
             .collect();
-        json!({"talk":self.talk,"starts":self.used,"cap":self.cap,"models":models})
+        json!({
+            "talk": self.talk,
+            "starts": self.used,
+            "cap": self.cap,
+            "models": models,
+            "not_in_totals": missing,
+        })
     }
 }
 

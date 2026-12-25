@@ -470,7 +470,7 @@ fn show(play: &Rehearsal<'_>, texts: &[String]) -> Run<()> {
             });
             let sum = models.entry(model.to_owned()).or_default();
             let (tokens, price) = usage(line);
-            sum.0 += tokens;
+            sum.0 += tokens.unwrap_or(0);
             if let Some(price) = price {
                 *sum.1.get_or_insert(0.0) += price;
             }
@@ -517,6 +517,11 @@ fn show(play: &Rehearsal<'_>, texts: &[String]) -> Run<()> {
         });
         println!("{model}: {tokens} tokens, {price}.");
     }
+    let counted = texts.iter().map(|text| counted(text)).sum();
+    println!(
+        "Starts not in these totals: {}. They gave no number of tokens, or the killed runner did not show it.",
+        play.starts().saturating_sub(counted)
+    );
     println!(
         "Starts over all runners: {} of {}.",
         play.starts(),
@@ -557,8 +562,26 @@ fn public(line: &str) -> &str {
         .map_or(line, |end| &line[..end])
 }
 
+/// The number of starts whose tokens the sums have. The saved number of starts in the totals of a
+/// runner is for all runners, and the line after them says how many it did not add.
+fn counted(text: &str) -> u64 {
+    let number = |start: &str| -> Option<u64> {
+        text.lines()
+            .find_map(|line| line.strip_prefix(start)?.split(' ').next()?.parse().ok())
+    };
+    match number("Starts: ") {
+        Some(starts) => starts.saturating_sub(number("Not in these totals: ").unwrap_or(0)),
+        // A killed runner.
+        None => text
+            .lines()
+            .filter(|line| line.contains(": Saved as e") && usage(line).0.is_some())
+            .map(|_| 1)
+            .sum(),
+    }
+}
+
 /// The tokens and the price of a line such as `14 s, 120 tokens, $0.2500.`
-fn usage(line: &str) -> (u64, Option<f64>) {
+fn usage(line: &str) -> (Option<u64>, Option<f64>) {
     let words: Vec<_> = line.split(' ').collect();
     let tokens = words
         .windows(2)
@@ -567,19 +590,28 @@ fn usage(line: &str) -> (u64, Option<f64>) {
     let price = words
         .iter()
         .find_map(|word| word.strip_prefix('$')?.trim_end_matches('.').parse().ok());
-    (tokens.unwrap_or(0), price)
+    (tokens, price)
 }
 
 #[test]
 fn the_summary_reads_the_lines_of_the_runner() {
     let saved = "s1 claude opus: Saved as e12. 14 s, 120 tokens, $0.2500.";
     assert!(is_event(saved) && !is_event("s1: claude opus") && !is_event("sealed"));
-    assert_eq!(usage(saved), (120, Some(0.25)));
-    assert_eq!(usage("codex default: 1050 tokens."), (1050, None));
+    assert_eq!(usage(saved), (Some(120), Some(0.25)));
+    assert_eq!(usage("codex default: 1050 tokens."), (Some(1050), None));
     let failed = "s2 codex default: Try 1 of 3 failed. It gave no answer. It reported: A secret.";
     assert_eq!(
         public(failed),
         "s2 codex default: Try 1 of 3 failed. It gave no answer. It reported:"
     );
     assert_eq!(public(saved), saved);
+
+    let plan = "Starts: at most 48, 9 used.\n";
+    let silent = "s2 codex default: Saved as e13. 9 s, no tokens reported.";
+    let killed = format!("{plan}{saved}\n{silent}\n{failed}\n");
+    assert_eq!(counted(&killed), 1);
+    let ended = format!("{killed}Starts: 12 of 48.\nclaude opus: 240 tokens, $0.5000.\n");
+    assert_eq!(counted(&ended), 12);
+    let missing = "Not in these totals: 10 starts. Another runner made them.\n";
+    assert_eq!(counted(&(ended + missing)), 2);
 }

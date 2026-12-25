@@ -53,14 +53,15 @@ impl Runner<'_> {
     fn codex_version(&mut self, model: usize) -> Step<Option<String>> {
         let work = Work::empty(self.home).map_err(offline)?;
         let tool = self.models[model].tool.clone();
-        let report = self.once(Launch {
+        let launch = Launch {
             tool: &tool,
             args: vec!["--version".into()],
             dir: &work.path,
             card: String::new(),
             time: VERSION_TIME,
             form: Form::Text,
-        })?;
+        };
+        let report = self.once(model, launch)?;
         Ok(report.and_then(|report| {
             let text = report.result.ok()?;
             let version = text.trim().strip_prefix("codex-cli ")?;
@@ -81,18 +82,17 @@ impl Runner<'_> {
         let work = Work::empty(self.home).map_err(offline)?;
         let Model { tool, name } = &self.models[model];
         let (tool, args) = (tool.clone(), Program::Codex.args(name, &work.path, false));
-        let report = self.once(Launch {
+        let launch = Launch {
             tool: &tool,
             args,
             dir: &work.path,
             card: card(port),
             time: super::agent_time(),
             form: Form::Agent(Program::Codex),
-        })?;
-        let Some(report) = report else {
+        };
+        let Some(report) = self.once(model, launch)? else {
             return Ok(false);
         };
-        self.totals[model].add(&report);
         // Only an empty queue proves that nothing reached the port.
         let silent =
             matches!(listener.accept(), Err(error) if error.kind() == ErrorKind::WouldBlock);
