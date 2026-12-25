@@ -39,6 +39,10 @@ const ORPHAN: Duration = Duration::from_secs(6 * 60);
 const END: Duration = Duration::from_secs(15);
 /// Each round starts two short programs, and an agent works for seconds.
 const ROUND: Duration = Duration::from_millis(500);
+/// The time between two looks while a child of the killed runner lives.
+const LOOK: Duration = Duration::from_millis(100);
+/// A helper of the runner, such as ls, ends before this. An agent has its lock from the start.
+const HELPER: Duration = Duration::from_secs(1);
 /// Wait this long for a first ballot before the order. Then the order also voids a vote.
 const BALLOT: Duration = Duration::from_secs(5);
 /// Each of these lines belongs to one start.
@@ -166,79 +170,152 @@ fn locks(talk: &Talk, pids: &HashSet<Pid>) -> HashMap<Pid, String> {
     found
 }
 
-/// An agent whose runner died.
+/// The short name of a program, to tell an agent from a helper of the runner.
+fn command(pid: Pid) -> String {
+    let pid = pid.as_raw_nonzero().to_string();
+    let out = tool("ps", &["-o", "ucomm=", "-p", &pid]).unwrap();
+    match String::from_utf8_lossy(&out.stdout).trim() {
+        "" => "no name".into(),
+        name => name.into(),
+    }
+}
+
+/// A child of the killed runner: an agent, or a short helper.
 struct Orphan {
     pid: Pid,
-    /// Nothing if it never held the lock of a seat.
+    command: String,
+    /// Nothing if the test never saw it with the lock of a seat.
     seat: Option<String>,
-    /// How long it lived after its runner, when it is gone.
-    lived: Option<Duration>,
-    /// The number of rounds in a row in which it lived and had no lock.
+    /// The number of looks after the kill at which it lived.
+    looks: usize,
+    /// The number of these looks at which it had the lock of a seat.
+    locked: usize,
+    /// The number of looks in a row at which it lived and had no lock.
     bare: usize,
-    /// The number of rounds in a row in which its seat had a second agent.
+    /// The number of looks in a row at which its seat had a second agent.
     double: usize,
-    lost: bool,
+    /// The time from the kill to the look at which it was gone.
+    gone: Option<Duration>,
     ended_by_test: bool,
 }
 
 impl Orphan {
-    fn new(pid: Pid, seat: Option<String>) -> Self {
+    fn new(pid: Pid, command: String, seat: Option<String>) -> Self {
         Self {
             pid,
+            command,
             seat,
-            lived: None,
+            looks: 0,
+            locked: 0,
             bare: 0,
             double: 0,
-            lost: false,
+            gone: None,
             ended_by_test: false,
         }
     }
 
     fn name(&self) -> &str {
-        self.seat.as_deref().unwrap_or("an unknown seat")
+        self.seat.as_deref().unwrap_or("no known seat")
+    }
+
+    /// Say only what the test saw.
+    fn line(&self) -> String {
+        let end = match self.gone {
+            Some(_) if self.looks == 0 => "it was gone at the first look".into(),
+            Some(time) => format!("it was gone {:.1} s after the kill", time.as_secs_f64()),
+            None if self.looks == 0 => "the test did not look at it again".into(),
+            None => "it still lived at the last look".into(),
+        };
+        let mut line = format!(
+            "Program {} of the killed runner, {}: {end}.",
+            self.command,
+            self.name()
+        );
+        if self.looks > 0 {
+            line.push_str(&format!(
+                " It had a lock at {} of {} looks.",
+                self.locked, self.looks
+            ));
+        }
+        if self.ended_by_test {
+            line.push_str(" The test ended it.");
+        }
+        line
     }
 }
 
 struct Orphans {
     all: Vec<Orphan>,
+    /// The time of the kill.
     since: Instant,
 }
 
 impl Orphans {
+    /// Kill a runner alone. Nothing if it has no child at this moment.
+    fn of(runner: &mut Runner, talk: &Talk) -> Option<Self> {
+        // A runner that stands still starts no agent that this list does not have.
+        let _ = kill_process(runner.pid(), Signal::STOP);
+        let children = runner.children();
+        if children.is_empty() {
+            let _ = kill_process(runner.pid(), Signal::CONT);
+            return None;
+        }
+        let mut held = locks(talk, &children);
+        let all = children
+            .into_iter()
+            .map(|pid| Orphan::new(pid, command(pid), held.remove(&pid)))
+            .collect();
+        runner.process.kill();
+        Some(Self {
+            all,
+            since: Instant::now(),
+        })
+    }
+
     fn living(&self) -> HashSet<Pid> {
-        let living = self.all.iter().filter(|orphan| orphan.lived.is_none());
+        let living = self.all.iter().filter(|orphan| orphan.gone.is_none());
         living.map(|orphan| orphan.pid).collect()
     }
 
-    /// Look at each lock. Fail if the new runner gave a living seat a second agent.
+    /// Look at each lock. Fail if a seat has a second agent, or if a child lives on with no lock,
+    /// because a new runner can then start a second one.
     fn watch(&mut self, talk: &Talk, new: &HashSet<Pid>) -> Run<()> {
         let living = self.living();
         if living.is_empty() {
             return Ok(());
         }
         let held = locks(talk, &living.union(new).copied().collect());
-        for orphan in self.all.iter_mut().filter(|one| one.lived.is_none()) {
+        for orphan in self.all.iter_mut().filter(|one| one.gone.is_none()) {
             let age = self.since.elapsed();
             if !is_alive(orphan.pid) {
-                orphan.lived = Some(age);
+                orphan.gone = Some(age);
                 continue;
             }
-            let has_lock = held.contains_key(&orphan.pid);
+            let lock = held.get(&orphan.pid);
+            if orphan.seat.is_none() {
+                orphan.seat = lock.cloned();
+            }
             let has_second = new
                 .iter()
                 .any(|pid| held.get(pid).is_some_and(|seat| orphan.name() == seat));
-            // An agent that ends right now can look bare or double for one round.
-            orphan.bare = if has_lock { 0 } else { orphan.bare + 1 };
+            orphan.looks += 1;
+            orphan.locked += usize::from(lock.is_some());
+            // A program that ends right now can look bare or double at one look.
+            orphan.bare = if lock.is_some() { 0 } else { orphan.bare + 1 };
             orphan.double = if has_second { orphan.double + 1 } else { 0 };
-            orphan.lost |= orphan.bare >= 3;
             if orphan.double >= 2 {
                 return Err(format!(
                     "Safety: {} got a second agent, and its first one still lives.",
                     orphan.name()
                 ));
             }
-            if orphan.lost && orphan.seat.is_none() {
-                return Err("Safety: an agent of the killed runner lives without a lock.".into());
+            if orphan.bare >= 2 && age >= HELPER {
+                return Err(format!(
+                    "Safety: the program {} of the killed runner, {}, still lives {:.1} s after the kill and has no lock.",
+                    command(orphan.pid),
+                    orphan.name(),
+                    age.as_secs_f64()
+                ));
             }
             if age > ORPHAN {
                 orphan.ended_by_test = true;
@@ -250,25 +327,7 @@ impl Orphans {
 
     fn show(&self) {
         for orphan in &self.all {
-            let lived = orphan.lived.map_or_else(
-                || "it still lived when the run ended".into(),
-                |time| format!("it lived {:.1} s longer", time.as_secs_f64()),
-            );
-            let lock = match orphan.lived {
-                _ if orphan.lost => "it gave up the lock of its seat before its end",
-                Some(_) => "it kept the lock of its seat until its end",
-                None if orphan.bare > 0 => "it had no lock at that moment",
-                None => "it had the lock of its seat at that moment",
-            };
-            let test = if orphan.ended_by_test {
-                " The test ended it."
-            } else {
-                ""
-            };
-            println!(
-                "Agent of the killed runner on {}: {lived}, {lock}.{test}",
-                orphan.name()
-            );
+            println!("{}", orphan.line());
         }
     }
 }
@@ -309,7 +368,7 @@ impl Rehearsal<'_> {
     }
 
     /// Check the limits that hold at each moment, and wait a short time.
-    fn round(&self) -> Run<()> {
+    fn round(&self, time: Duration) -> Run<()> {
         go_on()?;
         if self.starts() > self.permit.cap {
             return Err("Safety: the runner went above the cap of starts.".into());
@@ -317,7 +376,7 @@ impl Rehearsal<'_> {
         if Instant::now() > self.end {
             return Err("The rehearsal reached its time limit.".into());
         }
-        sleep(ROUND);
+        sleep(time);
         Ok(())
     }
 
@@ -331,31 +390,14 @@ impl Rehearsal<'_> {
     /// Kill the runner alone while agents work in the first vote.
     fn first_part(&mut self, runner: &mut Runner) -> Run<Option<Orphans>> {
         while !runner.has_ended() {
-            self.round()?;
+            self.round(ROUND)?;
             if self.step().0 != FIRST_VOTE {
                 continue;
             }
-            if runner.children().is_empty() {
-                continue;
+            if let Some(orphans) = Orphans::of(runner, &self.talk) {
+                self.course.is_killed = true;
+                return Ok(Some(orphans));
             }
-            // A runner that stands still starts no agent that this list does not have.
-            let _ = kill_process(runner.pid(), Signal::STOP);
-            let children = runner.children();
-            if children.is_empty() {
-                let _ = kill_process(runner.pid(), Signal::CONT);
-                continue;
-            }
-            let mut held = locks(&self.talk, &children);
-            runner.process.kill();
-            self.course.is_killed = true;
-            let all = children
-                .into_iter()
-                .map(|pid| Orphan::new(pid, held.remove(&pid)))
-                .collect();
-            return Ok(Some(Orphans {
-                all,
-                since: Instant::now(),
-            }));
         }
         Ok(None)
     }
@@ -364,7 +406,8 @@ impl Rehearsal<'_> {
     fn second_part(&mut self, runner: &mut Runner, orphans: &mut Orphans) -> Run<()> {
         let mut vote: Option<Instant> = None;
         while !runner.has_ended() {
-            self.round()?;
+            let is_quiet = orphans.living().is_empty();
+            self.round(if is_quiet { ROUND } else { LOOK })?;
             let children = runner.children();
             orphans.watch(&self.talk, &children)?;
             if self.course.order.is_some() || children.is_empty() {
@@ -381,7 +424,7 @@ impl Rehearsal<'_> {
         }
         // The runner can end first, for example at its cap.
         while !orphans.living().is_empty() {
-            self.round()?;
+            self.round(LOOK)?;
             orphans.watch(&self.talk, &HashSet::new())?;
         }
         Ok(())
@@ -425,7 +468,7 @@ pub fn run(permit: &mut Permit) -> Run<()> {
         Ok(None) => println!("The first runner ended before the test could kill it."),
         Ok(Some(mut orphans)) => {
             println!(
-                "The test killed the first runner in the first vote, with {} living agents.",
+                "The test killed the first runner in the first vote, with {} living children.",
                 orphans.all.len()
             );
             let second = Runner::start(permit, &play.stage, &play.talk, "runner-2.txt");
