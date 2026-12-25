@@ -37,7 +37,8 @@ const LIMIT: Duration = Duration::from_secs(75 * 60);
 const ORPHAN: Duration = Duration::from_secs(6 * 60);
 /// The runner needs up to 10 s to end its agents.
 const END: Duration = Duration::from_secs(15);
-const ROUND: Duration = Duration::from_millis(100);
+/// Each round starts two short programs, and an agent works for seconds.
+const ROUND: Duration = Duration::from_millis(500);
 /// Wait this long for a first ballot before the order. Then the order also voids a vote.
 const BALLOT: Duration = Duration::from_secs(5);
 /// Each of these lines belongs to one start.
