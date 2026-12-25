@@ -787,7 +787,9 @@ impl Runner<'_> {
     }
 
     fn refuse(&mut self, i: usize, reason: String) {
-        self.fail(i, &format!("The hall refused the answer. {reason}"), false);
+        // The next lines tell only the agent what to write.
+        let cause = reason.lines().next().unwrap_or_default();
+        self.fail(i, &format!("The hall refused the answer. {cause}"), false);
         self.seats[i].reason = Some(reason);
     }
 

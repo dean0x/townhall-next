@@ -773,37 +773,6 @@ fn relay_card_matches_the_complete_screen() {
     }
 }
 
-#[test]
-fn a_reason_repeats_no_answer_word_code_or_command() {
-    let mut talk = first();
-    let used = code(&talk, 1);
-    for (answer, expected) in [
-        (
-            "score A=NUMBER B=NUMBER\nyour reason",
-            "Replace the template words. Send the answer again.",
-        ),
-        (
-            "The marker has no form.",
-            "Invalid answer form. Read the card and send the answer again.",
-        ),
-        (
-            "score A=9 B=1 --because e99\nThe marker.",
-            "Not saved. The form or target is not valid.",
-        ),
-    ] {
-        let Reply::Refused(refusal) = say(&mut talk, &used, answer) else {
-            panic!("The answer was saved: {answer}");
-        };
-        assert_eq!(refusal.exit(), 2);
-        assert_eq!(refusal.reason().as_deref(), Some(expected));
-    }
-    let wrong = say(&mut talk, "t9m1-s1-x", "pass");
-    let Reply::Refused(refusal) = wrong else {
-        panic!("The code was accepted.");
-    };
-    assert_eq!(refusal.reason(), None);
-}
-
 fn full_body(chars: usize, tag: u64) -> String {
     let start = format!("Body {tag} 🦉\n\x1b\n\u{202e}\nline 4\nline 5\nline 6\nline 7\n");
     let size = start

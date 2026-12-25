@@ -190,7 +190,8 @@ impl Dispatch {
         #[cfg(debug_assertions)]
         super::probe::event("queued");
         let answer = answer.await.map_err(|_| writer::Error::Offline)?;
-        if matches!(answer, Err(writer::Error::NoTalk)) && matches!(who, Who::Code(..) | Who::Relay)
+        if matches!(answer, Err(writer::Error::NoTalk))
+            && matches!(who, Who::Code(..) | Who::Relay(_))
         {
             return Err(Refused::Code);
         }
@@ -281,7 +282,7 @@ impl Dispatch {
                     .and_then(|(id, _)| talk_id(id).ok())
                     .ok_or(Refused::Code)?;
                 let (answer, who) = if matches!(source, Source::Relay) {
-                    (Answer::Relay(body), Who::Relay)
+                    (Answer::Relay(body), Who::Relay(code.clone()))
                 } else {
                     let pass = head == ["pass"];
                     (Answer::Cli { head, body }, Who::Code(code.clone(), pass))
@@ -553,26 +554,21 @@ pub enum Who {
     Person,
     Seat(SeatId),
     Code(String, bool),
-    Relay,
+    Relay(String),
     Control(Control),
 }
 
-/// The answer to a runner. It repeats no text and no score, because the runner prints it.
-fn relayed(reply: Reply) -> Response {
-    let (text, entry) = match reply {
-        Reply::Saved(id) => (format!("Saved as {id}."), Some(id)),
-        Reply::Late(id) => (format!("Saved late as {id}. It does not count."), Some(id)),
-        Reply::Refused(refusal) => (
-            refusal
-                .reason()
-                .unwrap_or_else(|| "Not saved. Get a new card.".into()),
-            None,
-        ),
-        _ => ("No new answer.".into(), None),
-    };
-    let mut response = Response::text(reply.exit(), text);
-    response.data = entry.map(|id| json!({"entry":id}));
-    response
+/// The answer to a runner.
+fn relayed(saved: &Loaded, reply: Reply, code: &str) -> Result<Response> {
+    let viewer = saved
+        .talk
+        .act_seat(code, &saved.key)
+        .map_or(Viewer::Person, Viewer::Seat);
+    let mut response = render(saved, viewer, view::Request::RelayReceipt(reply))?;
+    if let Reply::Saved(id) | Reply::Late(id) = reply {
+        response.data = Some(json!({"entry":id}));
+    }
+    Ok(response)
 }
 
 /// The answer has data only if a runner has work to do.
@@ -606,7 +602,7 @@ fn receipt(saved: &Loaded, reply: Reply, who: Who) -> Result<Response> {
             Some(seat) => (Viewer::Seat(seat), pass),
             None => (Viewer::Person, false),
         },
-        Who::Relay => return Ok(relayed(reply)),
+        Who::Relay(code) => return relayed(saved, reply, &code),
     };
     let word = match viewer {
         Viewer::Seat(seat) => Some(word(saved.talk.id(), Some(seat), &saved.key)),

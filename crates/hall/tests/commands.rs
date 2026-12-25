@@ -374,11 +374,20 @@ fn a_talk_runs_from_open_to_the_ruling() {
     assert!(refusal.contains(&format!("hall next {}", words[0])));
     assert!(!refusal.contains("A stale fact."));
     assert!(!refusal.contains("WORD"));
+    // The line of a refusal works as the end of a command.
+    let refusal = say(&home, &code(&home, words[0]), &["wrong"], "A view.", 2);
+    let (line, next) = refusal
+        .split_once("put your text on standard input:\n")
+        .and_then(|(_, rest)| rest.split_once('\n'))
+        .unwrap();
+    assert_eq!(next, format!("Run hall next {}.\n", words[0]));
+    let head: Vec<_> = line.split(' ').collect();
+    assert_eq!(head, ["fact"]);
     for (i, word) in words.into_iter().enumerate() {
         let text = say(
             &home,
             &code(&home, word),
-            &["fact"],
+            &head,
             &format!("Meter {i} has one reading."),
             0,
         );

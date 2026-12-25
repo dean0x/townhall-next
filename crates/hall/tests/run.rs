@@ -731,7 +731,7 @@ fn a_refused_answer_gets_a_new_start_with_the_reason() {
     play.mode("s3.1", "fail\nNo login for this program.");
     play.mode("s3.2", "fail");
     let runner = play.start(&["--claude", "opus=3"]);
-    runner.says("s1 claude opus: Try 1 of 3 failed. The hall refused the answer. Invalid answer form. Read the card and send the answer again.");
+    runner.says("s1 claude opus: Try 1 of 3 failed. The hall refused the answer. The answer does not start with the right word. Write nothing before it.");
     runner.says("s1 claude opus: Saved as e");
     runner.says("s2 claude opus: Try 3 of 3 failed. The hall refused the answer. Not saved: answer contains a seat or lead word. Remove it and send the request again.");
     runner.says("s2 claude opus: This seat gives no answer in this step.");
@@ -740,6 +740,7 @@ fn a_refused_answer_gets_a_new_start_with_the_reason() {
     std::thread::sleep(Duration::from_millis(1200));
     let shown = runner.stop();
     assert!(!shown.contains("Marker"), "{shown}");
+    assert!(!shown.contains("Use this first line"), "{shown}");
     assert_eq!(play.starts(), 2 + 3 + 3, "{shown}");
     let mut reasons = 0;
     for n in 1..=play.starts() {
@@ -758,7 +759,7 @@ fn a_refused_answer_gets_a_new_start_with_the_reason() {
         if let Some((_, end)) = card.split_once("\nThe last answer of this seat was refused.\n") {
             reasons += 1;
             assert!(
-                end == "Invalid answer form. Read the card and send the answer again.\nWrite a new answer in the answer form.\n"
+                end == "The answer does not start with the right word. Write nothing before it.\nUse this first line, and write your text on the next line:\nfact\nWrite a new answer in the answer form.\n"
                     || end
                         == "Not saved: answer contains a seat or lead word. Remove it and send the request again.\nWrite a new answer in the answer form.\n",
                 "{end}"

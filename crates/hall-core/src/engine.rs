@@ -14,7 +14,8 @@ use crate::talk::{
     RULES, ResultData, Roster, SLOT, Saved, Shown, Start, Talk, record,
 };
 use crate::text::{
-    self, Answer, AnswerError, AnswerInput, CheckedAnswer, Field, OptionId, Target, Text,
+    self, Answer, AnswerError, AnswerInput, CheckedAnswer, Fault, Field, OptionId, Rest, Target,
+    Text,
 };
 
 pub struct Env<'a> {
@@ -107,8 +108,6 @@ pub enum Input<'a> {
     Limit(TrackId),
 }
 
-pub(crate) const WRONG_FORM: &str = "Not saved. The form or target is not valid.";
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Refusal {
     Answer(AnswerError),
@@ -139,21 +138,17 @@ impl Refusal {
             _ => 3,
         }
     }
-
-    /// Say what is wrong with an answer. The text names no command, no word and no code,
-    /// because an agent with no command to run also reads it.
-    pub fn reason(self) -> Option<String> {
-        match self {
-            Self::Answer(error) => Some(error.to_string()),
-            Self::Form => Some(WRONG_FORM.into()),
-            _ => None,
-        }
-    }
 }
 
 impl From<AnswerError> for Refusal {
     fn from(value: AnswerError) -> Self {
         Self::Answer(value)
+    }
+}
+
+impl From<Fault> for Refusal {
+    fn from(value: Fault) -> Self {
+        Self::Answer(value.into())
     }
 }
 
@@ -1187,25 +1182,32 @@ fn checked_act<'a>(
     step: &Step,
     input: CheckedAnswer<'a>,
 ) -> Result<Vec<Part<'a>>, Refusal> {
-    let answer = input.parse()?;
-    let (kind, form) = match &answer {
-        Answer::Pass => {
-            return Ok(vec![Part {
+    let (word, rest) = input.opening();
+    if text::is_pass(word) {
+        return if matches!(input.parse(), Ok(Answer::Pass)) {
+            Ok(vec![Part {
                 kind: "pass",
                 act: Act::Pass,
                 body: None,
-            }]);
-        }
-        Answer::Texts { kind, .. } => (kind, 0),
-        Answer::Score { kind, .. } => (kind, 1),
-        Answer::Pick { .. } => return Err(Refusal::Form),
-    };
+            }])
+        } else {
+            Err(Fault::Pass.into())
+        };
+    }
     let rule = step
         .say
         .iter()
-        .find(|s| s.kind == *kind && s.lap.is_none_or(|lap| lap == code.place.lap))
-        .ok_or(Refusal::Form)?;
-    match (&rule.form, answer, form) {
+        .find(|s| s.kind == word && s.lap.is_none_or(|lap| lap == code.place.lap))
+        .ok_or(Fault::Word)?;
+    match (&rule.form, rest) {
+        (Form::Text { .. }, Rest::Nothing) | (Form::Score { .. }, Rest::Scores) => (),
+        (Form::Text { .. }, _) | (Form::Score { .. }, Rest::ScoresAndWords) => {
+            return Err(Fault::SameLine.into());
+        }
+        (Form::Score { .. }, _) => return Err(Fault::Numbers.into()),
+        (Form::Pick { .. }, _) => return Err(Fault::Word.into()),
+    }
+    match (&rule.form, input.parse()?) {
         (
             Form::Score { range, reason, .. },
             Answer::Score {
@@ -1214,7 +1216,6 @@ fn checked_act<'a>(
                 because,
                 reason: body,
             },
-            1,
         ) => {
             if scores.len() != plan.options.len()
                 || plan.options.iter().any(|o| {
@@ -1223,7 +1224,7 @@ fn checked_act<'a>(
                         .is_some_and(|v| (range.0..=range.1).contains(v))
                 })
             {
-                return Err(Refusal::Form);
+                return Err(Fault::Numbers.into());
             }
             body.check_limit(usize::from(*reason))?;
             citations(talk, code, rule, &because)?;
@@ -1233,13 +1234,13 @@ fn checked_act<'a>(
                 body: Some(body.as_str()),
             }])
         }
-        (Form::Text { chars, to, effect }, Answer::Texts { kind, parts }, 0) => {
+        (Form::Text { chars, to, effect }, Answer::Texts { kind, parts }) => {
             let max = match rule.max {
                 Maximum::Fixed(n) => usize::from(n),
                 Maximum::Debts => plan.debts.iter().filter(|d| d.seat == code.seat).count(),
             };
             if parts.is_empty() || parts.len() > max {
-                return Err(Refusal::Form);
+                return Err(Fault::ManyTexts(max).into());
             }
             let mut answered = BTreeSet::new();
             parts
@@ -1253,7 +1254,7 @@ fn checked_act<'a>(
                             plan.options
                                 .iter()
                                 .find(|o| o.label == label)
-                                .ok_or(Refusal::Form)?
+                                .ok_or(Fault::To)?
                                 .entry,
                         ),
                         (Some("objection"), Some(Target::Entry(id)))
@@ -1266,7 +1267,7 @@ fn checked_act<'a>(
                         {
                             Some(id)
                         }
-                        _ => return Err(Refusal::Form),
+                        _ => return Err(Fault::To.into()),
                     };
                     Ok(Part {
                         kind,
@@ -1279,7 +1280,7 @@ fn checked_act<'a>(
                 })
                 .collect()
         }
-        _ => Err(Refusal::Form),
+        _ => Err(Fault::Word.into()),
     }
 }
 
@@ -1287,13 +1288,16 @@ fn citations(talk: &Talk, code: Code, rule: &SayRule, because: &[EntryNo]) -> Re
     if because.is_empty() {
         return Ok(());
     }
-    let rule = rule.because.as_ref().ok_or(Refusal::Form)?;
+    let rule = rule.because.as_ref().ok_or(Fault::Because)?;
     let log = talk.seats.get(&code.seat).ok_or(Refusal::NoSeat)?;
-    if because.len() > usize::from(rule.max) || because.iter().any(|&id| {
+    if because.len() > usize::from(rule.max) {
+        return Err(Fault::ManyFacts(rule.max).into());
+    }
+    if because.iter().any(|&id| {
         let Some(row) = talk.entry(id) else { return true; };
         if !matches!(&row.row.action, Action::Say { kind, .. } if kind == &rule.kind) || !talk.in_force(row.row.place) { return true; }
         !log.shown.iter().any(|&n| talk.entry(n).is_some_and(|row| matches!(&row.row.data.value, Payload::Shown(shown) if shown.ids.contains(&id))))
-    }) { return Err(Refusal::Form); }
+    }) { return Err(Fault::Because.into()); }
     Ok(())
 }
 

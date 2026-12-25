@@ -7,7 +7,7 @@ use std::time::Duration;
 use hall_core::engine::{Control, Input, Refusal, Reply, Rule, Stop};
 use hall_core::entry::{EntryNo, SeatId};
 use hall_core::talk::{MAIN, Outcome, Talk};
-use hall_core::text::OptionId;
+use hall_core::text::{AnswerError, Fault, OptionId};
 use hall_core::view::{
     CliCard, Data, Output, ReadEntry, Receipt, Request, SeatCard, ViewError, ViewKind, Viewer,
     render,
@@ -336,7 +336,13 @@ fn check(talk: &Talk, stage: Stage, samples: &[Sample], refusal: Reply) {
                             (receipt(Reply::Saved(s.id), true), None),
                         ]
                     })
-                    .chain([(receipt(refusal, false), None)])
+                    .chain([refusal, WRONG_ANSWER].map(|reply| (receipt(reply, false), None)))
+                    .collect(),
+                ViewKind::RelayReceipt => samples
+                    .iter()
+                    .map(|s| Reply::Saved(s.id))
+                    .chain([refusal, WRONG_ANSWER])
+                    .map(|reply| (Request::RelayReceipt(reply), None))
                     .collect(),
                 ViewKind::Due => vec![(Request::Due(()), None)],
                 ViewKind::DueJson => vec![(Request::DueJson(()), None)],
@@ -476,6 +482,7 @@ fn stop(play: &mut Play) {
 }
 
 const BAD_CODE: Reply = Reply::Refused(Refusal::Code);
+const WRONG_ANSWER: Reply = Reply::Refused(Refusal::Answer(AnswerError::Form(Fault::Word)));
 
 #[test]
 fn every_view_keeps_each_batch_sealed_until_its_release() {

@@ -7,11 +7,11 @@ use std::time::Duration;
 use serde::Serialize;
 
 use crate::count::Tally;
-use crate::engine::{Card, Refusal, Reply, WRONG_FORM};
+use crate::engine::{Card, Refusal, Reply};
 use crate::entry::{Action, Arrival, Author, EntryNo, Place, SeatId, TrackId};
-use crate::format::{Form, Scope, Step, StepKind};
-use crate::talk::{Debt, Order, Outcome, Payload, Saved, Shown, Talk};
-use crate::text::OptionId;
+use crate::format::{Form, Say, Scope, Step, StepKind};
+use crate::talk::{Debt, Order, Outcome, Payload, Saved, Shown, Start, Talk};
+use crate::text::{AnswerError, OptionId};
 
 const PAGE_LIMIT: usize = 6_000;
 const TOKEN_LIMIT: usize = 96;
@@ -65,7 +65,7 @@ macro_rules! views {
 
 views! {
     CliCard(CliCard<'a>), RelayCard(SeatCard<'a>), ReadPage(CliCard<'a>), ReadEntry(ReadEntry<'a>),
-    Receipt(Receipt<'a>), Due(()), DueJson(()), Watch(Duration), Result(()), ResultJson(()),
+    Receipt(Receipt<'a>), RelayReceipt(Reply), Due(()), DueJson(()), Watch(Duration), Result(()), ResultJson(()),
     Why(Option<EntryNo>),
 }
 
@@ -174,6 +174,7 @@ pub fn render(
         Request::RelayCard(seat) => view.relay(seat),
         Request::ReadEntry(read) => view.read(read),
         Request::Receipt(reply) => view.receipt(reply),
+        Request::RelayReceipt(reply) => Ok(view.relay_receipt(reply)),
         Request::Due(()) | Request::DueJson(()) => {
             view.due(matches!(request, Request::DueJson(())))
         }
@@ -609,7 +610,7 @@ impl Block {
     }
 }
 
-fn option_label(plan: &crate::talk::Start, id: EntryNo) -> Result<OptionId, ViewError> {
+fn option_label(plan: &Start, id: EntryNo) -> Result<OptionId, ViewError> {
     plan.options
         .iter()
         .find(|line| line.entry == id)
@@ -940,6 +941,98 @@ impl View<'_> {
     }
 }
 
+fn say_rule(def: &Step, lap: u16) -> Option<&Say> {
+    def.say
+        .iter()
+        .find(|rule| rule.lap.is_none_or(|only| only == lap))
+}
+
+fn numbers(plan: &Start) -> String {
+    list(
+        plan.options
+            .iter()
+            .map(|line| format!("{}=NUMBER", line.label)),
+        " ",
+    )
+}
+
+/// One right first line for the present step.
+struct Example {
+    line: String,
+    range: Option<(i16, i16)>,
+}
+
+impl View<'_> {
+    /// An agent can copy this line, so it has no real number for a score.
+    fn example(&self) -> Option<Example> {
+        let Viewer::Seat(seat) = self.viewer else {
+            return None;
+        };
+        let (place, plan) = self.talk.current(self.track)?;
+        if !plan.eligible.contains(&seat) {
+            return None;
+        }
+        let rule = say_rule(step(self.talk, place.step)?, place.lap)?;
+        let kind = &rule.kind;
+        let (line, range) = match &rule.form {
+            Form::Score { range, .. } => (format!("{kind} {}", numbers(plan)), Some(*range)),
+            Form::Text { to, .. } => {
+                let line = match to.as_deref() {
+                    Some("objection") => {
+                        let debt = plan.debts.iter().find(|debt| debt.seat == seat)?;
+                        format!("{kind} --to {}", debt.objection)
+                    }
+                    Some(_) => format!("{kind} --to {}", plan.options.first()?.label),
+                    None => kind.clone(),
+                };
+                (line, None)
+            }
+            Form::Pick { .. } => return None,
+        };
+        Some(Example { line, range })
+    }
+
+    /// Say what is wrong with an answer, and show one right line if the form is wrong.
+    fn wrong_answer(&self, error: AnswerError, relay: bool) -> String {
+        let mut text = error.to_string();
+        let example = match error {
+            AnswerError::Form(_) | AnswerError::Template => self.example(),
+            _ => None,
+        };
+        if let Some(Example { line, range }) = example {
+            let how = match (relay, range.is_some()) {
+                (true, true) => "Use this first line:",
+                (true, false) => "Use this first line, and write your text on the next line:",
+                (false, true) => "Write this after the act code:",
+                (false, false) => {
+                    "Write this after the act code, and put your text on standard input:"
+                }
+            };
+            text.push('\n');
+            if let Some((low, high)) = range {
+                text.push_str(&format!(
+                    "Each NUMBER is a whole number from {low} to {high}. "
+                ));
+            }
+            text.push_str(&format!("{how}\n{line}"));
+        }
+        text
+    }
+
+    /// The answer to a runner. It repeats no text and no score, because the runner prints it.
+    /// It names no command, no word and no code, because an agent with no command also reads it.
+    fn relay_receipt(&self, reply: Reply) -> Output {
+        let text = match reply {
+            Reply::Saved(id) => format!("Saved as {id}."),
+            Reply::Late(id) => format!("Saved late as {id}. It does not count."),
+            Reply::Refused(Refusal::Answer(error)) => self.wrong_answer(error, true),
+            Reply::Refused(_) => "Not saved. Get a new card.".into(),
+            _ => "No new answer.".into(),
+        };
+        output(reply.exit(), text)
+    }
+}
+
 struct Template {
     head: String,
     body: String,
@@ -947,11 +1040,7 @@ struct Template {
 }
 
 fn template(view: &View<'_>, card: &Card<'_>, def: &Step) -> Result<Template, ViewError> {
-    let rule = def
-        .say
-        .iter()
-        .find(|rule| rule.lap.is_none_or(|lap| lap == card.place.lap))
-        .ok_or(ViewError::Row)?;
+    let rule = say_rule(def, card.place.lap).ok_or(ViewError::Row)?;
     let cite = if rule.because.is_some() {
         " --because ID"
     } else {
@@ -971,19 +1060,10 @@ fn template(view: &View<'_>, card: &Card<'_>, def: &Step) -> Result<Template, Vi
         None => String::new(),
     };
     let (head, body) = match &rule.form {
-        Form::Score { reason, .. } => {
-            let options = list(
-                card.plan
-                    .options
-                    .iter()
-                    .map(|line| format!("{}=NUMBER", line.label)),
-                " ",
-            );
-            (
-                format!("{} {options}{cite}", rule.kind),
-                format!("your reason, at most {reason} characters\n"),
-            )
-        }
+        Form::Score { reason, .. } => (
+            format!("{} {}{cite}", rule.kind, numbers(card.plan)),
+            format!("your reason, at most {reason} characters\n"),
+        ),
         Form::Text { chars, to, .. } => {
             let placeholder = format!("your text, at most {chars} characters\n");
             if to.as_deref() == Some("objection") {
@@ -1279,9 +1359,9 @@ impl View<'_> {
             }
             Reply::Refused(error) => {
                 let (message, next) = match error {
-                    Refusal::Answer(error) => (error.to_string(), next()?),
+                    Refusal::Answer(error) => (self.wrong_answer(error, false), next()?),
                     Refusal::Code => ("Not saved. Invalid act code.".into(), next()?),
-                    Refusal::Form => (WRONG_FORM.into(), next()?),
+                    Refusal::Form => ("Not saved. The form or target is not valid.".into(), next()?),
                     Refusal::NoTalk => ("No such talk.".into(), "hall watch".into()),
                     Refusal::NoSeat => ("No such seat.".into(), format!("hall due {}", self.name())),
                     Refusal::Closed => ("Not saved. This step is closed.".into(), next()?),
