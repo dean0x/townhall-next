@@ -416,16 +416,7 @@ impl Code {
         hasher.update(&p.track.panel.to_le_bytes());
         hasher.update(&p.track.grp.to_le_bytes());
         hasher.update(SLOT.as_bytes());
-        let bytes = hasher.finalize();
-        let mut number = 0u64;
-        for &b in &bytes.as_bytes()[..5] {
-            number = (number << 8) | u64::from(b);
-        }
-        let alphabet = b"0123456789abcdefghjkmnpqrstvwxyz";
-        let tag: String = (0..8)
-            .rev()
-            .map(|i| char::from(alphabet[((number >> (i * 5)) & 31) as usize]))
-            .collect();
+        let tag = crate::integrity::tag(hasher.finalize().as_bytes());
         format!("{head}-{tag}")
     }
 
@@ -652,7 +643,7 @@ impl Tx<'_> {
             ruling: open.ruling,
             stay: open.stay,
             run_limit: f.limit().max(limits),
-            format_sum: *blake3::hash(f.source().as_bytes()).as_bytes(),
+            format_sum: crate::integrity::format_sum(f.source().as_bytes()),
         };
         let place = Place {
             track: MAIN,
@@ -1765,7 +1756,7 @@ fn join(talk: &Talk, ids: &[EntryNo]) -> Vec<Vec<EntryNo>> {
     groups
 }
 
-fn normal_form(text: &str) -> String {
+pub fn normal_form(text: &str) -> String {
     let mut form = text
         .split_whitespace()
         .collect::<Vec<_>>()

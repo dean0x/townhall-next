@@ -571,7 +571,8 @@ pub(crate) fn apply_saved(talk: &mut Talk, entry: Saved) -> Result<(), ApplyErro
                 || !(members.seats.0..=members.seats.1).contains(&count)
                 || !(1..=members.seats.1).contains(&roster.width)
                 || roster.seats.iter().collect::<BTreeSet<_>>().len() != usize::from(count)
-                || roster.format_sum != *blake3::hash(talk.format.source().as_bytes()).as_bytes()
+                || roster.format_sum
+                    != crate::integrity::format_sum(talk.format.source().as_bytes())
             {
                 return Err(ApplyError::Row);
             }

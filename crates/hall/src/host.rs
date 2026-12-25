@@ -260,7 +260,7 @@ impl Home {
     }
 
     fn is_private(&self, metadata: &Metadata, mode: u32) -> bool {
-        metadata.uid() == self.owner && metadata.permissions().mode() & 0o7777 == mode
+        owner_mode(metadata, self.owner, mode)
     }
 
     /// Open or make a private file. The check reads the open file, so nobody can swap it.
@@ -307,6 +307,26 @@ fn metadata(path: &Path) -> Result<Option<Metadata>, Error> {
             _ => Err(at(path)(error)),
         },
     }
+}
+
+pub fn check_store_path(path: &Path, directory: bool) -> Result<bool, Error> {
+    let Some(meta) = metadata(path)? else {
+        return Ok(false);
+    };
+    let (valid, what, mode) = if directory {
+        (meta.is_dir(), "a folder", DIR_MODE)
+    } else {
+        (meta.is_file() && meta.nlink() == 1, "a file", FILE_MODE)
+    };
+    if !valid || !owner_mode(&meta, geteuid().as_raw(), mode) {
+        return Err(not_private(path, what, mode));
+    }
+    check_access_list(path)?;
+    Ok(true)
+}
+
+fn owner_mode(meta: &Metadata, owner: u32, mode: u32) -> bool {
+    meta.uid() == owner && meta.permissions().mode() & 0o7777 == mode
 }
 
 fn last_words(child: &mut Child) -> String {

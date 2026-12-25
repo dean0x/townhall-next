@@ -4,6 +4,7 @@ pub mod count;
 pub mod engine;
 pub mod entry;
 pub mod format;
+pub mod integrity;
 mod pick;
 pub mod talk;
 pub mod text;

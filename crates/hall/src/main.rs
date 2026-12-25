@@ -2,6 +2,8 @@
 
 mod host;
 mod serve;
+mod store;
+mod writer;
 
 use std::io::{self, Write};
 use std::process::ExitCode;
