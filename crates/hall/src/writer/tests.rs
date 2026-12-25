@@ -225,6 +225,222 @@ fn a_bad_act_does_not_stop_valid_acts_in_the_batch() {
     assert!(live == &disk.talk);
 }
 
+fn log_rows(home: &Path) -> i64 {
+    Store::reader(home, owner())
+        .unwrap()
+        .db
+        .query_row("SELECT count(*) FROM entry", [], |row| row.get(0))
+        .unwrap()
+}
+
+fn word_files(home: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    fs::read_dir(home)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "words"))
+        .map(|path| {
+            let content = fs::read(&path).unwrap();
+            (path, content)
+        })
+        .collect()
+}
+
+fn next(id: &TalkId, n: u16) -> Request {
+    target(
+        id,
+        Call::Show {
+            seat: seat(n),
+            door: Door::Cli,
+            ask: Ask::Next {
+                wait: false,
+                relay: false,
+            },
+        },
+    )
+}
+
+fn replay_matches(session: &Session) {
+    let reader = Store::reader(&session.home, owner()).unwrap();
+    for (id, active) in &session.state.open {
+        assert!(
+            active.saved.talk == reader.replay(id).unwrap().unwrap().talk,
+            "{id:?}"
+        );
+    }
+}
+
+#[test]
+fn a_mixed_batch_publishes_only_replayed_writes_after_a_commit_error() {
+    for stage in [CommitStage::BeforeCommit, CommitStage::AfterCommit] {
+        let (_root, home) = home();
+        let mut session = session(home.clone(), clock().0);
+        let ids = [
+            ("road", "Which road?"),
+            ("bridge", "Which bridge?"),
+            ("hill", "Which hill?"),
+        ]
+        .map(|(id, question)| opened(submit(&mut session, opening(id, question))).id);
+        let [a, b, c] = &ids;
+        let before = word_files(&home);
+        let count = log_rows(&home);
+        let act_code = code(&session, a, 1);
+        let jobs = [
+            job(opening("new", "Which street?")),
+            job(say(a, act_code.clone(), "fact\nOne road is clear.")),
+            job(order(b, "order", "Check the east bridge.")),
+            job(stop(c, "stop")),
+            job(next(a, 2)),
+        ];
+        session.hooks.commit = Some(Box::new(move |now| now == stage));
+        let (answers, recovered, _) = session.process(&jobs).unwrap();
+        assert!(recovered);
+        let [open_reply, act_reply, order_reply, stop_reply, next_reply]: [Response; 5] = answers
+            .try_into()
+            .unwrap_or_else(|_| panic!("Wrong answer count."));
+        replay_matches(&session);
+        session.hooks.commit = None;
+
+        if stage == CommitStage::BeforeCommit {
+            for reply in [open_reply, act_reply, order_reply, next_reply] {
+                assert!(matches!(reply, Err(Error::NotSaved)));
+            }
+            assert!(matches!(stop_reply, Err(Error::StopNotSaved)));
+            assert_eq!(log_rows(&home), count);
+            assert_eq!(session.state.open.len(), 3);
+            assert_eq!(word_files(&home), before);
+            assert_eq!(
+                act(submit(
+                    &mut session,
+                    say(a, act_code.clone(), "fact\nOne road is clear.")
+                )),
+                saved(5)
+            );
+        } else {
+            let new = opened(open_reply);
+            assert!(new.words_saved);
+            assert!(matches!(act(act_reply), Reply::Saved(_)));
+            assert!(matches!(act(order_reply), Reply::Ordered { .. }));
+            assert!(matches!(act(stop_reply), Reply::Saved(_)));
+            assert!(matches!(next_reply, Ok(Answered::View(_))));
+            assert!(!session.state.open.contains_key(c));
+            let disk = Store::reader(&home, owner()).unwrap();
+            assert!(disk.replay(c).unwrap().unwrap().ended);
+            assert_eq!(word_files(&home).len(), before.len() + 1);
+            assert!(words_path(&home, &new.id).is_file());
+            assert!(log_rows(&home) > count);
+            let second = code_for_second(&session, a);
+            assert!(matches!(act(submit(&mut session, second)), Reply::Saved(_)));
+        }
+        let count = log_rows(&home);
+        assert_eq!(
+            act(submit(
+                &mut session,
+                say(a, act_code, "fact\nOne road is clear.")
+            )),
+            saved(5)
+        );
+        assert_eq!(log_rows(&home), count);
+    }
+}
+
+#[test]
+fn a_refused_open_does_not_stop_a_valid_open_in_the_same_batch() {
+    let (_root, home) = home();
+    let mut session = session(home.clone(), clock().0);
+    let first = opened(submit(&mut session, opening("old", "Which road?")));
+    let jobs = [
+        job(opening("duplicate", "Which road?")),
+        job(opening("new", "Which bridge?")),
+    ];
+    let (mut answers, recovered, _) = session.process(&jobs).unwrap();
+    assert!(!recovered);
+    let second = opened(answers.pop().unwrap());
+    assert!(matches!(answers.pop(), Some(Err(Error::Duplicate(id))) if id == first.id));
+    assert_eq!(word_files(&home).len(), 2);
+    assert_eq!(log_rows(&home), 8);
+    let request = code_for_second(&session, &second.id);
+    assert_eq!(act(submit(&mut session, request)), saved(5));
+    replay_matches(&session);
+}
+
+#[test]
+fn a_full_database_refuses_the_batch_and_keeps_earlier_acts() {
+    let (_root, home) = home();
+    let mut writer = session(home.clone(), clock().0);
+    let id = opened(submit(&mut writer, opening("old", "Which road?"))).id;
+    let earlier = say(&id, code(&writer, &id, 1), "fact\nThe north road is clear.");
+    assert_eq!(act(submit(&mut writer, earlier)), saved(5));
+    let before = log_rows(&home);
+    let words = word_files(&home);
+    let second = code_for_second(&writer, &id);
+    let Request::Open(mut large) = opening("new", "Which ferry?") else {
+        panic!()
+    };
+    large.options = (0..12)
+        .map(|i| format!("Ferry {i}. {}", "Long route. ".repeat(31)))
+        .collect();
+    let large = Request::Open(large);
+    {
+        let mut store = writer.store.take().unwrap();
+        let pages: i64 = store
+            .db
+            .pragma_query_value(None, "page_count", |r| r.get(0))
+            .unwrap();
+        let capped: i64 = store
+            .db
+            .pragma_update_and_check(None, "max_page_count", pages, |r| r.get(0))
+            .unwrap();
+        assert_eq!(capped, pages);
+        let tx = store.db.transaction().unwrap();
+        let small = writer.prepare(&tx, &writer.state, &second, false).unwrap();
+        append(&tx, &small).unwrap();
+        let oversized = writer.prepare(&tx, &writer.state, &large, false).unwrap();
+        assert!(
+            matches!(append(&tx, &oversized), Err(store::Error::Sql(error))
+            if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull))
+        );
+        drop(tx);
+        writer.store = Some(store);
+    }
+    let jobs = [job(second), job(large), job(stop(&id, "stop"))];
+    let (answers, recovered, _) = writer.process(&jobs).unwrap();
+    assert!(recovered);
+    for (answer, expected) in
+        answers
+            .into_iter()
+            .zip([Error::NotSaved, Error::NotSaved, Error::StopNotSaved])
+    {
+        assert!(matches!(answer, Err(error) if error == expected && error.exit() == 5));
+    }
+    assert_eq!(log_rows(&home), before);
+    assert_eq!(word_files(&home), words);
+    replay_matches(&writer);
+    drop(writer);
+
+    let mut writer = session(home.clone(), clock().0);
+    let old = writer.state.open[&id]
+        .saved
+        .talk
+        .entry(EntryNo::new(5).unwrap())
+        .unwrap();
+    assert_eq!(old.body.as_deref(), Some("The north road is clear."));
+    let request = code_for_second(&writer, &id);
+    assert_eq!(act(submit(&mut writer, request)), saved(6));
+    assert_eq!(log_rows(&home), before + 1);
+    assert!(matches!(
+        act(submit(&mut writer, stop(&id, "stop"))),
+        Reply::Saved(_)
+    ));
+    assert!(
+        Store::reader(&home, owner())
+            .unwrap()
+            .replay(&id)
+            .unwrap()
+            .unwrap()
+            .ended
+    );
+}
+
 #[test]
 fn failed_commit_restores_the_anchor_and_another_write_works() {
     let (_root, home) = home();

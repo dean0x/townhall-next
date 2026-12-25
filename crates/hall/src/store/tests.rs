@@ -140,7 +140,9 @@ fn sample(db: &mut Connection, label: &str, request: &str) -> TalkId {
 fn verify_finds_changed_lost_or_moved_rows_without_touching_other_talks() {
     for sql in [
         "UPDATE entry SET at = at + 1 WHERE talk=?1 AND n=4",
+        "UPDATE entry SET door = 'relay' WHERE talk=?1 AND n=1",
         "UPDATE body SET text = 'Changed.' WHERE talk=?1 AND n=2",
+        "DELETE FROM entry WHERE talk=?1 AND n=3",
         "DELETE FROM entry WHERE talk=?1 AND n=4",
         "UPDATE entry SET n=n+100 WHERE talk=?1 AND n IN(3,4); UPDATE entry SET n=107-n WHERE talk=?1 AND n>=100;",
     ] {
@@ -180,6 +182,84 @@ fn verify_finds_changed_lost_or_moved_rows_without_touching_other_talks() {
             4
         );
     }
+}
+
+#[test]
+fn verify_refuses_a_changed_counted_ballot() {
+    use hall_core::engine::{Reply, Say};
+    use hall_core::text::AnswerInput;
+    let (_root, home) = home();
+    let mut store = Store::open(&home, owner()).unwrap();
+    let bad = sample(&mut store.db, "tbad", "call1");
+    let good = sample(&mut store.db, "tgood", "call2");
+    let Loaded { mut talk, key, .. } = store.replay(&bad).unwrap().unwrap();
+    let tx = store.db.transaction().unwrap();
+    let mut sum = follow(&tx, &bad).unwrap();
+    for answer in [
+        "fact\nThe road is clear.",
+        "pass",
+        "score A=7 B=3",
+        "pass",
+        "score A=8 B=2",
+    ] {
+        for n in 1..=3 {
+            let code = talk
+                .card(MAIN, SeatId::new(n).unwrap(), &key, false)
+                .unwrap()
+                .code
+                .unwrap();
+            let decision = engine::decide(
+                &talk,
+                Input::Say(Say {
+                    code: &code,
+                    answer: AnswerInput::Relay(answer),
+                    door: Door::Relay,
+                }),
+                &Env {
+                    at: 123_456,
+                    since_last: Duration::ZERO,
+                    key: &key,
+                    seed: &[42; 32],
+                },
+            )
+            .unwrap();
+            assert!(matches!(decision.reply, Reply::Saved(_)));
+            for row in decision.drafts {
+                sum = append(&tx, &row, &sum).unwrap();
+                row.apply(&mut talk).unwrap();
+            }
+        }
+    }
+    tx.commit().unwrap();
+    store.verify(None, |_, result| result.unwrap()).unwrap();
+    let (n, bytes): (i64, Vec<u8>) = store
+        .db
+        .query_row(
+            "SELECT n, data FROM entry WHERE talk=?1 AND kind='result' ORDER BY n DESC LIMIT 1",
+            [bad.as_str()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    let mut payload: Data<Payload> = serde_json::from_slice(&bytes).unwrap();
+    let Payload::Result(result) = &mut payload.value else {
+        panic!("No result row.")
+    };
+    let last = result.last.as_mut().unwrap();
+    assert_ne!(last.counted[0].get(), 1);
+    last.counted[0] = EntryNo::new(1).unwrap();
+    let changed = serde_json::to_vec(&payload).unwrap();
+    assert_eq!(
+        store
+            .db
+            .execute(
+                "UPDATE entry SET data=?3 WHERE talk=?1 AND n=?2",
+                params![bad.as_str(), n, changed]
+            )
+            .unwrap(),
+        1
+    );
+    assert!(store.replay(&bad).is_err());
+    assert!(store.replay(&good).unwrap().is_some());
 }
 
 #[test]

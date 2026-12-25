@@ -1101,6 +1101,7 @@ fn pending_answer(work: Work, stop: bool) -> Pending {
         }
         Candidate::Act(Reply::Ordered { entry, .. } | Reply::InForce { entry, .. })
         | Candidate::Open { entry, .. } => Some(*entry),
+        Candidate::View(_) => work.drafts.last().map(|row| row.n),
         _ => None,
     };
     let expected = number
