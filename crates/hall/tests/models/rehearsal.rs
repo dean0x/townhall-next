@@ -12,7 +12,7 @@ use rustix::process::{Pid, Signal, getpgid, kill_process, kill_process_group, te
 
 use crate::evidence::Log;
 use crate::stage::{Permit, Run, Stage, Talk, go_on, hide, private};
-use crate::support::{Process, text};
+use crate::support::{Process, make_dir, text};
 
 const QUESTION: &str =
     "How do we water the office plants in summer: with a weekly list, or by one person?";
@@ -50,6 +50,8 @@ const REPORTS: [&str; 5] = [
     "The hall ended this agent,",
 ];
 const WAITS: &str = "An agent of the earlier runner still works on ";
+/// The folder of the refused answers, in the output folder. They can have words of seats.
+const REFUSED: &str = "refused";
 
 /// The runner under test, in its own group. Its agents have groups of their own.
 struct Runner {
@@ -68,6 +70,7 @@ impl Runner {
             .args(["run", &talk.id])
             .args(MODELS)
             .args(["--width", "4", "--starts", &cap, "--lead", &talk.lead])
+            .env("HALL_TEST_REFUSED", permit.out.join(REFUSED))
             .process_group(0)
             .stdin(Stdio::null())
             .stdout(file.try_clone().unwrap())
@@ -404,6 +407,7 @@ pub fn run(permit: &mut Permit) -> Run<()> {
     }
     // The program counts its own starts up to this cap, over both runners.
     permit.take(permit.cap)?;
+    make_dir(&permit.out.join(REFUSED), 0o700);
     let stage = Stage::new();
     let talk = stage.open(QUESTION, OPTIONS, SEATS, false);
     let mut play = Rehearsal {
@@ -494,6 +498,10 @@ fn show(play: &Rehearsal<'_>, texts: &[String]) -> Run<()> {
         count("The hall refused the answer."),
         count(" failed. "),
         count("An order came before this answer.")
+    );
+    println!(
+        "Files of refused answers in the folder {REFUSED}: {}.",
+        fs::read_dir(play.permit.out.join(REFUSED)).unwrap().count()
     );
     let reported: u64 = REPORTS
         .iter()

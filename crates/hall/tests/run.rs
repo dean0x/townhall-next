@@ -820,9 +820,43 @@ fn a_release_runner_has_no_test_switches() {
     let play = Play::new(3);
     let mut command = play.command(&["--claude", "opus=1"]);
     command.env("HALL_TEST_AGENT_MS", "1");
+    let kept = play.dir.join("kept");
+    support::make_dir(&kept, 0o700);
+    command.env("HALL_TEST_REFUSED", &kept);
+    play.mode("s1.1", "text\nA wrong form.");
     let runner = Runner::new(&mut command, &play.dir);
+    runner.says("s1 claude opus: Try 1 of 3 failed. The hall refused the answer.");
     runner.says("s1 claude opus: Saved as e");
     runner.stop();
+    assert_eq!(fs::read_dir(kept).unwrap().count(), 0);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_test_can_keep_each_refused_answer_in_a_private_file() {
+    const LONG: usize = 128 * 1024 + 1;
+    let play = Play::new(3);
+    let kept = play.dir.join("kept");
+    support::make_dir(&kept, 0o700);
+    play.mode("s1.1", "text\nMarker of a wrong form.");
+    play.mode("s1.2", &format!("text\n{}", "m".repeat(LONG)));
+    let mut command = play.command(&["--claude", "opus=1"]);
+    command.env("HALL_TEST_REFUSED", &kept);
+    let runner = Runner::new(&mut command, &play.dir);
+    runner.says("s1 claude opus: Saved as e");
+    let shown = runner.stop();
+    // No message of this test shows a kept text.
+    assert!(!shown.contains("Marker") && !shown.contains("mmm"));
+    assert_eq!(fs::read_dir(&kept).unwrap().count(), 2);
+    for (name, right) in [
+        ("s1-1.txt", "Marker of a wrong form."),
+        ("s1-2.txt", &"m".repeat(LONG)),
+    ] {
+        let path = kept.join(name);
+        let mode = fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "{name}");
+        assert!(fs::read_to_string(path).unwrap() == right, "{name}");
+    }
 }
 
 #[test]

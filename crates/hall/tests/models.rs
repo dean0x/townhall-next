@@ -395,6 +395,30 @@ fn no_run_goes_above_its_cap() {
     }
 }
 
+/// It needs lsof, and a release keeps no answer.
+#[cfg(all(target_os = "macos", debug_assertions))]
+#[test]
+fn the_rehearsal_counts_the_refused_answers_and_shows_no_text() {
+    let place = Place::new();
+    fs::write(
+        place.path("stub/all"),
+        "text\nMarker of a wrong form for each seat.\n",
+    )
+    .unwrap();
+    let out = place.path("out");
+    let shown = place.run("rehearsal", Some("2"), Some(&out));
+    assert!(shown.status.success());
+    let all = format!(
+        "{}{}",
+        support::text(&shown.stdout),
+        support::text(&shown.stderr)
+    );
+    assert!(!all.contains("Marker"));
+    let line = "Files of refused answers in the folder refused: 2.\n";
+    assert!(all.contains(line), "{all}");
+    assert_eq!(fs::read_dir(out.join("refused")).unwrap().count(), 2);
+}
+
 #[test]
 fn a_start_counts_before_it_happens() {
     let out = tempfile::tempdir().unwrap();

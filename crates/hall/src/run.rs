@@ -154,6 +154,9 @@ struct Seat {
     running: Option<Running>,
     ended: Option<Instant>,
     waits: bool,
+    /// The number of the newest start, for the name of a kept answer.
+    #[cfg(debug_assertions)]
+    start: u64,
 }
 
 #[derive(Deserialize)]
@@ -688,6 +691,10 @@ impl Runner<'_> {
             return Ok(false);
         }
         let seat = &mut self.seats[i];
+        #[cfg(debug_assertions)]
+        {
+            seat.start = self.used;
+        }
         if let Some(reason) = &seat.reason {
             write!(
                 text,
@@ -830,7 +837,13 @@ impl Runner<'_> {
             {
                 self.line(i, OUTDATED);
             }
-            Ok(_) => self.refuse(i, AnswerError::TooLong.to_string()),
+            Ok(_) => {
+                #[cfg(debug_assertions)]
+                if let Ok(answer) = &report.result {
+                    self.keep(i, answer);
+                }
+                self.refuse(i, AnswerError::TooLong.to_string());
+            }
             Err(Failure::Time) => {
                 self.fail(
                     i,
@@ -874,7 +887,11 @@ impl Runner<'_> {
                 let time = report.time.as_secs();
                 self.line(i, &format!("Saved{entry}. {time} s, {}.", used.text()));
             }
-            2 if !old => self.refuse(i, reply.text),
+            2 if !old => {
+                #[cfg(debug_assertions)]
+                self.keep(i, answer);
+                self.refuse(i, reply.text);
+            }
             3 | 6 => {
                 self.seats[i].silent = true;
                 self.line(i, "The step closed before this answer. It does not count.");
@@ -890,6 +907,29 @@ impl Runner<'_> {
         let cause = reason.lines().next().unwrap_or_default();
         self.fail(i, &format!("The hall refused the answer. {cause}"), false);
         self.seats[i].reason = Some(reason);
+    }
+
+    /// Keep a refused answer for a test, in a new private file of the folder that the test gave.
+    /// A release has no such code, because an answer can hold a sealed text or a word.
+    #[cfg(debug_assertions)]
+    fn keep(&mut self, i: usize, answer: &str) {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let Some(dir) = std::env::var_os("HALL_TEST_REFUSED") else {
+            return;
+        };
+        let seat = &self.seats[i];
+        let path = std::path::Path::new(&dir).join(format!("{}-{}.txt", seat.name, seat.start));
+        let kept = File::options()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .and_then(|mut file| file.write_all(answer.as_bytes()));
+        if kept.is_err() {
+            self.line(i, "The hall could not keep the refused answer.");
+        }
     }
 
     fn fail(&mut self, i: usize, reason: &str, program: bool) {
