@@ -579,9 +579,10 @@ fn a_stop_uses_the_lead_word_and_refuses_unsaved_acts() {
         0,
     );
     assert!(message.contains("lead, agent"));
-    assert!(run(&home, &["say", &code, "pass"], 6).contains(talk));
+    let ended = "This talk ended: STOPPED.\nYour seat is finished. Stop here.\n";
+    assert_eq!(run(&home, &["say", &code, "pass"], 6), ended);
     let other = opened["seats"][1]["word"].as_str().unwrap();
-    assert!(run(&home, &["join", other], 6).contains(talk));
+    assert_eq!(run(&home, &["join", other], 6), ended);
     let marked = output(home.command(&["serve", "--stop"]).env("AI_AGENT", ""));
     assert!(answer(&marked, 5).contains("Use a terminal"));
     assert!(run(&home, &["next", "--wait", word], 0).contains(talk));

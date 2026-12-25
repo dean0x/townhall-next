@@ -67,6 +67,7 @@ fn open(peer: &mut Peer, again: bool, id: &str) -> Value {
         .clone()
 }
 
+#[cfg(debug_assertions)]
 fn nothing_yet(word: &str) -> String {
     format!(
         "Nothing yet. The talk goes on, and your seat is not finished.\nRun this again: hall next {word} --wait\nIt waits up to 100 seconds by itself. Repeat it until you get a card or the result. Do not write a loop."

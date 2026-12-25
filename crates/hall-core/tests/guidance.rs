@@ -4,7 +4,7 @@ pub mod support;
 
 use std::time::Duration;
 
-use hall_core::engine::{Control, Input, Open, Reply, Rule, Say};
+use hall_core::engine::{Control, Input, Open, Reply, Rule, Say, Stop};
 use hall_core::entry::{Door, TalkId};
 use hall_core::talk::{MAIN, Outcome, Talk};
 use hall_core::text::{AnswerInput, OptionId};
@@ -205,4 +205,69 @@ fn a_saved_cli_answer_says_to_stop_or_wait_as_requested_at_open() {
         assert_eq!(out.exit, 0);
         assert_eq!(out.text.lines().last(), Some(expected));
     }
+}
+
+fn result_after(ballot: &str) -> String {
+    let mut play = Play::open(3, true, 1);
+    reach_first(&mut play);
+    for _ in 0..2 {
+        for n in 1..=3 {
+            play.cast(n, ballot);
+        }
+        play.pass_due();
+    }
+    let result = render(&play.talk, MAIN, Viewer::Person, Request::Result(())).unwrap();
+    assert_eq!(result.exit, 0);
+    result.text
+}
+
+#[test]
+fn the_printed_ruling_command_names_the_winner() {
+    let text = result_after("score A=3 B=8\nSouth is dry.");
+    assert!(text.ends_with("\nRun hall rule t9m1-o0 B.\n"), "{text}");
+    assert!(!text.contains("LETTER"));
+}
+
+#[test]
+fn the_printed_ruling_command_names_no_option_in_a_tie() {
+    let text = result_after("score A=6 B=6\nBoth are dry.");
+    let end =
+        "\nEqual at the top: A, B. Choose one of them for LETTER.\nRun hall rule t9m1-o0 LETTER.\n";
+    assert!(text.ends_with(end), "{text}");
+}
+
+#[test]
+fn a_seat_of_an_ended_talk_gets_no_more_command() {
+    let mut play = Play::open(3, true, 1);
+    reach_first(&mut play);
+    let code = play.code(1);
+    assert_eq!(
+        play.send(Input::Stop(Stop {
+            id: rid("stop"),
+            track: MAIN,
+            actor: Control::Terminal,
+            reason: None,
+        }))
+        .exit(),
+        0
+    );
+    let end = "This talk ended: STOPPED.\nYour seat is finished. Stop here.\n";
+    for wait in [false, true] {
+        let text = card(&play, wait).text;
+        assert!(text.ends_with(end), "{text}");
+        assert!(!text.contains("hall "), "{text}");
+    }
+    let reply = play.say(&code, BALLOT);
+    let receipt = |word| {
+        let request = Request::Receipt(Receipt {
+            reply,
+            word,
+            submitted_pass: false,
+        });
+        render(&play.talk, MAIN, Viewer::Seat(seat(1)), request)
+            .unwrap()
+            .text
+    };
+    assert_eq!(receipt(Some("card-word")), end);
+    assert!(receipt(None).ends_with("Run hall result t9m1.\n"));
 }

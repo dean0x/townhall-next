@@ -1110,6 +1110,14 @@ fn template(view: &View<'_>, card: &Card<'_>, def: &Step) -> Result<Template, Vi
     Ok(Template { head, body, hint })
 }
 
+/// The last line for a seat. It names no command, because a seat may have no right to run one.
+fn seat_ended(outcome: Outcome) -> String {
+    format!(
+        "This talk ended: {}.\nYour seat is finished. Stop here.\n",
+        outcome.name()
+    )
+}
+
 fn brief(def: &Step, lap: u16) -> Result<String, ViewError> {
     let source = def.brief.for_lap(lap).ok_or(ViewError::Row)?;
     if def.name == "last"
@@ -1127,11 +1135,7 @@ fn brief(def: &Step, lap: u16) -> Result<String, ViewError> {
 impl View<'_> {
     fn inactive(&self, next: &str) -> String {
         if let Some(outcome) = self.ended() {
-            format!(
-                "This talk ended: {}. Run hall result {}.\n",
-                outcome.name(),
-                self.name()
-            )
+            seat_ended(outcome)
         } else {
             format!("No answer is due. Run {next}.\n")
         }
@@ -1388,6 +1392,9 @@ impl View<'_> {
                 writeln!(text, "RUN\n{}", self.next(Some(word), false)?)?;
                 text
             }
+            Reply::Refused(Refusal::Ended(outcome)) if request.word.is_some() => {
+                seat_ended(outcome)
+            }
             Reply::Refused(error) => {
                 let (message, next) = match error {
                     Refusal::Answer(error) => (self.wrong_answer(error, false), next()?),
@@ -1619,12 +1626,9 @@ impl View<'_> {
         let ruling = saved
             .ruling
             .filter(|(id, _)| self.entry(*id).is_some() && self.in_force(*id));
+        let top = last.map_or(&[][..], |tally| &tally.top);
         let next = if saved.outcome.is_none() {
-            let choice = self
-                .talk
-                .current(self.track)
-                .and_then(|(_, plan)| plan.options.first())
-                .map_or_else(|| "none".into(), |line| line.label.to_string());
+            let choice = winner(top).map_or_else(|| "LETTER".into(), |o| o.to_string());
             format!("hall rule {}-o{} {choice}", self.name(), self.run()?)
         } else {
             self.reopen_command()
@@ -1647,7 +1651,7 @@ impl View<'_> {
             if let Some(body) = &against_text {
                 writeln!(text, "{body}")?;
             }
-        } else if last.is_some_and(|tally| tally.top.len() == 1) {
+        } else if winner(top).is_some() {
             writeln!(text, "No last ballot prefers another option.")?;
         }
         let ruling_reason = ruling
@@ -1662,9 +1666,7 @@ impl View<'_> {
             if let Some(body) = &ruling_reason {
                 writeln!(text, "{body}")?;
             }
-            if let Some(tally) = last
-                && (tally.top.len() != 1 || choice != tally.top.first().copied())
-            {
+            if last.is_some() && (winner(top).is_none() || choice != winner(top)) {
                 writeln!(text, "The ruling differs from the count.")?;
             }
         }
@@ -1677,9 +1679,17 @@ impl View<'_> {
         };
         writeln!(
             text,
-            "Open objections: {objections}.\nFacts the hall showed to no member of the group: {}.\nRun {next}.",
+            "Open objections: {objections}.\nFacts the hall showed to no member of the group: {}.",
             saved.facts_not_shown
         )?;
+        if saved.outcome.is_none() && top.len() > 1 {
+            writeln!(
+                text,
+                "Equal at the top: {}. Choose one of them for LETTER.",
+                list(top, ", ")
+            )?;
+        }
+        writeln!(text, "Run {next}.")?;
         let mut out = output(0, text);
         if json {
             out.data = Some(Data::Result(Box::new(ResultData {
@@ -1729,6 +1739,14 @@ fn no_answer_lines(rounds: &[NoAnswer]) -> String {
             line
         })
         .collect()
+}
+
+/// The one option with the most points. A tie has none.
+fn winner(top: &[OptionId]) -> Option<OptionId> {
+    match top {
+        [one] => Some(*one),
+        _ => None,
+    }
 }
 
 fn print_tally(text: &mut String, title: &str, tally: Option<&Tally>) -> fmt::Result {
