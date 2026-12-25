@@ -2095,7 +2095,7 @@ mod waits {
     }
 
     #[test]
-    fn the_stop_hello_works_at_the_reserve() {
+    fn the_reserve_serves_controls_and_closes_after_busy() {
         let home = Home::new();
         let (_, mut process) = Probe::start(&home, "reserve_one");
         // The start check can hold the only normal slot until the process sees it close.
@@ -2106,8 +2106,41 @@ mod waits {
             normal = open.then_some(peer);
             open
         }));
+        let mut normal = normal.unwrap_or_else(|| panic!("No normal place."));
+        let data = open(&mut normal, false, "reserve-open");
+        let talk = talk_value(&data);
         let mut reserved = Peer::new(&home);
-        assert_eq!(reserved.call("agent", json!({"op":"serve"}))["exit"], 5);
+        let order = reserved.call(
+            "terminal",
+            json!({"op":"order","talk":talk,"id":"reserve-order","text":"Use the quiet room."}),
+        );
+        assert_eq!(order["exit"], 0, "{order}");
+        let run = reserved.call("terminal", json!({"op":"run","talk":talk}));
+        assert_eq!(run["exit"], 2, "{run}");
+        assert_eq!(
+            run["text"],
+            format!("Run is not yet possible in this version. Run hall due {talk}.")
+        );
+        let stop = reserved.call(
+            "terminal",
+            json!({"op":"stop","talk":talk,"id":"reserve-stop"}),
+        );
+        assert_eq!(stop["exit"], 0, "{stop}");
+        let busy = reserved.call("agent", json!({"op":"serve"}));
+        assert_eq!(busy["exit"], 5, "{busy}");
+        assert_eq!(
+            busy["text"],
+            "The hall is busy. Run the same command again."
+        );
+        assert!(
+            reserved
+                .0
+                .fill_buf()
+                .unwrap_or_else(|error| panic!("{error}"))
+                .is_empty(),
+            "Expected the connection to close after the busy answer."
+        );
+
         let mut stop = Peer::raw(&home);
         assert_eq!(stop.receive()["protocol"], 1);
         stop.send(json!({"protocol":73,"stop":{"door":"terminal"}}));
@@ -2341,15 +2374,45 @@ mod waits {
         let a = seat(&data, 0);
         save(&mut peer, a, "pass", "");
         let mut first = park(&home, &probe, a);
-        let second = park(&home, &probe, a);
+        let mut second = park(&home, &probe, a);
         assert_eq!(
             first.receive()["text"],
             "A newer wait took this seat. You can stop here."
         );
         probe.event("left");
-        drop(second);
+        let talk = talk_value(&data);
+        let order = peer.call(
+            "terminal",
+            json!({"op":"order","talk":talk,"id":"wait-order","text":"Use the quiet room."}),
+        );
+        assert_eq!(order["exit"], 0, "{order}");
+        let card = second.receive();
+        assert_eq!(card["exit"], 0, "{card}");
+        assert!(
+            card["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("ORDER 1")),
+            "{card}"
+        );
         probe.event("left");
-        peer.ok(json!({"op":"due","talk":talk_value(&data)}));
+        let third = park(&home, &probe, a);
+        drop(third);
+        probe.event("left");
+        peer.ok(json!({"op":"due","talk":talk}));
+    }
+
+    #[test]
+    fn an_idle_peer_closes_after_the_hello() {
+        let home = Home::new();
+        let (_, _process) = Probe::start(&home, "short_idle");
+        let mut peer = Peer::new(&home);
+        assert!(
+            peer.0
+                .fill_buf()
+                .unwrap_or_else(|error| panic!("{error}"))
+                .is_empty(),
+            "Expected the idle connection to close."
+        );
     }
 
     #[test]

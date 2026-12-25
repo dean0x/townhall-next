@@ -16,7 +16,7 @@ use crate::wire::{self, Command, Greeting, Hello, Lines, Request, Response};
 
 const RETRY: Duration = Duration::from_secs(10);
 const FIRST: Duration = Duration::from_secs(15);
-const WAIT: Duration = Duration::from_secs(110);
+pub(super) const WAIT: Duration = Duration::from_secs(110);
 const MAX_TRIES: usize = 64;
 const MAX_FRAMES: usize = 100_000;
 
@@ -162,8 +162,7 @@ impl Attempt<'_> {
                 _ => None,
             });
         }
-        let long = matches!(self.command, Command::Next { wait: true, .. });
-        let mut deadline = Some(remaining(if long { WAIT } else { FIRST }, retry_end));
+        let mut deadline = Some(remaining(reply_timeout(self.command), retry_end));
         for _ in 0..MAX_FRAMES {
             let line = match deadline {
                 Some(time) => match timeout(time, lines.read::<Response>()).await {
@@ -251,6 +250,14 @@ impl Retry {
         let delay = self.next.min(left);
         self.next = (self.next * 2).min(Duration::from_secs(1));
         Some(delay)
+    }
+}
+
+fn reply_timeout(command: &Command) -> Duration {
+    if matches!(command, Command::Next { wait: true, .. }) {
+        WAIT
+    } else {
+        FIRST
     }
 }
 

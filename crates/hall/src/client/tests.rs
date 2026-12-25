@@ -23,6 +23,18 @@ fn home() -> (tempfile::TempDir, Home) {
 }
 
 #[test]
+fn only_a_long_wait_has_a_longer_reply_limit() {
+    for (wait, seconds) in [(false, 15), (true, 110)] {
+        let command = Command::Next {
+            word: String::new(),
+            wait,
+        };
+        assert_eq!(reply_timeout(&command), Duration::from_secs(seconds));
+    }
+    assert_eq!(reply_timeout(&Command::Serve {}), Duration::from_secs(15));
+}
+
+#[test]
 fn a_repeat_open_keeps_a_private_id_and_refuses_a_partial_file() {
     let (dir, home) = home();
     let args = b"open one question";

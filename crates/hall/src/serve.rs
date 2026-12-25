@@ -33,6 +33,7 @@ const FILES: u64 = 8192;
 const FIRST_LINE: Duration = Duration::from_secs(3);
 const IDLE: Duration = Duration::from_secs(15);
 const NEXT_WAIT: Duration = Duration::from_secs(100);
+const _: () = assert!(NEXT_WAIT.as_nanos() < crate::client::WAIT.as_nanos());
 const ACCEPT_PAUSE: Duration = Duration::from_millis(10);
 const DRAIN: Duration = Duration::from_secs(8);
 const MAX_REQUESTS: usize = 65_536;
@@ -258,6 +259,9 @@ async fn connection(socket: UnixStream, server: &Server, reserved: bool) {
         }
         _ => return,
     }
+    let idle = IDLE;
+    #[cfg(debug_assertions)]
+    let idle = probe::short_time("short_idle", idle);
     let mut wrong = 0;
     for _ in 0..MAX_REQUESTS {
         if *life.borrow_and_update() != Life::Running {
@@ -266,7 +270,7 @@ async fn connection(socket: UnixStream, server: &Server, reserved: bool) {
         let request = tokio::select! {
             biased;
             _ = life.changed() => return,
-            line = timeout(IDLE, reader.read::<Request>()) => match line {
+            line = timeout(idle, reader.read::<Request>()) => match line {
                 Ok(Ok(Some(request))) => request,
                 Ok(Err(error)) => {
                     if !refuse_frame(&mut out, &error).await || !matches!(error, wire::Error::Frame) { return; }
@@ -282,10 +286,8 @@ async fn connection(socket: UnixStream, server: &Server, reserved: bool) {
             continue;
         }
         if reserved && !request.call.priority() {
-            if !send(&mut out, &Refused::from(writer::Error::Busy).response()).await {
-                return;
-            }
-            continue;
+            send(&mut out, &Refused::from(writer::Error::Busy).response()).await;
+            return;
         }
         let result = match request.call {
             Command::Next { word, wait: true } => {
@@ -394,7 +396,7 @@ async fn next(server: &Server, word: &str, source: Source) -> Result<Response, R
     };
     let delay = NEXT_WAIT;
     #[cfg(debug_assertions)]
-    let delay = probe::wait_time(delay);
+    let delay = probe::short_time("short_wait", delay);
 
     let answer = tokio::select! {
         biased;
@@ -544,6 +546,43 @@ fn peer_slots() -> Arc<Semaphore> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::io::AsyncReadExt;
+
+    #[tokio::test]
+    async fn a_peer_of_a_different_user_gets_no_greeting() {
+        let dir = tempfile::tempdir().unwrap_or_else(|error| panic!("{error}"));
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+            .unwrap_or_else(|error| panic!("{error}"));
+        let owner = rustix::process::geteuid().as_raw();
+        let (writer, join) = writer::start(
+            dir.path().to_path_buf(),
+            owner,
+            Clock::default(),
+            writer::free_space,
+            writer::Hooks::default(),
+        )
+        .unwrap_or_else(|error| panic!("{error}"));
+        let dispatch = Dispatch::new(writer.clone(), dir.path().to_path_buf(), owner);
+        let server = Server::new(dispatch, owner ^ 1);
+        let (socket, mut peer) = UnixStream::pair().unwrap_or_else(|error| panic!("{error}"));
+        let mut byte = [0];
+        let answer = timeout(Duration::from_secs(5), async {
+            let (answer, ()) =
+                tokio::join!(peer.read(&mut byte), connection(socket, &server, false));
+            answer
+        })
+        .await;
+        writer.shutdown();
+        assert!(join.join().is_ok_and(|result| result.is_ok()));
+        assert!(matches!(answer, Ok(Ok(0))), "{answer:?}");
+    }
+
+    #[test]
+    fn the_idle_and_wait_limits() {
+        assert_eq!(IDLE, Duration::from_secs(15));
+        assert_eq!(NEXT_WAIT, Duration::from_secs(100));
+    }
 
     #[test]
     fn the_last_thirty_two_places_are_reserved() {

@@ -23,7 +23,9 @@ pub fn configure(home: &Home) -> Result<Hooks, Error> {
         return Ok(Hooks::default());
     };
     let stage = match hold.as_str() {
-        "" | "short_wait" | "reserve_one" | "file_table" => return Ok(Hooks::default()),
+        "" | "short_idle" | "short_wait" | "reserve_one" | "file_table" => {
+            return Ok(Hooks::default());
+        }
         "before_replay" => {
             let gate = gate(home, &sink).map_err(|_| fail())?;
             if !hold_at(&gate, &hold) {
@@ -70,10 +72,8 @@ pub fn event(name: &str) {
     }
 }
 
-pub fn wait_time(limit: Duration) -> Duration {
-    if SINK.get().is_some()
-        && std::env::var("HALL_TEST_HOLD").is_ok_and(|value| value == "short_wait")
-    {
+pub fn short_time(mode: &str, limit: Duration) -> Duration {
+    if enabled(mode) {
         return limit.min(Duration::from_millis(50));
     }
     limit

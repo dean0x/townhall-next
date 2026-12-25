@@ -1779,7 +1779,12 @@ fn ordinary_requests_leave_thirty_two_queue_places_for_controls() {
         Err(Error::Busy)
     ));
     let id = TalkId::parse("troad").unwrap();
-    for _ in 0..32 {
+    for _ in 0..16 {
+        assert!(
+            writer
+                .try_submit(order(&id, "order", "Use the quiet room."))
+                .is_ok()
+        );
         assert!(writer.try_submit(stop(&id, "stop")).is_ok());
     }
     assert!(matches!(
