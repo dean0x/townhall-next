@@ -468,7 +468,9 @@ impl Runner<'_> {
             Response::text(5, "The hall could not watch for a stop. No agent started.")
         })?;
         self.show_plan();
-        self.check_codex()?;
+        if !self.check_codex()? {
+            return Err(self.at_cap());
+        }
         self.join()?;
         for _ in 0..ROUNDS {
             self.go_on()?;
@@ -812,7 +814,12 @@ If too few other seats answered, hall silent ends the talk."
         let Some(lock) = self.lock(i, Some(text))? else {
             return Ok(true);
         };
-        // The card comes after the lock, so it shows what an earlier agent of the seat did.
+        let program = self.models[self.seats[i].model].tool.program;
+        if program == Program::Codex && !self.check_codex()? {
+            return Ok(false);
+        }
+        // The card comes after the lock, so it shows what an earlier agent of the seat did. It also
+        // comes after the check, because that can take minutes of the step.
         let word = self.seats[i].word.clone();
         let reply = self.reach(|| Command::Next {
             word: word.clone(),

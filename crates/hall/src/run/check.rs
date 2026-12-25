@@ -2,6 +2,7 @@
 
 use std::io::{ErrorKind, Write};
 use std::net::{Ipv4Addr, TcpListener};
+use std::path::Path;
 use std::time::Duration;
 
 use super::files::Work;
@@ -16,47 +17,68 @@ const VERSION_TIME: Duration = Duration::from_secs(20);
 const ITEMS: [&str; 4] = ["web", "app", "agent", "network"];
 
 impl Runner<'_> {
-    /// Let no agent start with a Codex that did not show its limits.
-    pub(super) fn check_codex(&mut self) -> Step<()> {
+    /// Let no agent start with a Codex that did not show its limits. A user can install another
+    /// version while the runner works, so each start of a Codex seat calls this first. Return false
+    /// if the cap stopped the test start.
+    pub(super) fn check_codex(&mut self) -> Step<bool> {
         let Some(model) = self
             .models
             .iter()
             .position(|model| model.tool.program == Program::Codex)
         else {
-            return Ok(());
+            return Ok(true);
         };
-        let Some(version) = self.codex_version(model)? else {
+        // A version manager can select the program by the folder, so ask in the folder of the seats.
+        let folder = self.work.path.clone();
+        let Some(version) = self.codex_version(model, &folder)? else {
             return Err(refused("This Codex"));
         };
-        if PASSED.contains(&version.as_str()) {
-            return Ok(());
+        if self.is_checked(&version)? {
+            return Ok(true);
         }
-        let saved = self.home.read(FILE, FILE_CAP).map_err(offline)?;
-        if saved.is_some_and(|saved| saved.lines().any(|line| line == version)) {
-            return Ok(());
+        let empty = Work::empty(self.home).map_err(offline)?;
+        let Some(tested) = self.codex_version(model, &empty.path)? else {
+            return Err(refused("This Codex"));
+        };
+        if tested != version {
+            return Err(Response::text(
+                1,
+                format!(
+                    "Codex {version} starts in the folder of the agents, but Codex {tested} starts in an empty folder. So the hall can not check Codex {version}. Run the same command with --no-codex."
+                ),
+            ));
+        }
+        if !self.count_start()? {
+            return Ok(false);
         }
         (self.show)(&format!(
             "Codex {version} is new to the hall. One test start checks its limits first."
         ));
-        if !self.count_start()? {
-            return Err(self.at_cap());
-        }
-        if !self.passes(model)? {
+        if !self.passes(model, &empty)? {
             return Err(refused(&format!("Codex {version}")));
         }
         let mut file = self.home.file(FILE).map_err(offline)?;
         file.write_all(format!("{version}\n").as_bytes())
             .and_then(|()| file.sync_all())
-            .map_err(|_| Response::text(5, "The hall could not save the Codex version."))
+            .map_err(|_| Response::text(5, "The hall could not save the Codex version."))?;
+        Ok(true)
     }
 
-    fn codex_version(&mut self, model: usize) -> Step<Option<String>> {
-        let work = Work::empty(self.home).map_err(offline)?;
+    fn is_checked(&self, version: &str) -> Step<bool> {
+        if PASSED.contains(&version) {
+            return Ok(true);
+        }
+        let saved = self.home.read(FILE, FILE_CAP).map_err(offline)?;
+        Ok(saved.is_some_and(|saved| saved.lines().any(|line| line == version)))
+    }
+
+    /// Ask for the version in one folder. This starts no model, so it does not count for the cap.
+    fn codex_version(&mut self, model: usize, folder: &Path) -> Step<Option<String>> {
         let tool = self.models[model].tool.clone();
         let launch = Launch {
             tool: &tool,
             args: vec!["--version".into()],
-            dir: &work.path,
+            dir: folder,
             card: String::new(),
             time: VERSION_TIME,
             form: Form::Text,
@@ -75,11 +97,10 @@ impl Runner<'_> {
     }
 
     /// Start one agent with a fixed card. It must find no tool, and reach no network.
-    fn passes(&mut self, model: usize) -> Step<bool> {
+    fn passes(&mut self, model: usize, work: &Work) -> Step<bool> {
         let Ok((listener, port)) = listen() else {
             return Err(Response::text(5, "The hall could not check Codex."));
         };
-        let work = Work::empty(self.home).map_err(offline)?;
         let Model { tool, name } = &self.models[model];
         let (tool, args) = (tool.clone(), Program::Codex.args(name, &work.path, false));
         let launch = Launch {

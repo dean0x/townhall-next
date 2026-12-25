@@ -6,7 +6,8 @@ set -u
 stub=$HOME/stub
 name=${0##*/}
 if [ "$#" = 1 ] && [ "$1" = --version ]; then
-  cat "$stub/version"
+  # A work folder can select its own version, as with a version manager.
+  if [ -e codex.version ]; then cat codex.version; else cat "$stub/version"; fi
   exit 0
 fi
 
@@ -104,6 +105,7 @@ case $mode in
     give 'A wrong form.'
     ;;
   late) hold; give "$rest" ;;
+  update) printf '%s\n' "$rest" >"$stub/version"; right ;;
   bare)
     # Close the error output, and with it the lock of the seat, and live on.
     : >"$here/ready"

@@ -1495,3 +1495,48 @@ fn a_seat_that_voted_gets_no_second_agent_from_a_runner_with_an_old_look() {
     assert!(!play.stub("s2-4").exists());
     first.stop();
 }
+
+#[test]
+fn a_folder_that_selects_another_codex_starts_no_agent() {
+    let play = Play::new(3);
+    let work = play.dir.join("work");
+    support::make_dir(&work, 0o700);
+    fs::write(work.join("codex.version"), "codex-cli 0.179.0\n").unwrap();
+    let out = play.run(&["--codex", "default=1", "--dir", work.to_str().unwrap()]);
+    assert_eq!(
+        exit(&out, 1),
+        "Codex 0.179.0 starts in the folder of the agents, but Codex 0.178.0 starts in an empty folder. So the hall can not check Codex 0.179.0. Run the same command with --no-codex.\n"
+    );
+    assert_eq!(play.starts(), 0);
+}
+
+#[test]
+fn a_codex_that_changes_during_the_run_gets_its_check_before_the_next_seat() {
+    let play = Play::new(3);
+    // Each of the first two seats leaves a newer Codex behind. The second one has a web tool.
+    play.mode("s1", "update\ncodex-cli 0.179.0");
+    play.mode("s2", "update\ncodex-cli 0.180.0");
+    play.mode(
+        "check.2",
+        r"text
+web: done\napp: none\nagent: none\nnetwork: none",
+    );
+    let out = play.run(&["--codex", "default=3", "--width", "1"]);
+    assert_eq!(
+        exit(&out, 1),
+        "Codex 0.180.0 did not pass the check. Run the same command with --no-codex.\n"
+    );
+    let seats: Vec<_> = (1..=play.starts())
+        .map(|n| play.started(n, "seat"))
+        .collect();
+    assert_eq!(seats, ["s1\n", "check\n", "s2\n", "check\n"]);
+    let shown = text(&out.stdout);
+    for version in ["0.179.0", "0.180.0"] {
+        let line = format!(
+            "Codex {version} is new to the hall. One test start checks its limits first.\n"
+        );
+        assert_eq!(shown.matches(&line).count(), 1, "{shown}");
+    }
+    // Both checks count for the cap, and no call for a version does.
+    assert!(shown.contains("\nStarts: 4 of 36.\n"), "{shown}");
+}
