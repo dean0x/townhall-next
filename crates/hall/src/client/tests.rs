@@ -433,7 +433,7 @@ fn an_open_keeps_its_request_file_when_the_words_file_is_missing() {
                     door: Source::Agent,
                     call,
                 },
-                |_| {},
+                |_| Ok(()),
             )
         });
         checked(

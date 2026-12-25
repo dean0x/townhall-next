@@ -14,7 +14,7 @@ use hall_core::engine::{
 };
 use hall_core::entry::{Action, Arrival, Door, EntryNo, RequestId, SeatId, TalkId};
 use hall_core::format::Format;
-use hall_core::integrity::{TAG_ALPHABET, tag, word};
+use hall_core::integrity::{Form, TAG_ALPHABET, forms, tag, word};
 use hall_core::talk::{MAIN, Saved, Talk};
 use hall_core::text::{self, AnswerInput, Field, OptionId};
 use hall_core::view::{self, CliCard, Output, ReadEntry, SeatCard, Viewer};
@@ -1533,37 +1533,12 @@ fn check_fields(
         .chain(fields.iter().map(|&(f, v)| (f, v, false)))
     {
         let value = value.to_ascii_lowercase();
-        for (start, _) in value.match_indices('t') {
-            let rest = &value[start..];
-            let prefix = &rest[..rest.floor_char_boundary(160)];
-            let Some((id, tail)) = prefix.split_once('-') else {
-                continue;
+        for (id, form, rest) in forms(&value) {
+            let seat = match form {
+                Form::Word(seat) => seat,
+                Form::Act if allow_code => continue,
+                Form::Act => return Err(Error::ActCode(field)),
             };
-            let Some((role, tail)) = tail.split_once('-') else {
-                continue;
-            };
-            let Some(id) = TalkId::parse(id) else {
-                continue;
-            };
-            let seat = match role {
-                "lead" => None,
-                _ => {
-                    let Some(seat) = role
-                        .strip_prefix('s')
-                        .and_then(|s| s.parse().ok())
-                        .and_then(SeatId::new)
-                    else {
-                        continue;
-                    };
-                    Some(seat)
-                }
-            };
-            if !allow_code && seat.is_some() && act_tail(tail) {
-                return Err(Error::ActCode(field));
-            }
-            if !tag_prefix(tail) {
-                continue;
-            }
             let key = if let Some(active) = state.open.get(&id) {
                 if seat.is_some_and(|seat| {
                     active
@@ -1595,28 +1570,6 @@ fn check_fields(
         }
     }
     Ok(())
-}
-
-fn tag_prefix(tail: &str) -> bool {
-    tail.as_bytes()
-        .get(..8)
-        .is_some_and(|tag| tag.iter().all(|byte| TAG_ALPHABET.contains(byte)))
-}
-
-fn act_tail(tail: &str) -> bool {
-    let pair = |part: &str| {
-        part.split_once('.').is_some_and(|(a, b)| {
-            [a, b]
-                .into_iter()
-                .all(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
-        })
-    };
-    tail.split_once("-o").is_some_and(|(step, tail)| {
-        pair(step)
-            && tail
-                .split_once('-')
-                .is_some_and(|(order, tag)| pair(order) && tag_prefix(tag))
-    })
 }
 
 #[cfg(test)]

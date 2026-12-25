@@ -6,6 +6,7 @@ use std::io::{self, IsTerminal, Read, Write};
 use std::process::ExitCode;
 
 use hall_core::entry::{EntryNo, TalkId};
+use hall_core::integrity::forms;
 use hall_core::text::{self, Field, OptionId};
 
 use crate::host::{Error, Home};
@@ -287,50 +288,14 @@ fn parse(
 
 // A name is useful in a diagnostic, but a whole argument can contain text.
 fn label(word: &str) -> String {
-    if holds_hall_word(word) || text::check_secrets([(Field::AnswerHead, word)]).is_err() {
+    let has_word = forms(&word.to_ascii_lowercase()).next().is_some();
+    if has_word || text::check_secrets([(Field::AnswerHead, word)]).is_err() {
         return String::new();
     }
     const MAX: usize = 32;
     let short: String = word.chars().take(MAX).collect();
     let suffix = if short.len() < word.len() { "..." } else { "" };
     format!(" '{}{suffix}'", text::escape(&short))
-}
-
-fn holds_hall_word(value: &str) -> bool {
-    let value = value.to_ascii_lowercase();
-    let tag = |part: &str| {
-        part.as_bytes().get(..8).is_some_and(|head| {
-            head.iter()
-                .all(|byte| hall_core::integrity::TAG_ALPHABET.contains(byte))
-        })
-    };
-    let pair = |part: &str| {
-        part.split_once('.')
-            .is_some_and(|(a, b)| digits::<u32>(a).is_some() && digits::<u32>(b).is_some())
-    };
-    value.match_indices('t').any(|(start, _)| {
-        let tail = &value[start..];
-        let mut parts = tail[..tail.floor_char_boundary(160)].splitn(5, '-');
-        let (Some(id), Some(role), Some(third)) = (parts.next(), parts.next(), parts.next()) else {
-            return false;
-        };
-        if TalkId::parse(id).is_none() {
-            return false;
-        }
-        if role == "lead" {
-            return tag(third);
-        }
-        role.strip_prefix('s')
-            .and_then(digits::<u16>)
-            .is_some_and(|seat| seat != 0)
-            && (tag(third)
-                || pair(third)
-                    && parts
-                        .next()
-                        .and_then(|order| order.strip_prefix('o'))
-                        .is_some_and(pair)
-                    && parts.next().is_some_and(tag))
-    })
 }
 
 #[derive(Default)]

@@ -69,3 +69,48 @@ pub fn word(id: &TalkId, seat: Option<SeatId>, key: &[u8; 32]) -> String {
     add(&mut hash, name.as_bytes());
     format!("{}-{name}-{}", id.as_str(), tag(hash.finalize().as_bytes()))
 }
+
+/// The form of a word or of an act code. The form alone does not prove that it is real.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Form {
+    Word(Option<SeatId>),
+    Act,
+}
+
+/// Find each form in a text of small letters, with the text that starts at it.
+pub fn forms(text: &str) -> impl Iterator<Item = (TalkId, Form, &str)> {
+    text.match_indices('t').filter_map(|(start, _)| {
+        let rest = &text[start..];
+        let mut parts = rest[..rest.floor_char_boundary(160)].splitn(5, '-');
+        let id = TalkId::parse(parts.next()?)?;
+        let role = parts.next()?;
+        let seat = if role == "lead" {
+            None
+        } else {
+            Some(SeatId::new(role.strip_prefix('s')?.parse().ok()?)?)
+        };
+        let part = parts.next()?;
+        if starts_with_tag(part) {
+            return Some((id, Form::Word(seat), rest));
+        }
+        (seat.is_some()
+            && is_pair(part)
+            && parts.next()?.strip_prefix('o').is_some_and(is_pair)
+            && starts_with_tag(parts.next()?))
+        .then_some((id, Form::Act, rest))
+    })
+}
+
+fn starts_with_tag(part: &str) -> bool {
+    part.as_bytes()
+        .get(..8)
+        .is_some_and(|tag| tag.iter().all(|byte| TAG_ALPHABET.contains(byte)))
+}
+
+fn is_pair(part: &str) -> bool {
+    part.split_once('.').is_some_and(|(a, b)| {
+        [a, b]
+            .into_iter()
+            .all(|n| !n.is_empty() && n.bytes().all(|byte| byte.is_ascii_digit()))
+    })
+}
