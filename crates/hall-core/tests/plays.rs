@@ -5,13 +5,13 @@ mod support;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
-use hall_core::engine::{Control, Input, Planned, Refusal, Reply, Rule, Say};
+use hall_core::engine::{Control, Input, Open, Planned, Refusal, Reply, Rule, Say};
 use hall_core::entry::{
     Action, Arrival, Door, Draft, Entry, EntryNo, PartKey, Place, SeatId, TrackId,
 };
 use hall_core::talk::{Act, ApplyError, MAIN, Outcome, Payload, Talk, apply};
 use hall_core::text::{AnswerInput, OptionId};
-use hall_core::view::{CliCard, Data, Output, Request, SeatCard, Viewer, render};
+use hall_core::view::{CliCard, Data, Output, ReadEntry, Request, SeatCard, Viewer, render};
 use support::{KEY, Play, replay, rid, seat};
 
 fn first(seats: u16, ruling: bool) -> Play {
@@ -162,25 +162,79 @@ fn saved_tracks_and_slots_keep_distinct_acts_and_closes() {
 }
 
 #[test]
-fn replay_refuses_an_unknown_rules_number_without_a_change() {
+fn replay_refuses_a_row_with_another_rules_number_without_a_change() {
+    for (number, other) in [(1, 0), (1, 2), (2, 1), (2, 3)] {
+        let play = under_rules(number);
+        let format = play.talk.format().clone();
+        let mut target = Talk::saved(play.talk.id().clone(), format, number).unwrap();
+        let before = target.clone();
+        let open = play.talk.entries().next().unwrap();
+        let mut row = open.row.clone();
+        row.data.rules = other;
+        let entry = Entry {
+            row,
+            n: open.n,
+            hash: Some([1; 32]),
+            sum: [2; 32],
+        };
+        assert_eq!(
+            apply(&mut target, entry, open.body.clone()),
+            Err(ApplyError::Rules)
+        );
+        assert!(target == before, "A row with {other} changed the state");
+    }
+}
+
+/// An open talk with a saved rules number.
+fn under_rules(number: u32) -> Play {
+    let mut play = Play::open(3, false, 3);
+    let format = play.talk.format().clone();
+    play.talk = Talk::saved(play.talk.id().clone(), format, number).unwrap();
+    let reply = play.send(Input::Open(Open {
+        id: rid("open"),
+        question: "Where does the path go?",
+        options: &["North", "South"],
+        seats: 3,
+        width: 3,
+        ruling: false,
+        stay: false,
+        again: false,
+        door: Door::Terminal,
+    }));
+    assert_eq!(reply.exit(), 0);
+    play
+}
+
+#[test]
+fn a_talk_keeps_its_rules_number_in_each_row_and_page() {
+    for number in [1, 2] {
+        let mut play = under_rules(number);
+        let question = Request::ReadEntry(ReadEntry {
+            id: play.talk.question().unwrap(),
+            word: "seat",
+        });
+        let entry = render(&play.talk, MAIN, Viewer::Seat(seat(1)), question).unwrap();
+        for page in [entry.page, relay(&play, seat(2), Duration::ZERO).page] {
+            assert_eq!(page.unwrap().shown.version, number);
+        }
+        play.show(2, vec![]);
+        for (step, lap) in [(1, 1), (2, 1), (3, 1), (4, 1), (4, 2), (5, 1)] {
+            advance(&mut play, step, lap);
+        }
+        end(&play, Outcome::Answered);
+        let mut rows = play.talk.entries();
+        assert!(rows.all(|row| row.row.data.rules == number));
+    }
+}
+
+#[test]
+fn a_talk_with_an_unknown_rules_number_does_not_begin() {
     let play = Play::open(3, false, 3);
-    let mut target = Talk::new(play.talk.id().clone(), play.talk.format().clone());
-    let before = target.clone();
-    let open = play.talk.entries().next().unwrap();
-    let mut row = open.row.clone();
-    row.data.rules = 0;
-    let entry = Entry {
-        row,
-        n: open.n,
-        hash: Some([1; 32]),
-        sum: [2; 32],
-    };
-    assert_eq!(
-        apply(&mut target, entry, open.body.clone()),
-        Err(ApplyError::Rules)
-    );
-    assert!(target == before, "An old rules number changed the state");
-    replay(&play.talk);
+    for number in [0, 3, u32::MAX] {
+        let format = play.talk.format().clone();
+        let talk = Talk::saved(play.talk.id().clone(), format, number);
+        assert_eq!(talk.err(), Some(ApplyError::Rules), "{number}");
+    }
 }
 
 const NORTH: &str = "score A=8 B=3\nNorth is level.";

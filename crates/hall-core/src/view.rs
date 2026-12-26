@@ -639,7 +639,7 @@ impl<'a> View<'a> {
                     page: 0,
                     ids: vec![entry.id()],
                     act_card: false,
-                    version: crate::talk::RULES,
+                    version: self.talk.rules(),
                 },
             });
         }
@@ -1223,7 +1223,7 @@ impl View<'_> {
         out.page = Some(Page {
             left: Some(self.left(&card, input.elapsed)?),
             due: Some(card.due),
-            ..page_info(&card, 1, 1, ids)
+            ..page_info(self.talk, &card, 1, 1, ids)
         });
         Ok(out)
     }
@@ -1287,7 +1287,7 @@ impl View<'_> {
             return Err(ViewError::TooLong);
         }
         let mut out = output(0, text);
-        out.page = Some(page_info(&card, input.page, n, ids));
+        out.page = Some(page_info(self.talk, &card, input.page, n, ids));
         Ok(out)
     }
 }
@@ -1353,7 +1353,7 @@ fn append_blocks(text: &mut String, blocks: &[Block]) -> Vec<EntryNo> {
     shown
 }
 
-fn page_info(card: &Card<'_>, number: u16, pages: u16, ids: Vec<EntryNo>) -> Page {
+fn page_info(talk: &Talk, card: &Card<'_>, number: u16, pages: u16, ids: Vec<EntryNo>) -> Page {
     Page {
         pages,
         place: card.place,
@@ -1369,7 +1369,7 @@ fn page_info(card: &Card<'_>, number: u16, pages: u16, ids: Vec<EntryNo>) -> Pag
             page: number,
             ids,
             act_card: number == pages && card.code.is_some(),
-            version: crate::talk::RULES,
+            version: talk.rules(),
         },
     }
 }

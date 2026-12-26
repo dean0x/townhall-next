@@ -19,7 +19,7 @@ use hall_core::entry::{
 };
 use hall_core::format::Format;
 use hall_core::integrity::{body_sum, format_sum, row_sum, talk_sum};
-use hall_core::talk::{self, MAIN, Payload, RULES, Talk};
+use hall_core::talk::{self, MAIN, Payload, Talk};
 use rusqlite::{Connection, OpenFlags as Flags, OptionalExtension, config::DbConfig, params};
 use thiserror::Error;
 
@@ -522,10 +522,10 @@ pub fn insert_talk(db: &Connection, talk: &Talk, key: &[u8; 32]) -> Result<[u8; 
     if bytes != saved {
         return Err(Error::Damage);
     }
-    let first = talk_sum(talk.id(), &format, RULES, key);
+    let first = talk_sum(talk.id(), &format, talk.rules(), key);
     db.execute(
         "INSERT INTO talk VALUES (?1, ?2, ?3, ?4, 0, 0, ?5)",
-        params![talk.id().as_str(), format, RULES, key, first],
+        params![talk.id().as_str(), format, talk.rules(), key, first],
     )?;
     Ok(first)
 }
@@ -594,7 +594,7 @@ pub fn replay(db: &Connection, id: &TalkId) -> Result<Option<Loaded>, Error> {
     else {
         return Ok(None);
     };
-    if rules != RULES || !(1..=MAX_ROWS).contains(&n) {
+    if !(1..=MAX_ROWS).contains(&n) {
         return Err(Error::Damage);
     }
     let bytes: Vec<u8> = db.query_row(
@@ -607,7 +607,7 @@ pub fn replay(db: &Connection, id: &TalkId) -> Result<Option<Loaded>, Error> {
     }
     let form = Format::parse(std::str::from_utf8(&bytes).map_err(|_| Error::Damage)?)
         .map_err(|_| Error::Damage)?;
-    let mut talk = Talk::new(id.clone(), form);
+    let mut talk = Talk::saved(id.clone(), form, rules).map_err(|_| Error::Damage)?;
     let mut previous = talk_sum(id, &format, rules, &key);
     let mut stmt = db.prepare(SELECT_ROWS)?;
     let mut rows = stmt.query(params![id.as_str(), MAX_SQL_FIELD, n + 1])?;

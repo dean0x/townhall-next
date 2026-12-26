@@ -7,7 +7,7 @@ use std::time::Duration;
 use hall_core::engine::{Control, GiveOrder, Input, Open, Refusal, Reply, Rule};
 use hall_core::entry::{Door, TalkId};
 use hall_core::format::Format;
-use hall_core::talk::{MAIN, RULES, Shown, Talk};
+use hall_core::talk::{MAIN, Shown, Talk};
 use hall_core::text::OptionId;
 use hall_core::view::{CliCard, Request, SeatCard, Viewer, render};
 use support::{KEY, Play, rid, seat};
@@ -231,7 +231,7 @@ fn shown(play: &mut Play, page: u16, act_card: bool) -> Reply {
             page,
             ids: vec![],
             act_card,
-            version: RULES,
+            version: play.talk.rules(),
         },
         door: Door::Terminal,
     })

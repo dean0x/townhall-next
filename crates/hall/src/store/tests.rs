@@ -677,7 +677,7 @@ fn a_later_shown_row_keeps_a_talk_ended() {
                 page: 1,
                 ids: Vec::new(),
                 act_card: false,
-                version: RULES,
+                version: saved.talk.rules(),
             },
             door: Door::Cli,
         },

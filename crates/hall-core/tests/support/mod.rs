@@ -3,7 +3,7 @@ use std::time::Duration;
 use hall_core::engine::{Control, Env, GiveOrder, Input, Open, Reply, Say, decide};
 use hall_core::entry::{Door, Entry, EntryNo, RequestId, SeatId, TalkId};
 use hall_core::format::Format;
-use hall_core::talk::{MAIN, RULES, Shown, Talk};
+use hall_core::talk::{MAIN, Shown, Talk};
 use hall_core::text::AnswerInput;
 
 pub const KEY: [u8; 32] = [7; 32];
@@ -17,7 +17,8 @@ pub fn rid(text: &str) -> RequestId {
 }
 
 pub fn replay(talk: &Talk) -> Talk {
-    let mut state = Talk::new(talk.id().clone(), talk.format().clone());
+    let mut state = Talk::saved(talk.id().clone(), talk.format().clone(), talk.rules())
+        .unwrap_or_else(|err| panic!("Unknown rules number: {err}"));
     for row in talk.entries() {
         let entry = Entry {
             row: row.row.clone(),
@@ -124,7 +125,7 @@ impl Play {
                 ids,
                 page: 1,
                 act_card: true,
-                version: RULES,
+                version: self.talk.rules(),
             },
             door: Door::Relay,
         });

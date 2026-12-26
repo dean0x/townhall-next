@@ -13,7 +13,9 @@ use crate::entry::{
 use crate::format::{Format, Step, StepKind};
 use crate::text::OptionId;
 
+/// The rules number of a new talk.
 pub const RULES: u32 = 1;
+const KNOWN_RULES: std::ops::RangeInclusive<u32> = 1..=2;
 pub const MAIN: TrackId = TrackId { panel: 0, grp: 0 };
 pub const SLOT: &str = "";
 const CHUNK: usize = 64;
@@ -223,6 +225,7 @@ pub(crate) struct SeatLog {
 pub struct Talk {
     id: TalkId,
     format: Arc<Format>,
+    rules: u32,
     len: usize,
     rows: Vec<Arc<Vec<Arc<Saved>>>>,
     pub(crate) tracks: BTreeMap<TrackId, Track>,
@@ -241,6 +244,7 @@ impl Talk {
         Self {
             id,
             format: Arc::new(format),
+            rules: RULES,
             len: 0,
             rows: Vec::new(),
             tracks: BTreeMap::new(),
@@ -255,11 +259,25 @@ impl Talk {
         }
     }
 
+    /// An empty talk for saved rows. It keeps the rules number that the talk got when it began.
+    pub fn saved(id: TalkId, format: Format, rules: u32) -> Result<Self, ApplyError> {
+        if !KNOWN_RULES.contains(&rules) {
+            return Err(ApplyError::Rules);
+        }
+        Ok(Self {
+            rules,
+            ..Self::new(id, format)
+        })
+    }
+
     pub fn id(&self) -> &TalkId {
         &self.id
     }
     pub fn format(&self) -> &Format {
         &self.format
+    }
+    pub fn rules(&self) -> u32 {
+        self.rules
     }
 
     pub fn entries(&self) -> impl DoubleEndedIterator<Item = &Saved> {
@@ -525,7 +543,7 @@ pub(crate) fn apply_saved(talk: &mut Talk, entry: Saved) -> Result<(), ApplyErro
     if row.talk != talk.id {
         return Err(ApplyError::Talk);
     }
-    if row.data.rules != RULES {
+    if row.data.rules != talk.rules {
         return Err(ApplyError::Rules);
     }
     let id = row.place.track;

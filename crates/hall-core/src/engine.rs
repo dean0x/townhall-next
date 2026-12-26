@@ -14,7 +14,7 @@ use crate::format::{Effect, Form, Maximum, Say as SayRule, Scope, Short, Step, S
 use crate::pick::{self, Fact};
 use crate::talk::{
     self, Act, ApplyError, Close, Deal, Debt, Lap, MAIN, OptionLine, Order, Outcome, Payload,
-    RULES, ResultData, Roster, SLOT, Saved, Shown, Start, Talk, record,
+    ResultData, Roster, SLOT, Saved, Shown, Start, Talk, record,
 };
 use crate::text::{
     self, Answer, AnswerError, AnswerInput, CheckedAnswer, Fault, Field, OptionId, Rest, Target,
@@ -639,7 +639,7 @@ impl Tx<'_> {
                     door,
                     action,
                     data: Data {
-                        rules: RULES,
+                        rules: self.talk.rules(),
                         value,
                     },
                 },

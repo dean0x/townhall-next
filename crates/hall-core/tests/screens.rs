@@ -288,9 +288,7 @@ fn the_screen_forms_accept_completed_answers_but_not_placeholders() {
 use std::collections::BTreeMap;
 
 use hall_core::entry::{Action, Arrival, Data, Entry, PartKey, Place, Row};
-use hall_core::talk::{
-    Act, Close, Deal, Debt, OptionLine, Order, Payload, RULES, Shown, Start, apply,
-};
+use hall_core::talk::{Act, Close, Deal, Debt, OptionLine, Order, Payload, Shown, Start, apply};
 use hall_core::text::{OptionId, escape};
 use hall_core::view::{Data as ViewData, ReadEntry};
 
@@ -344,7 +342,7 @@ impl Fixture {
             door,
             action,
             data: Data {
-                rules: RULES,
+                rules: self.talk.rules(),
                 value,
             },
         };
@@ -371,7 +369,7 @@ impl Fixture {
                     page: 0,
                     ids: vec![],
                     act_card: false,
-                    version: RULES,
+                    version: self.talk.rules(),
                 }),
                 None,
             );
