@@ -62,3 +62,11 @@ After run 1, two texts changed: the answer to a saved entry, and the end of a wa
 **Run 2:** 19 of 20 agents came to the end of their talk. 14 of them passed in the first vote, and this is the reason for the missed goal. Why they passed is not proved. One agent stopped in step 2: it wrote a second command after its answer, and its permission rule refused the call. Three talks ended with too few votes, and one had an answer.
 
 The number of whole parts is an open point for the next milestone.
+
+## One real decision
+Date: 2026-12-26. The owner asked a real question. The question and the result are private.
+
+- 7 seats: 6 of Claude Code (Opus, Sonnet and Haiku, 2 each) and 1 of Codex.
+- 49 of at most 84 starts, about 90 seconds. All six steps ended.
+- 9 tries were refused, 7 of them from Haiku. One seat of Haiku gave no answer in one step.
+- The Codex agent held the lock of its seat in each of its 6 starts, and the lock was free after each one. A script looked at the lock about once each second.
