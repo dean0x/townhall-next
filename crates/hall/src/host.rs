@@ -16,13 +16,15 @@ use std::time::{Duration, Instant};
 use hall_core::text::escape;
 use rustix::fs::{Mode, OFlags};
 use rustix::io::Errno;
-use rustix::process::{geteuid, umask};
+use rustix::process::{Resource, geteuid, getrlimit, setrlimit, umask};
 use thiserror::Error;
 
 const DIR_MODE: u32 = 0o700;
 const FILE_MODE: u32 = 0o600;
 const SOCKET: &str = "hall.sock";
 const LOG: &str = "serve.log";
+
+const FILES: u64 = 8192;
 
 const START_TIME: Duration = Duration::from_secs(10);
 const START_STEP: Duration = Duration::from_millis(25);
@@ -51,6 +53,9 @@ pub enum Error {
     OtherUser,
     #[error("The hall did not start: {0}")]
     Start(String),
+    /// The full text of a `hall serve` that failed.
+    #[error("{0}")]
+    Serve(String),
     #[error("The hall did not answer. Read {}", shown(.0))]
     Silent(PathBuf),
     #[error("{}", crate::wire::INCOMPATIBLE)]
@@ -59,6 +64,10 @@ pub enum Error {
         "The open request file is not available. Keep the file and check hall watch. Use --again to open a new talk."
     )]
     RequestFile,
+    #[error("The hall can not read the number of starts in {}. No agent starts. Check this file.", shown(.0))]
+    Count(PathBuf),
+    #[error("The temporary folder lies in the home of the hall. Set TMPDIR to another folder.")]
+    Folder,
     #[error("The hall could not use {}: {source}", shown(.path))]
     Io { path: PathBuf, source: io::Error },
 }
@@ -194,6 +203,34 @@ impl Home {
         self.open(&self.log_path())
     }
 
+    /// Open or make a private file of this folder. A write goes to its end.
+    pub fn file(&self, name: &str) -> Result<File, Error> {
+        self.open(&self.dir.join(name))
+    }
+
+    /// Read a private file. Nothing if it is absent, too long or no UTF-8.
+    pub fn read(&self, name: &str, cap: u64) -> Result<Option<String>, Error> {
+        let path = self.dir.join(name);
+        if !check_store_path(&path, false, self.owner)? {
+            return Ok(None);
+        }
+        let mut bytes = Vec::new();
+        self.open(&path)?
+            .take(cap + 1)
+            .read_to_end(&mut bytes)
+            .map_err(at(&path))?;
+        Ok(String::from_utf8(bytes)
+            .ok()
+            .filter(|text| text.len() as u64 <= cap))
+    }
+
+    /// Keep the names of new files after a loss of power.
+    pub fn sync(&self) -> Result<(), Error> {
+        File::open(&self.dir)
+            .and_then(|dir| dir.sync_all())
+            .map_err(at(&self.dir))
+    }
+
     /// Remove the socket of a dead process and make a new one. Only the holder of the lock can.
     pub fn bind(&self, _lock: &Lock) -> Result<UnixListener, Error> {
         let path = self.dir.join(SOCKET);
@@ -277,6 +314,35 @@ impl Home {
         Err(Error::Silent(self.log_path()))
     }
 
+    /// Start the process for a caller that goes on after this. A short `hall serve` starts it and
+    /// ends, so the process does not become a child of the caller and can outlive it.
+    pub fn start_apart(&self, end: Instant) -> Result<UnixStream, Error> {
+        let program = env::current_exe().map_err(at(Path::new("hall")))?;
+        let mut child = Command::new(&program)
+            .arg("serve")
+            .env_clear()
+            .env("HALL_HOME", &self.dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(at(&program))?;
+        while Instant::now() < end {
+            if let Some(status) = child.try_wait().map_err(at(&program))? {
+                // The process can be open, but too slow for the short command.
+                return match self.connect()? {
+                    Some(socket) => Ok(socket),
+                    None if status.success() => Err(Error::Silent(self.log_path())),
+                    None => Err(Error::Serve(last_words(&mut child))),
+                };
+            }
+            std::thread::sleep(START_STEP);
+        }
+        drop(child.kill());
+        drop(child.wait());
+        Err(Error::Silent(self.log_path()))
+    }
+
     fn check_dir(&self, path: &Path, metadata: &Metadata) -> Result<(), Error> {
         if !metadata.is_dir() || !self.is_private(metadata, DIR_MODE) {
             return Err(not_private(path, "a folder", DIR_MODE));
@@ -319,6 +385,22 @@ impl Home {
 /// because the whole process shares this value.
 pub fn keep_new_files_private() {
     umask(Mode::from_bits_truncate(0o177));
+}
+
+/// A plain terminal on a Mac permits only 256 open files. That is too few for many clients, and
+/// for a runner with many agents. A program that starts after this gets the same limit.
+pub fn raise_file_limit() -> io::Result<()> {
+    let mut files = getrlimit(Resource::Nofile);
+    let target = file_target(files.maximum);
+    if files.current.is_some_and(|now| now < target) {
+        files.current = Some(target);
+        setrlimit(Resource::Nofile, files)?;
+    }
+    Ok(())
+}
+
+fn file_target(hard: Option<u64>) -> u64 {
+    hard.map_or(FILES, |maximum| maximum.min(FILES))
 }
 
 fn not_private(path: &Path, what: &'static str, mode: u32) -> Error {
@@ -486,6 +568,13 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let home = Home::new(&temp.path().join("state"), geteuid().as_raw()).unwrap();
         (temp, home)
+    }
+
+    #[test]
+    fn the_file_limit_respects_the_hard_limit() {
+        for (hard, wanted) in [(Some(8191), 8191), (Some(8193), 8192), (None, 8192)] {
+            assert_eq!(file_target(hard), wanted);
+        }
     }
 
     #[cfg(target_os = "macos")]

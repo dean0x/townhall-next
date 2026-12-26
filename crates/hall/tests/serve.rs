@@ -67,6 +67,13 @@ fn open(peer: &mut Peer, again: bool, id: &str) -> Value {
         .clone()
 }
 
+#[cfg(debug_assertions)]
+fn nothing_yet(word: &str) -> String {
+    format!(
+        "Nothing yet. The talk goes on, and your seat is not finished.\nRun this again: hall next {word} --wait\nIt waits up to 100 seconds by itself. Repeat it until you get a card or the result. Do not write a loop."
+    )
+}
+
 fn seat(data: &Value, n: usize) -> &str {
     data["seats"][n]["word"]
         .as_str()
@@ -238,7 +245,9 @@ fn only_the_right_door_or_the_lead_of_this_talk_can_control_it() {
 #[cfg(debug_assertions)]
 mod waits {
     use super::*;
+    use rustix::process::{Resource, getrlimit, setrlimit};
     use std::cell::RefCell;
+    use std::io::{ErrorKind, Read};
     use std::os::unix::net::UnixDatagram;
     use std::path::PathBuf;
     use support::Process;
@@ -2116,11 +2125,8 @@ mod waits {
         );
         assert_eq!(order["exit"], 0, "{order}");
         let run = reserved.call("terminal", json!({"op":"run","talk":talk}));
-        assert_eq!(run["exit"], 2, "{run}");
-        assert_eq!(
-            run["text"],
-            format!("Run is not yet possible in this version. Run hall due {talk}.")
-        );
+        assert_eq!(run["exit"], 0, "{run}");
+        assert_eq!(run["data"], json!({"seats":3}));
         let stop = reserved.call(
             "terminal",
             json!({"op":"stop","talk":talk,"id":"reserve-stop"}),
@@ -2172,6 +2178,71 @@ mod waits {
     }
 
     #[test]
+    fn three_hundred_clients_can_wait_for_the_replay() {
+        const CLIENTS: usize = 300;
+        // A Mac can permit only 256 open files.
+        let mut files = getrlimit(Resource::Nofile);
+        if files.current.is_some_and(|now| now < 1024) {
+            files.current = Some(1024);
+            setrlimit(Resource::Nofile, files).unwrap_or_else(|error| panic!("{error}"));
+        }
+        let home = Home::new();
+        let (probe, _process) = Probe::boot(&home, "before_replay");
+        probe.event("before_replay");
+        let path = home.path.join("hall.sock");
+        let mut peers: Vec<_> = (1..=CLIENTS)
+            .map(|n| {
+                // On a busy Mac this loop can be faster than the process that accepts.
+                let mut socket = UnixStream::connect(&path);
+                support::wait_until(|| {
+                    if socket.is_err() {
+                        socket = UnixStream::connect(&path);
+                    }
+                    socket.is_ok()
+                });
+                let socket =
+                    socket.unwrap_or_else(|error| panic!("Client {n} of {CLIENTS}: {error}"));
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(4)))
+                    .unwrap_or_else(|error| panic!("{error}"));
+                Peer(BufReader::new(socket))
+            })
+            .collect();
+        for peer in &mut peers {
+            let socket = peer.0.get_mut();
+            socket
+                .set_nonblocking(true)
+                .unwrap_or_else(|error| panic!("{error}"));
+            let early = socket.read(&mut [0]).map_err(|error| error.kind());
+            assert_eq!(early, Err(ErrorKind::WouldBlock));
+            socket
+                .set_nonblocking(false)
+                .unwrap_or_else(|error| panic!("{error}"));
+        }
+        probe.release(b'c');
+        for peer in &mut peers {
+            assert_eq!(peer.receive()["protocol"], 1);
+        }
+        let last = &mut peers[CLIENTS - 1];
+        last.send(json!({"protocol":1}));
+        last.ok(json!({"op":"serve"}));
+    }
+
+    #[test]
+    fn a_client_gets_no_greeting_when_the_replay_fails() {
+        let home = Home::new();
+        let (probe, mut process) = Probe::boot(&home, "before_replay");
+        probe.event("before_replay");
+        let mut peer = Peer::raw(&home);
+        probe.release(b'x');
+        assert!(!process.wait().success());
+        let mut line = String::new();
+        // The end of the process closes the socket or resets it.
+        drop(peer.0.read_line(&mut line));
+        assert_eq!(line, "");
+    }
+
+    #[test]
     fn accept_resumes_after_a_full_file_table() {
         let home = Home::new();
         let (probe, _process) = Probe::start(&home, "file_table");
@@ -2208,10 +2279,7 @@ mod waits {
         };
         let parked = |word: &str| {
             let answer = park(&home, &probe, word).receive();
-            assert_eq!(
-                answer["text"],
-                format!("Nothing yet. Run hall next {word} --wait.")
-            );
+            assert_eq!(answer["text"], nothing_yet(word));
         };
         order(&mut peer, "o1", "Check the floor plan.", None);
         let wake = park(&home, &probe, a).receive();
@@ -2440,10 +2508,7 @@ mod waits {
         };
         assert_eq!(shown(), 1);
         let timeout = park(&home, &probe, word).receive();
-        assert_eq!(
-            timeout["text"],
-            format!("Nothing yet. Run hall next {word} --wait.")
-        );
+        assert_eq!(timeout["text"], nothing_yet(word));
         assert_eq!(shown(), 1);
     }
 

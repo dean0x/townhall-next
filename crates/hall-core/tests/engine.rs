@@ -1325,3 +1325,60 @@ fn a_repeat_of_join_or_order_keeps_the_first_receipt() {
         order
     );
 }
+
+#[test]
+fn replay_checks_when_a_seat_can_be_silent() {
+    use hall_core::engine::{Control, Silent, Stop};
+    use hall_core::talk::Saved;
+
+    let mut talk = empty();
+    open(&mut talk, false);
+    let act = |talk: &Talk, n: u16| {
+        let input = Input::Silent(Silent {
+            track: TRACK,
+            seat: seat(n),
+            actor: Control::Terminal,
+            at: None,
+        });
+        decide(talk, input, &env(0)).unwrap().drafts.remove(0)
+    };
+    let saved = |talk: &Talk, n: u16| {
+        let planned = act(talk, n);
+        Saved {
+            n: planned.n,
+            row: planned.draft.row,
+            body: None,
+        }
+    };
+    let row = saved(&talk, 1);
+    let mut body = row.clone();
+    body.body = Some("A note.".into());
+    let mut unknown = row.clone();
+    unknown.row.action = hall_core::entry::Action::Silent(seat(9));
+    let mut place = row.clone();
+    place.row.place.lap = 2;
+    let mut twice = talk.clone();
+    act(&talk, 1).apply(&mut twice).unwrap();
+    let mut answered = talk.clone();
+    let card = code(&answered, 1);
+    say(&mut answered, &card, "pass", 0);
+    let mut stopped = talk.clone();
+    send(
+        &mut stopped,
+        Input::Stop(Stop {
+            id: id("stop"),
+            track: TRACK,
+            actor: Control::Terminal,
+            reason: None,
+        }),
+        0,
+    );
+    rejects_rows(vec![
+        ("body on silent", &talk, body),
+        ("unknown seat", &talk, unknown),
+        ("other round", &talk, place),
+        ("silent two times", &twice, row.clone()),
+        ("silent after an answer", &answered, row.clone()),
+        ("silent after a stop", &stopped, row),
+    ]);
+}

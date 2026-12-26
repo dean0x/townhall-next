@@ -8,6 +8,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::Path;
 use std::process::Stdio;
 
+use rustix::process::Pid;
 use support::{Home, Process, make_dir, output, text};
 
 fn mode(path: &Path) -> u32 {
@@ -61,14 +62,55 @@ fn the_process_gets_parent_process_1_and_its_own_session() {
     assert!(home.run(&["serve"]).status.success());
     let pid = home.server_pid().unwrap();
     assert_eq!(rustix::process::getsid(Some(pid)).unwrap(), pid);
-    let mut ps = std::process::Command::new("/bin/ps");
-    ps.args(["-o", "ppid=", "-p", &pid.as_raw_nonzero().to_string()]);
-    let parent = output(&mut ps);
-    // A Linux session can have its own collector of orphans, so only the Mac must show 1.
-    if cfg!(target_os = "macos") {
-        assert_eq!(text(&parent.stdout).trim(), "1");
-    } else {
-        assert_ne!(text(&parent.stdout).trim(), std::process::id().to_string());
+    assert!(home.is_orphan(rustix::process::getpid()));
+}
+
+#[test]
+fn a_command_that_goes_on_is_not_the_parent_of_the_process() {
+    let home = Home::new();
+    let _stop = home.stop_on_drop();
+    let mut first = home.serve();
+    let open = "open decision Where? --seats 3 --option Here. --option There. --json";
+    let open: Vec<_> = open.split(' ').collect();
+    let opened = home.run(&open);
+    let opened: serde_json::Value = serde_json::from_slice(&opened.stdout).unwrap();
+    first.kill();
+    let mut watch = Process(
+        home.command(&[
+            "watch",
+            "--follow",
+            opened["data"]["talk"].as_str().unwrap(),
+        ])
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap(),
+    );
+    assert!(home.wait_for_answer());
+    assert!(home.is_orphan(Pid::from_child(&watch.0)));
+    assert!(watch.0.try_wait().unwrap().is_none());
+}
+
+#[test]
+fn a_failed_start_gives_each_command_the_same_reason() {
+    let home = Home::new();
+    make_dir(&home.path, 0o700);
+    let path = home.path.join("serve.log");
+    fs::write(&path, "").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    let start = format!(
+        "The hall did not start: Not safe: {} must be a file ",
+        path.display()
+    );
+    let serve = home.run(&["serve"]);
+    assert!(text(&serve.stderr).starts_with(&start), "{serve:?}");
+    for args in [
+        &["run", "t4kc", "--claude", "opus=1"][..],
+        &["watch", "--follow"],
+        &["watch"],
+    ] {
+        let out = home.run(args);
+        assert_eq!(out.status.code(), Some(5), "{out:?}");
+        assert_eq!(text(&out.stderr), text(&serve.stderr));
     }
 }
 

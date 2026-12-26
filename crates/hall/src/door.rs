@@ -109,6 +109,7 @@ table! {
     Command::Order { .. } => Control, r#"{"op":"order","talk":"tabcd","id":"r","text":"Use A."}"#, CONTROL;
     Command::Rule { .. } => Control, r#"{"op":"rule","talk":"tabcd","id":"r","run":0}"#, CONTROL;
     Command::Stop { .. } => Control, r#"{"op":"stop","talk":"tabcd","id":"r"}"#, CONTROL;
+    Command::Silent { .. } => Control, r#"{"op":"silent","talk":"tabcd","seat":3,"at":{"run":0,"step":1,"lap":1,"order":0}}"#, CONTROL;
     Command::Run { .. } => Control, r#"{"op":"run","talk":"tabcd"}"#, CONTROL;
     Command::Due { words: true, .. } => Lead, r#"{"op":"due","talk":"tabcd","words":true}"#, LEAD;
     Command::Due { words: false, .. } => Any, r#"{"op":"due","talk":"tabcd"}"#, ALL;

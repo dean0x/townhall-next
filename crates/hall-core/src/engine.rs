@@ -3,9 +3,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
+
 use crate::count::{self, Ballot, Tally};
 use crate::entry::{
-    Action, Arrival, Data, Door, Draft, EntryNo, PartKey, Place, RequestId, Row, SeatId, TrackId,
+    Action, Arrival, Author, Data, Door, Draft, EntryNo, PartKey, Place, RequestId, Row, SeatId,
+    TrackId,
 };
 use crate::format::{Effect, Form, Maximum, Say as SayRule, Scope, Short, Step, StepKind};
 use crate::pick::{self, Fact};
@@ -14,7 +17,8 @@ use crate::talk::{
     RULES, ResultData, Roster, SLOT, Saved, Shown, Start, Talk, record,
 };
 use crate::text::{
-    self, Answer, AnswerError, AnswerInput, CheckedAnswer, Field, OptionId, Target, Text,
+    self, Answer, AnswerError, AnswerInput, CheckedAnswer, Fault, Field, OptionId, Rest, Target,
+    Text,
 };
 
 pub struct Env<'a> {
@@ -85,6 +89,15 @@ pub struct Stop<'a> {
     pub reason: Option<&'a str>,
 }
 
+/// The holder of the lead word, or a person, says that a seat gives no answer in this round.
+pub struct Silent {
+    pub track: TrackId,
+    pub seat: SeatId,
+    pub actor: Control,
+    /// The place and the newest order that the sender saw. An act for another one is refused.
+    pub at: Option<(Place, u32)>,
+}
+
 pub enum Input<'a> {
     Open(Open<'a>),
     Join {
@@ -104,6 +117,7 @@ pub enum Input<'a> {
     Order(GiveOrder<'a>),
     Rule(Rule<'a>),
     Stop(Stop<'a>),
+    Silent(Silent),
     Limit(TrackId),
 }
 
@@ -123,6 +137,7 @@ pub enum Refusal {
     LeadRestart,
     WrongRun { current: u32 },
     NoRuling,
+    NotDue,
     Full,
     Open,
 }
@@ -142,6 +157,12 @@ impl Refusal {
 impl From<AnswerError> for Refusal {
     fn from(value: AnswerError) -> Self {
         Self::Answer(value)
+    }
+}
+
+impl From<Fault> for Refusal {
+    fn from(value: Fault) -> Self {
+        Self::Answer(value.into())
     }
 }
 
@@ -231,6 +252,7 @@ pub fn decide(state: &Talk, request: Input<'_>, env: &Env<'_>) -> Result<Decisio
         Input::Order(order) => tx.order(order)?,
         Input::Rule(rule) => tx.rule(rule)?,
         Input::Stop(stop) => tx.stop(stop)?,
+        Input::Silent(silent) => tx.silent(&silent)?,
         Input::Limit(track) => {
             tx.settle(track)?;
             Reply::Unchanged
@@ -263,6 +285,20 @@ pub struct Due {
     pub holding: Vec<SeatId>,
     pub answered: usize,
     pub ruling: bool,
+}
+
+/// A closed round, and the seats that could answer in it and did not.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct NoAnswer {
+    pub run: u32,
+    pub step: u16,
+    pub lap: u16,
+    pub name: String,
+    pub seats: Vec<SeatId>,
+    /// The seats of the list for which the lead said that they give no answer.
+    pub by_lead: Vec<SeatId>,
+    /// The same for a person at a terminal.
+    pub by_person: Vec<SeatId>,
 }
 
 impl Talk {
@@ -355,10 +391,72 @@ impl Talk {
         Some(Due {
             place: lap.place,
             seats: plan.eligible.iter().filter(due).copied().collect(),
-            holding: plan.holds.iter().filter(due).copied().collect(),
+            holding: if active {
+                holding(lap, plan)
+            } else {
+                Vec::new()
+            },
             answered: lap.latest.len(),
             ruling: result.is_some_and(|r| r.outcome.is_none()),
         })
+    }
+
+    /// The name of a step as a card shows it.
+    pub(crate) fn step_name(&self, place: Place) -> Option<String> {
+        let step = step(self, place.step)?;
+        let name = match step.name.as_str() {
+            "first" => "first vote",
+            "last" => "last vote",
+            "object" => "objections",
+            other => other,
+        };
+        Some(if step.kind == StepKind::Discuss {
+            format!("{name}, round {} of {}", place.lap, self.format().laps())
+        } else {
+            name.into()
+        })
+    }
+
+    /// Each closed round that a seat left without an answer. A pass is an answer, a late text is not.
+    /// A restart drops the rounds that it starts again.
+    pub fn no_answers(&self, track: TrackId) -> Vec<NoAnswer> {
+        let laps = self.tracks.get(&track).map(|track| track.laps.values());
+        laps.into_iter()
+            .flatten()
+            .filter(|lap| lap.close.is_some())
+            .filter_map(|lap| {
+                let seats: Vec<_> = self
+                    .start(lap)?
+                    .eligible
+                    .iter()
+                    .filter(|&&seat| !lap.latest.contains_key(&(seat, SLOT.into())))
+                    .copied()
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                if seats.is_empty() {
+                    return None;
+                }
+                let said_by = |author| {
+                    let by = |seat: &&SeatId| {
+                        lap.silent
+                            .get(seat)
+                            .and_then(|&n| self.entry(n))
+                            .is_some_and(|row| row.author() == author)
+                    };
+                    seats.iter().filter(by).copied().collect()
+                };
+                Some(NoAnswer {
+                    run: lap.place.run,
+                    step: lap.place.step,
+                    lap: lap.place.lap,
+                    name: self.step_name(lap.place)?,
+                    by_lead: said_by(Author::Lead),
+                    by_person: said_by(Author::Person),
+                    seats,
+                })
+            })
+            .collect()
     }
 
     pub fn close_for(&self, place: Place) -> Option<&Close> {
@@ -1143,6 +1241,77 @@ impl Tx<'_> {
         self.save_result(place, Some(Outcome::Stopped), None)?;
         Ok(Reply::Saved(n))
     }
+
+    fn silent(&mut self, input: &Silent) -> Result<Reply, ApplyError> {
+        // A repeat can come after the act closed its own step.
+        if let Some((place, order)) = input.at
+            && let Some(&n) = self
+                .talk
+                .tracks
+                .get(&input.track)
+                .and_then(|track| track.laps.get(&(place.step, place.lap)))
+                .filter(|lap| lap.place == place)
+                .and_then(|lap| lap.silent.get(&input.seat))
+            && self.talk.entry(n).is_some_and(|row| row.row.ord == order)
+        {
+            return Ok(Reply::Saved(n));
+        }
+        self.settle(input.track)?;
+        if let Some(outcome) = ended(&self.talk, input.track) {
+            return Ok(Refusal::Ended(outcome).into());
+        }
+        if !self.talk.seats.contains_key(&input.seat) {
+            return Ok(Refusal::NoSeat.into());
+        }
+        let lap = self.talk.lap(input.track).ok_or(ApplyError::Row)?;
+        let place = lap.place;
+        if input.at.is_some_and(|at| at != (place, self.talk.order)) {
+            return Ok(Refusal::Closed.into());
+        }
+        if let Some(&n) = lap.silent.get(&input.seat) {
+            return Ok(Reply::Saved(n));
+        }
+        if !self.talk.can_be_silent(lap, input.seat) {
+            return Ok(Refusal::NotDue.into());
+        }
+        let n = self.push(
+            place,
+            self.talk.order,
+            input.actor.door(),
+            Action::Silent(input.seat),
+            Payload::Silent {
+                lead: input.actor.lead(),
+            },
+            None,
+        )?;
+        self.settle(input.track)?;
+        Ok(Reply::Saved(n))
+    }
+}
+
+/// The seats for which an open round waits. A seat that is silent holds nothing. With no answer at
+/// all, the round waits for each seat that can still give one.
+fn holding(lap: &Lap, plan: &Start) -> Vec<SeatId> {
+    let open = |seats: &[SeatId]| {
+        seats
+            .iter()
+            .copied()
+            .filter(|&seat| {
+                !lap.latest.contains_key(&(seat, SLOT.into())) && !lap.silent.contains_key(&seat)
+            })
+            .collect::<Vec<_>>()
+    };
+    let seats = open(&plan.holds);
+    if seats.is_empty() && has_no_answer(lap) {
+        open(&plan.eligible)
+    } else {
+        seats
+    }
+}
+
+/// No seat answered in this step. A second round exists only after an answer in the first one.
+fn has_no_answer(lap: &Lap) -> bool {
+    lap.place.lap == 1 && lap.latest.is_empty()
 }
 
 fn order_reply(entry: EntryNo, order: u32, value: &Order) -> Reply {
@@ -1175,25 +1344,32 @@ fn checked_act<'a>(
     step: &Step,
     input: CheckedAnswer<'a>,
 ) -> Result<Vec<Part<'a>>, Refusal> {
-    let answer = input.parse()?;
-    let (kind, form) = match &answer {
-        Answer::Pass => {
-            return Ok(vec![Part {
+    let (word, rest) = input.opening();
+    if text::is_pass(word) {
+        return if matches!(input.parse(), Ok(Answer::Pass)) {
+            Ok(vec![Part {
                 kind: "pass",
                 act: Act::Pass,
                 body: None,
-            }]);
-        }
-        Answer::Texts { kind, .. } => (kind, 0),
-        Answer::Score { kind, .. } => (kind, 1),
-        Answer::Pick { .. } => return Err(Refusal::Form),
-    };
+            }])
+        } else {
+            Err(Fault::Pass.into())
+        };
+    }
     let rule = step
         .say
         .iter()
-        .find(|s| s.kind == *kind && s.lap.is_none_or(|lap| lap == code.place.lap))
-        .ok_or(Refusal::Form)?;
-    match (&rule.form, answer, form) {
+        .find(|s| s.kind == word && s.lap.is_none_or(|lap| lap == code.place.lap))
+        .ok_or(Fault::Word)?;
+    match (&rule.form, rest) {
+        (Form::Text { .. }, Rest::Nothing) | (Form::Score { .. }, Rest::Scores) => (),
+        (Form::Text { .. }, _) | (Form::Score { .. }, Rest::ScoresAndWords) => {
+            return Err(Fault::SameLine.into());
+        }
+        (Form::Score { .. }, _) => return Err(Fault::Numbers.into()),
+        (Form::Pick { .. }, _) => return Err(Fault::Word.into()),
+    }
+    match (&rule.form, input.parse()?) {
         (
             Form::Score { range, reason, .. },
             Answer::Score {
@@ -1202,7 +1378,6 @@ fn checked_act<'a>(
                 because,
                 reason: body,
             },
-            1,
         ) => {
             if scores.len() != plan.options.len()
                 || plan.options.iter().any(|o| {
@@ -1211,7 +1386,7 @@ fn checked_act<'a>(
                         .is_some_and(|v| (range.0..=range.1).contains(v))
                 })
             {
-                return Err(Refusal::Form);
+                return Err(Fault::Numbers.into());
             }
             body.check_limit(usize::from(*reason))?;
             citations(talk, code, rule, &because)?;
@@ -1221,13 +1396,13 @@ fn checked_act<'a>(
                 body: Some(body.as_str()),
             }])
         }
-        (Form::Text { chars, to, effect }, Answer::Texts { kind, parts }, 0) => {
+        (Form::Text { chars, to, effect }, Answer::Texts { kind, parts }) => {
             let max = match rule.max {
                 Maximum::Fixed(n) => usize::from(n),
                 Maximum::Debts => plan.debts.iter().filter(|d| d.seat == code.seat).count(),
             };
             if parts.is_empty() || parts.len() > max {
-                return Err(Refusal::Form);
+                return Err(Fault::ManyTexts(max).into());
             }
             let mut answered = BTreeSet::new();
             parts
@@ -1241,7 +1416,7 @@ fn checked_act<'a>(
                             plan.options
                                 .iter()
                                 .find(|o| o.label == label)
-                                .ok_or(Refusal::Form)?
+                                .ok_or(Fault::To)?
                                 .entry,
                         ),
                         (Some("objection"), Some(Target::Entry(id)))
@@ -1254,7 +1429,7 @@ fn checked_act<'a>(
                         {
                             Some(id)
                         }
-                        _ => return Err(Refusal::Form),
+                        _ => return Err(Fault::To.into()),
                     };
                     Ok(Part {
                         kind,
@@ -1267,7 +1442,7 @@ fn checked_act<'a>(
                 })
                 .collect()
         }
-        _ => Err(Refusal::Form),
+        _ => Err(Fault::Word.into()),
     }
 }
 
@@ -1275,13 +1450,16 @@ fn citations(talk: &Talk, code: Code, rule: &SayRule, because: &[EntryNo]) -> Re
     if because.is_empty() {
         return Ok(());
     }
-    let rule = rule.because.as_ref().ok_or(Refusal::Form)?;
+    let rule = rule.because.as_ref().ok_or(Fault::Because)?;
     let log = talk.seats.get(&code.seat).ok_or(Refusal::NoSeat)?;
-    if because.len() > usize::from(rule.max) || because.iter().any(|&id| {
+    if because.len() > usize::from(rule.max) {
+        return Err(Fault::ManyFacts(rule.max).into());
+    }
+    if because.iter().any(|&id| {
         let Some(row) = talk.entry(id) else { return true; };
         if !matches!(&row.row.action, Action::Say { kind, .. } if kind == &rule.kind) || !talk.in_force(row.row.place) { return true; }
         !log.shown.iter().any(|&n| talk.entry(n).is_some_and(|row| matches!(&row.row.data.value, Payload::Shown(shown) if shown.ids.contains(&id))))
-    }) { return Err(Refusal::Form); }
+    }) { return Err(Fault::Because.into()); }
     Ok(())
 }
 
@@ -1310,15 +1488,11 @@ impl Tx<'_> {
             let timed_out = used.checked_add(self.delta).ok_or(ApplyError::Time)? >= plan.limit
                 || run_used.checked_add(self.delta).ok_or(ApplyError::Time)? >= roster.run_limit;
             let decider = def.who.role == "decider";
-            if !timed_out
-                && (decider
-                    || plan
-                        .holds
-                        .iter()
-                        .any(|&seat| !lap.latest.contains_key(&(seat, SLOT.into()))))
-            {
+            if !timed_out && (decider || !holding(lap, plan).is_empty()) {
                 return Ok(());
             }
+            // Nobody is left who can answer, so also a step that needs no answer can not go on.
+            let all_silent = !timed_out && !plan.eligible.is_empty() && has_no_answer(lap);
             let last = vote_steps(&self.talk)?[1];
             let short = def.close.short;
             let again = def.again.as_ref().is_some_and(|name| *name == def.name)
@@ -1330,7 +1504,7 @@ impl Tx<'_> {
             if decider {
                 return self.save_result(place, Some(Outcome::NoRuling), None);
             }
-            if !enough && short == Short::Stop {
+            if all_silent || (!enough && short == Short::Stop) {
                 return self.save_result(place, Some(Outcome::TooFew), None);
             }
             if place.step == last {

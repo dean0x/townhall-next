@@ -82,6 +82,25 @@ impl Home {
         })
     }
 
+    /// Wait until the process has lost the program that started it.
+    pub fn is_orphan(&self, starter: Pid) -> bool {
+        let Some(pid) = self.server_pid() else {
+            return false;
+        };
+        let mut ps = Command::new("/bin/ps");
+        ps.args(["-o", "ppid=", "-p", &pid.as_raw_nonzero().to_string()]);
+        wait_until(|| {
+            let parent = output(&mut ps);
+            let parent = text(&parent.stdout).trim();
+            // A Linux session can have its own collector of orphans, so only the Mac must show 1.
+            if cfg!(target_os = "macos") {
+                parent == "1"
+            } else {
+                !parent.is_empty() && parent != starter.as_raw_nonzero().to_string()
+            }
+        })
+    }
+
     pub fn stop_on_drop(&self) -> Detached<'_> {
         Detached(self)
     }

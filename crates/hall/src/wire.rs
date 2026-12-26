@@ -2,7 +2,7 @@
 
 use std::io;
 
-use hall_core::entry::{Door, EntryNo};
+use hall_core::entry::{Door, EntryNo, SeatId};
 use hall_core::text::OptionId;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
@@ -128,6 +128,12 @@ pub enum Command {
         reason: Option<String>,
         lead: Option<String>,
     },
+    Silent {
+        talk: String,
+        seat: SeatId,
+        at: Option<At>,
+        lead: Option<String>,
+    },
     Run {
         talk: String,
         lead: Option<String>,
@@ -157,6 +163,16 @@ pub enum Command {
     Verify {
         talk: Option<String>,
     },
+}
+
+/// The round and the newest order, as `due` shows them.
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct At {
+    pub run: u32,
+    pub step: u16,
+    pub lap: u16,
+    pub order: u32,
 }
 
 #[derive(Deserialize, Serialize)]

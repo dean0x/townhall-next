@@ -206,9 +206,11 @@ fn rejects_unknown_or_new_schema_without_changes() {
 
 fn assert_private_refusal(home: &Path, name: &str) {
     let expected = home.canonicalize().unwrap().join(name);
+    let refused = Store::open(home, owner());
     assert!(
-        matches!(Store::open(home, owner()), Err(Error::Private(host::Error::NotPrivate { path, .. })) if path == expected),
-        "accepted {name}"
+        matches!(&refused, Err(Error::Private(host::Error::NotPrivate { path, .. })) if *path == expected),
+        "{name}: {:?}",
+        refused.err()
     );
 }
 

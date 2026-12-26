@@ -167,6 +167,8 @@ fn wrong_arguments_name_the_place_without_repeating_values() {
         ),
         (&["rule", "tabcd", "A"][..], "talk and run"),
         (&["rule", "tabcd-o0", "private-value"][..], "option"),
+        (&["silent", "tabcd", "private-value"][..], "seat such as"),
+        (&["silent", "tabcd"][..], "seat"),
         (&["due", "tabcd", "--lead", "private-value"][..], "--words"),
         (
             &["run", "tabcd", "--claude", "private-value"][..],
@@ -347,7 +349,7 @@ fn a_talk_runs_from_open_to_the_ruling() {
             ],
             2
         )
-        .contains("not yet possible in this version")
+        .contains("The program claude is in no absolute folder of PATH.")
     );
     for word in words {
         assert!(run(&home, &["join", "--family", "red", word], 0).contains(word));
@@ -374,11 +376,20 @@ fn a_talk_runs_from_open_to_the_ruling() {
     assert!(refusal.contains(&format!("hall next {}", words[0])));
     assert!(!refusal.contains("A stale fact."));
     assert!(!refusal.contains("WORD"));
+    // The line of a refusal works as the end of a command.
+    let refusal = say(&home, &code(&home, words[0]), &["wrong"], "A view.", 2);
+    let (line, next) = refusal
+        .split_once("put your text on standard input:\n")
+        .and_then(|(_, rest)| rest.split_once('\n'))
+        .unwrap();
+    assert_eq!(next, format!("Run hall next {}.\n", words[0]));
+    let head: Vec<_> = line.split(' ').collect();
+    assert_eq!(head, ["fact"]);
     for (i, word) in words.into_iter().enumerate() {
         let text = say(
             &home,
             &code(&home, word),
-            &["fact"],
+            &head,
             &format!("Meter {i} has one reading."),
             0,
         );
@@ -568,9 +579,10 @@ fn a_stop_uses_the_lead_word_and_refuses_unsaved_acts() {
         0,
     );
     assert!(message.contains("lead, agent"));
-    assert!(run(&home, &["say", &code, "pass"], 6).contains(talk));
+    let ended = "This talk ended: STOPPED.\nYour seat is finished. Stop here.\n";
+    assert_eq!(run(&home, &["say", &code, "pass"], 6), ended);
     let other = opened["seats"][1]["word"].as_str().unwrap();
-    assert!(run(&home, &["join", other], 6).contains(talk));
+    assert_eq!(run(&home, &["join", other], 6), ended);
     let marked = output(home.command(&["serve", "--stop"]).env("AI_AGENT", ""));
     assert!(answer(&marked, 5).contains("Use a terminal"));
     assert!(run(&home, &["next", "--wait", word], 0).contains(talk));

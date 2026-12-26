@@ -24,7 +24,7 @@ fn a_real_terminal_allows_control_only_without_an_agent_mark() {
 
     let refused = terminal(&home, Some(talk), true);
     assert_eq!(refused.status.code(), Some(0), "{refused:?}");
-    assert!(text(&refused.stdout).contains("Checked 110 marked commands."));
+    assert!(text(&refused.stdout).contains("Checked 132 marked commands."));
 
     let stopped = terminal(&home, None, false);
     assert_eq!(stopped.status.code(), Some(0), "{stopped:?}");

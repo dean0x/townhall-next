@@ -299,6 +299,7 @@ fn a_peer_that_closed_before_the_greeting_counts_as_lost_contact() {
             home: &home,
             bytes: b"",
             command: &command,
+            start: false,
         };
         assert!(
             checked(
@@ -463,4 +464,48 @@ fn an_open_keeps_its_request_file_when_the_words_file_is_missing() {
             .await,
         );
     });
+}
+
+#[test]
+fn a_lost_silent_act_goes_out_again_only_with_its_place() {
+    let place = wire::At {
+        run: 0,
+        step: 1,
+        lap: 1,
+        order: 0,
+    };
+    for at in [None, Some(place)] {
+        let (_dir, home) = home();
+        checked(runtime()).block_on(async {
+            let listener = checked(UnixListener::bind(home.dir().join("hall.sock")));
+            let client = tokio::task::spawn_blocking(move || {
+                let call_to_make = Command::Silent {
+                    talk: "tabcd".into(),
+                    seat: hall_core::entry::SeatId::new(3).unwrap(),
+                    at,
+                    lead: None,
+                };
+                let request = Request {
+                    door: Source::Terminal,
+                    call: call_to_make,
+                };
+                call(&home, request, |_| Ok(()))
+            });
+            let response = checked(
+                timeout(Duration::from_secs(4), async {
+                    let first = request(&listener, None).await;
+                    if at.is_some() {
+                        assert_eq!(first, request(&listener, Some("Saved as e7.")).await);
+                    }
+                    checked(client.await)
+                })
+                .await,
+            );
+            let expected = match at {
+                None => (5, "Not known if saved. Run hall due tabcd."),
+                Some(_) => (0, "Saved as e7."),
+            };
+            assert_eq!((response.exit, response.text.as_str()), expected);
+        });
+    }
 }

@@ -11,7 +11,7 @@ use hall_core::entry::{
 };
 use hall_core::talk::{Act, ApplyError, MAIN, Outcome, Payload, Talk, apply};
 use hall_core::text::{AnswerInput, OptionId};
-use hall_core::view::{Data, Output, Request, SeatCard, Viewer, render};
+use hall_core::view::{CliCard, Data, Output, Request, SeatCard, Viewer, render};
 use support::{KEY, Play, replay, rid, seat};
 
 fn first(seats: u16, ruling: bool) -> Play {
@@ -47,7 +47,7 @@ fn why_compares_counted_top_sets_after_both_tallies() {
     let text = why(&play);
     let expected = format!("s1 changed top options: A, B ({old}) to A ({new}).");
     assert!(text.contains(&expected), "Counted top sets did not appear");
-    assert!(text.find("Last vote:") < text.find(&expected));
+    assert!(text.find("Last vote").unwrap() < text.find(&expected).unwrap());
     assert_eq!(text.matches("changed top options:").count(), 1);
     replay(&play.talk);
 }
@@ -395,6 +395,39 @@ fn relay(play: &Play, viewer: SeatId, elapsed: Duration) -> Output {
 }
 
 #[test]
+fn a_relay_card_says_if_the_seat_still_owes_an_answer() {
+    let mut play = first(3, false);
+    let card = |play: &Play| {
+        let page = relay(play, seat(1), Duration::ZERO).page.unwrap();
+        (page.act_code.is_some(), page.due)
+    };
+    assert_eq!(card(&play), (true, Some(true)));
+    for answer in [NORTH, "pass"] {
+        play.cast(1, answer);
+        // The seat can vote again, but nobody waits for it.
+        assert_eq!(card(&play), (true, Some(false)), "{answer}");
+    }
+    // An order in a vote asks each seat again.
+    assert_eq!(play.order(None).exit(), 0);
+    assert_eq!(card(&play), (true, Some(true)));
+    // Another view of the same card has no such value.
+    let cli = CliCard {
+        seat: SeatCard {
+            seat: seat(1),
+            key: &KEY,
+            wait: false,
+            elapsed: Duration::ZERO,
+        },
+        word: "seat",
+        end: "end",
+        page: 1,
+    };
+    let viewer = Viewer::Seat(seat(1));
+    let cli = render(&play.talk, MAIN, viewer, Request::CliCard(cli)).unwrap();
+    assert_eq!(cli.page.unwrap().due, None);
+}
+
+#[test]
 fn sleep_uses_no_time_and_a_restart_restores_logged_awake_time() {
     let mut play = Play::open(3, false, 1);
     let code = play.code(1);
@@ -632,8 +665,8 @@ fn tied_count_and_three_changed_seats_match_a_hand_count() {
         &last,
         [[18, 15], [16, 16]],
         [
-            "First vote: 3 ballots.\nA: 6.00\nB: 5.00",
-            "Last vote: 3 ballots.\nA: 5.33\nB: 5.33\nTop: A, B.",
+            "A              6.00        5.33\nB              5.00        5.33\n",
+            "Ballots           3           3\nFirst vote, top options: A.\nLast vote, top options: A, B.\n",
         ],
     );
     assert!(
@@ -670,8 +703,8 @@ fn a_ruling_can_differ_without_altering_either_count() {
         &last,
         [[21, 12], [27, 9]],
         [
-            "First vote: 3 ballots.\nA: 7.00\nB: 4.00",
-            "Last vote: 3 ballots.\nA: 9.00\nB: 3.00\nTop: A.",
+            "A              7.00        9.00\nB              4.00        3.00\n",
+            "Ballots           3           3\n",
         ],
     );
     assert!(why(&play).contains("No seat changed its top options."));
@@ -685,6 +718,74 @@ fn a_ruling_can_differ_without_altering_either_count() {
         assert!(text.contains(line));
     }
     end(&play, Outcome::Ruled);
+}
+
+#[test]
+fn the_view_against_counts_each_group_and_shows_a_reason_only_if_there_is_one() {
+    let last = |reasons: [&str; 5]| {
+        let mut play = Play::open_with_options(5, false, 1, &["North", "South", "East", "West"]);
+        for n in 1..=5 {
+            play.cast(n, &format!("fact\nSource {n} has a map."));
+        }
+        play.pass_due();
+        for n in 1..=5 {
+            play.cast(n, "score A=9 B=0 C=0 D=0");
+        }
+        play.pass_due();
+        for (n, (points, reason)) in (1..).zip(
+            [
+                "A=9 B=0 C=0 D=0",
+                "A=9 B=0 C=0 D=0",
+                "A=5 B=6 C=0 D=0",
+                "A=5 B=0 C=6 D=0",
+                "A=5 B=0 C=0 D=6",
+            ]
+            .into_iter()
+            .zip(reasons),
+        ) {
+            play.cast(n, &format!("score {points}\n{reason}"));
+        }
+        result(&play)
+    };
+    let out = last(["", "", "", "East is dry.", "West is dry."]);
+    let Some(Data::Result(data)) = &out.data else {
+        panic!("Missing result data")
+    };
+    assert_eq!(data.against_text, None);
+    for part in [
+        "2 of 5 ballots give no option more points than A.\nView against: 1 prefer B. 2 more ballots give other options more points than A.\n",
+        "\nVIEW AGAINST, for B\nThe ballots that prefer it name no fact and give no reason.\n",
+        "\nFirst vote, top options: A.\nLast vote, top options: A.\n",
+    ] {
+        assert!(out.text.contains(part), "{part}\n{}", out.text);
+    }
+    let out = last(["", "", "South is dry.", "", ""]);
+    let start = "\nVIEW AGAINST, for B\nOne ballot that prefers it gives this reason:\n";
+    let (_, reason) = out.text.split_once(start).unwrap();
+    assert!(
+        reason
+            .lines()
+            .next()
+            .unwrap()
+            .ends_with(" s3 | South is dry.")
+    );
+}
+
+#[test]
+fn a_last_vote_with_no_ballot_keeps_the_order_of_the_first_vote() {
+    let mut play = first(3, false);
+    scores(&mut play, &[(3, 8), (4, 9), (2, 7)]);
+    play.pass_due();
+    play.pass_due();
+    let text = result(&play).text;
+    for part in [
+        "\nVOTES, average points, best first\nOption   First vote   Last vote\nB              8.00           -\nA              3.00           -\n",
+        "\nFirst vote, top options: B.\nLast vote, top options: none.\n",
+        "\nOPTIONS, best first\nOPTION B\n",
+    ] {
+        assert!(text.contains(part), "{part}\n{text}");
+    }
+    end(&play, Outcome::TooFew);
 }
 
 #[test]
@@ -710,8 +811,8 @@ fn the_minority_keeps_its_fact_and_the_unanswered_objection() {
         &last,
         [[28, 22], [35, 24]],
         [
-            "First vote: 5 ballots.\nA: 5.60\nB: 4.40",
-            "Last vote: 5 ballots.\nA: 7.00\nB: 4.80\nTop: A.",
+            "A              5.60        7.00\nB              4.40        4.80\n",
+            "Ballots           5           5\n",
         ],
     );
     let out = result(&play);
@@ -725,7 +826,16 @@ fn the_minority_keeps_its_fact_and_the_unanswered_objection() {
     assert_eq!(data.open_objections, [debt]);
     // Five facts; the group saw one of them.
     assert_eq!(data.facts_not_shown, 4);
-    assert!(out.text.contains("View against: 2 prefer B."));
+    let objection = &data.open_objection_texts[0];
+    assert_eq!(objection.option, OptionId::new(b'A').unwrap());
+    assert_eq!(objection.text, format!("{debt} s1 | The gate has no ramp."));
+    for part in [
+        "Top of the last vote: A. 3 of 5 ballots give no option more points than A.\nView against: 2 prefer B.\n".into(),
+        format!("\nOBJECTION {debt} to A\n{debt} s1 | The gate has no ramp.\n"),
+        format!("\nVIEW AGAINST, for B\nThe ballots that prefer it name this fact most often:\n{fact} "),
+    ] {
+        assert!(out.text.contains(&part), "{part}\n{}", out.text);
+    }
     assert!(out.text.contains(&format!("Open objections: {debt}.")));
     assert!(
         out.text
