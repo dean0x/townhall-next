@@ -24,13 +24,13 @@ cargo install --path crates/hall --locked
    ```
    hall run t4kc --claude opus=2 --claude sonnet=2 --claude haiku=2 --codex default=1 --dir ./notes
    ```
-   First you see the largest number of starts, the vendors that get the text, and the folder. Then you see one line for each step, with the seats that it waits for. A step that takes more than 30 seconds can get more lines. At the end you see the number of starts, the tokens and the price that the programs reported. Add `--details` for a line for each answer and each refused try. No line shows the text of an answer.
+   First you see the largest number of starts, the vendors that get the text, and the folder. Then you see one line for each step, with the seats that it waits for. A step that takes more than 30 seconds can get more lines. At the end you see the number of starts, the tokens and the price that the programs reported. Add `--details` for a line for each saved, refused or late answer. A try with no answer always gets a line. No line shows the text of an answer.
 3. **Watch it.** In the second window, type `hall watch t4kc --follow`. You see the steps, but no votes. Ctrl-C ends only this view.
 4. **Change its direction, if you want.** Type this in the second window:
    ```
    hall order "It must work without a network." --talk t4kc
    ```
-   The answer says where the talk starts again and how many votes no longer count. The agents go on. If `hall run` ended, type its command again.
+   If the first vote already started, a vote starts again. The answer then says which step it is and how many votes no longer count. The agents go on. If `hall run` ended, type its command again.
 5. **Read the result.** Type `hall result t4kc`. The next section explains it.
 6. **Rule.** A ruling is your final decision. The count is advice: you can choose each option, or none. The last line of the result has the command for the present state of the talk.
    ```
@@ -42,10 +42,10 @@ cargo install --path crates/hall --locked
 ## How to read the result
 | Part | What it says |
 |---|---|
-| SUMMARY | The option at the top, how many ballots agree, the view against it, the seats with no answer, and the objections that nobody answered. The hall counts this from the saved entries. No model writes it |
-| VOTES | The average points of each option, from 0 to 10, in the first and the last vote. The best option of the last vote is first |
+| SUMMARY | The option at the top, how many ballots agree, how many prefer other options, the seats with no answer, and the objections that nobody answered. The hall counts this from the saved entries. No model writes it |
+| VOTES | The average points of each option, from 0 to 10, in the first and the last vote. The best option of the last vote is first. Below the table you see the top options of each vote |
 | OPTIONS | The text of each option, below its letter |
-| VIEW AGAINST | The fact that the ballots against the top option name most often. If they name no fact, you see the reason of one ballot |
+| VIEW AGAINST | The largest group of ballots that prefers another option, and the fact that these ballots name most often. If they name no fact, you see the reason of one of them, if there is one. The view of a smaller group is only a number in SUMMARY |
 | OPEN OBJECTIONS | The text of each objection with no answer. Check these before you rule |
 
 A line that starts with a mark such as `e19 s2 |` is the text of a seat: entry 19, from seat 2.

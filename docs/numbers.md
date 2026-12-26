@@ -67,6 +67,6 @@ The number of whole parts is an open point for the next milestone.
 Date: 2026-12-26. The owner asked a real question. The question and the result are private.
 
 - 7 seats: 6 of Claude Code (Opus, Sonnet and Haiku, 2 each) and 1 of Codex.
-- 49 of at most 84 starts, about 90 seconds. All six steps ended.
+- 49 of at most 84 starts, about 90 seconds. All six rounds ended.
 - 9 tries were refused, 7 of them from Haiku. One seat of Haiku gave no answer in one step.
 - The Codex agent held the lock of its seat in each of its 6 starts, and the lock was free after each one. A script looked at the lock about once each second.

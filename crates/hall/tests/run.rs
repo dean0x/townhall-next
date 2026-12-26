@@ -114,13 +114,17 @@ impl Play {
     }
 
     fn command(&self, args: &[&str]) -> Command {
+        self.short(&[args, &["--details"]].concat())
+    }
+
+    /// The command as a person types it, with the short screen.
+    fn short(&self, args: &[&str]) -> Command {
         let bin = self.dir.join("bin");
         let mut command = self
             .home
             .command(&["run", &self.talk, "--lead", &self.lead]);
         command
             .args(args)
-            .arg("--details")
             .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
             .env("TMPDIR", self.dir.join("tmp"))
             .env("HALL_TEST_PAUSE_MS", "1");
@@ -1844,18 +1848,7 @@ fn without_details_the_runner_shows_the_steps_and_the_total() {
     // One refused answer, and one program that fails.
     play.mode("s1.1", "text\nNo right word.");
     play.mode("s2.1", "fail");
-    let mut command = play
-        .home
-        .command(&["run", &play.talk, "--lead", &play.lead]);
-    command
-        .args(["--claude", "opus=2", "--claude", "haiku=1"])
-        .env(
-            "PATH",
-            format!("{}:/usr/bin:/bin", play.dir.join("bin").display()),
-        )
-        .env("TMPDIR", play.dir.join("tmp"))
-        .env("HALL_TEST_PAUSE_MS", "1");
-    let out = support::output(&mut command);
+    let out = support::output(&mut play.short(&["--claude", "opus=2", "--claude", "haiku=1"]));
     let shown = exit(&out, 0);
     let steps: Vec<_> = shown
         .lines()
@@ -1873,13 +1866,51 @@ fn without_details_the_runner_shows_the_steps_and_the_total() {
     assert_eq!(shown.matches("\nTotal: ").count(), 1, "{shown}");
 }
 
+#[cfg(debug_assertions)]
+#[test]
+fn without_details_each_try_with_no_answer_gets_a_line() {
+    let play = Play::new(3);
+    let note = json!({"type":"item.completed","item":{"type":"error","message":"Slow network."}});
+    // One program that hangs with no error text, and one that uses a tool.
+    play.mode("s1.1", "child");
+    play.mode("s3", &format!("raw\n{note}\n{{\"type\":\"web_search\"}}"));
+    let mut command = play.short(&["--claude", "opus=2", "--codex", "default=1"]);
+    command.env("HALL_TEST_AGENT_MS", "4000");
+    let out = support::output(&mut command);
+    let shown = exit(&out, 0);
+    for line in [
+        "s1 claude opus: Try 1 of 3 failed. It reached its time limit after 4 s.\n",
+        "s3 codex default: Codex reported: Slow network.\ns3 codex default: The hall ended this agent,",
+        "Step 1 (fact) closed with no answer from s3.\nStep 2 (option) waits for s1, s2.\n",
+    ] {
+        assert!(shown.contains(line), "{line}\n{shown}");
+    }
+    assert!(!shown.contains("Saved as"), "{shown}");
+}
+
+#[test]
+fn without_details_a_note_before_an_answer_is_hidden_and_one_model_has_a_total() {
+    let play = Play::new(3);
+    let note = json!({"type":"item.completed","item":{"type":"error","message":"Slow network."}});
+    play.mode("s1", &format!("before\n{note}"));
+    let out = support::output(&mut play.short(&["--codex", "default=3"]));
+    let shown = exit(&out, 0);
+    assert!(!shown.contains("Slow network."), "{shown}");
+    let line = |name: &str| {
+        let start = format!("{name}: ");
+        shown.lines().find_map(|line| line.strip_prefix(&start))
+    };
+    assert!(line("Total").is_some(), "{shown}");
+    assert_eq!(line("Total"), line("codex default"), "{shown}");
+}
+
 #[test]
 fn a_talk_that_waits_for_a_ruling_ends_the_runner() {
     let play = Play::open(3, &["--ruling"]);
     let args = ["--claude", "opus=3"];
     let waits = format!(
         "{0} waits for a ruling.
-A ruling is the final decision of a person. The person can choose each option, also one that is not at the top, or none.
+A ruling is the final decision. A person, or an agent with the lead word, can choose each option, also one that is not at the top, or none.
 Run hall result {0}.\n",
         play.talk
     );

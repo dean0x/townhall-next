@@ -70,8 +70,10 @@ fn a_card_that_does_not_say_if_the_seat_owes_an_answer_is_refused() {
 
 #[test]
 fn a_step_gets_one_line_and_a_long_step_says_who_still_works() {
-    let due = |step: u16, seats: &[u16]| -> Due {
-        serde_json::from_value(json!({"run":0,"step":step,"lap":1,"seats":seats,"holding":seats,"ruling":false,"name":"fact","order":0,"no_answer":[],"next":""}))
+    // The step does not wait for s9, which gave no answer in the step before.
+    let due = |step: u16, holding: &[u16]| -> Due {
+        let seats = [holding, &[9]].concat();
+        serde_json::from_value(json!({"run":0,"step":step,"lap":1,"seats":seats,"holding":holding,"ruling":false,"name":"fact","order":0,"no_answer":[],"next":""}))
             .unwrap()
     };
     let mut progress = Progress::default();

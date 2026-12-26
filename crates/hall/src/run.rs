@@ -209,8 +209,10 @@ enum Cause {
     Reported,
     /// The output of the program was too long.
     Output,
-    /// The program works, but it gave no right answer.
-    Answer,
+    /// The program gave no answer and reported no error.
+    Silent,
+    /// The program works, but the hall refused its answer.
+    Refused,
 }
 
 /// What the due seats of one program show about it in this act.
@@ -281,7 +283,7 @@ impl Progress {
         let is_long = self
             .shown
             .is_some_and(|shown| now.saturating_duration_since(shown) >= LONG_STEP);
-        let mut seats = due.seats.clone();
+        let mut seats = due.holding.clone();
         seats.sort_unstable();
         if seats.is_empty() || !(is_new || is_long && self.seats != seats) {
             return None;
@@ -1061,7 +1063,7 @@ If too few other seats answered, hall silent ends the talk."
         self.totals[seat.model].add(&report);
         let act = seat.act;
         // The line of a failed try does not repeat an error that a note has.
-        let notes = if self.details || fault(&report).is_some() {
+        let notes = if self.details || report.result.is_err() {
             report.notes.as_slice()
         } else {
             &[]
@@ -1154,7 +1156,7 @@ If too few other seats answered, hall silent ends the talk."
         self.fail(
             i,
             &format!("The hall refused the answer. {cause}"),
-            Cause::Answer,
+            Cause::Refused,
         );
         self.seats[i].reason = Some(reason);
     }
@@ -1185,7 +1187,7 @@ If too few other seats answered, hall silent ends the talk."
     fn fail(&mut self, i: usize, reason: &str, cause: Cause) {
         let most = self.retries + 1;
         // A person can repair a program, but not an answer.
-        let shown = self.details || !matches!(cause, Cause::Answer);
+        let shown = self.details || !matches!(cause, Cause::Refused);
         let seat = &mut self.seats[i];
         seat.tries += 1;
         if matches!(cause, Cause::Program | Cause::Output) {
@@ -1261,25 +1263,23 @@ If too few other seats answered, hall silent ends the talk."
         for (model, total) in self.models.iter().zip(&self.totals) {
             text.push_str(&format!("\n{}: {}.", model.label(), total.text()));
         }
-        if self.models.len() > 1 {
-            let mut all = Total::default();
-            for total in &self.totals {
-                all.join(total);
-            }
-            text.push_str(&format!("\nTotal: {}.", all.text()));
-            let no_price: Vec<_> = self
-                .models
-                .iter()
-                .zip(&self.totals)
-                .filter(|(_, total)| total.reports > 0 && total.price.is_none())
-                .map(|(model, _)| model.label())
-                .collect();
-            if all.price.is_some() && !no_price.is_empty() {
-                text.push_str(&format!(
-                    " The price does not include {}.",
-                    no_price.join(", ")
-                ));
-            }
+        let mut all = Total::default();
+        for total in &self.totals {
+            all.join(total);
+        }
+        text.push_str(&format!("\nTotal: {}.", all.text()));
+        let no_price: Vec<_> = self
+            .models
+            .iter()
+            .zip(&self.totals)
+            .filter(|(_, total)| total.reports > 0 && total.price.is_none())
+            .map(|(model, _)| model.label())
+            .collect();
+        if all.price.is_some() && !no_price.is_empty() {
+            text.push_str(&format!(
+                " The price does not include {}.",
+                no_price.join(", ")
+            ));
         }
         match missing {
             Ok(0) => (),
@@ -1336,7 +1336,7 @@ fn fault(report: &Report) -> Option<(Cause, String)> {
     let no_answer = if report.reported {
         Cause::Reported
     } else {
-        Cause::Answer
+        Cause::Silent
     };
     match &report.result {
         Err(Failure::Time) => {

@@ -208,7 +208,7 @@ fn a_saved_cli_answer_says_to_stop_or_wait_as_requested_at_open() {
 }
 
 #[test]
-fn a_refused_seat_gets_a_command_that_it_can_run() {
+fn a_refused_seat_gets_only_a_command_that_it_can_run() {
     let play = Play::open(3, false, 1);
     for refusal in [Refusal::NotDue, Refusal::Full] {
         let next = |viewer, word| {
@@ -220,10 +220,12 @@ fn a_refused_seat_gets_a_command_that_it_can_run() {
             let out = render(&play.talk, MAIN, viewer, receipt).unwrap();
             out.text.lines().last().unwrap().to_owned()
         };
-        assert_eq!(
-            next(Viewer::Seat(seat(1)), Some("card-word")),
-            "Run hall next card-word."
-        );
+        // A seat at its limit can also not run hall next.
+        let last = match refusal {
+            Refusal::Full => "Stop here.",
+            _ => "Run hall next card-word.",
+        };
+        assert_eq!(next(Viewer::Seat(seat(1)), Some("card-word")), last);
         assert_eq!(next(Viewer::Lead, None), "Run hall due t9m1.");
     }
 }
@@ -250,9 +252,26 @@ fn the_printed_ruling_command_names_the_winner() {
     let options =
         "\nOPTIONS, best first\nOPTION B\ne3 person | South\nOPTION A\ne2 person | North\n";
     assert!(text.contains(options), "{text}");
-    let words = "\nA ruling is the final decision of a person. The person can choose each option, also one that is not at the top, or none.\nFor another choice, write its letter, or none, in place of B.\n";
+    let words = "\nA ruling is the final decision. A person, or an agent with the lead word, can choose each option, also one that is not at the top, or none.\nFor another choice, write its letter, or none, in place of B.\n";
     assert!(text.contains(words), "{text}");
     assert!(!text.contains("LETTER"));
+}
+
+#[test]
+fn a_result_with_no_ballot_does_not_say_best_first() {
+    let mut play = Play::open(3, false, 1);
+    reach_first(&mut play);
+    let stop = Input::Stop(Stop {
+        id: rid("stop"),
+        track: MAIN,
+        actor: Control::Terminal,
+        reason: None,
+    });
+    assert_eq!(play.send(stop).exit(), 0);
+    let result = render(&play.talk, MAIN, Viewer::Person, Request::Result(())).unwrap();
+    let options = "\nOPTIONS\nOPTION A\ne2 person | North\nOPTION B\ne3 person | South\n";
+    assert!(result.text.contains(options), "{}", result.text);
+    assert!(!result.text.contains("best first"), "{}", result.text);
 }
 
 #[test]

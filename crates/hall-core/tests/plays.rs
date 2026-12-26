@@ -666,7 +666,7 @@ fn tied_count_and_three_changed_seats_match_a_hand_count() {
         [[18, 15], [16, 16]],
         [
             "A              6.00        5.33\nB              5.00        5.33\n",
-            "Ballots           3           3\n",
+            "Ballots           3           3\nFirst vote, top options: A.\nLast vote, top options: A, B.\n",
         ],
     );
     assert!(
@@ -718,6 +718,74 @@ fn a_ruling_can_differ_without_altering_either_count() {
         assert!(text.contains(line));
     }
     end(&play, Outcome::Ruled);
+}
+
+#[test]
+fn the_view_against_counts_each_group_and_shows_a_reason_only_if_there_is_one() {
+    let last = |reasons: [&str; 5]| {
+        let mut play = Play::open_with_options(5, false, 1, &["North", "South", "East", "West"]);
+        for n in 1..=5 {
+            play.cast(n, &format!("fact\nSource {n} has a map."));
+        }
+        play.pass_due();
+        for n in 1..=5 {
+            play.cast(n, "score A=9 B=0 C=0 D=0");
+        }
+        play.pass_due();
+        for (n, (points, reason)) in (1..).zip(
+            [
+                "A=9 B=0 C=0 D=0",
+                "A=9 B=0 C=0 D=0",
+                "A=5 B=6 C=0 D=0",
+                "A=5 B=0 C=6 D=0",
+                "A=5 B=0 C=0 D=6",
+            ]
+            .into_iter()
+            .zip(reasons),
+        ) {
+            play.cast(n, &format!("score {points}\n{reason}"));
+        }
+        result(&play)
+    };
+    let out = last(["", "", "", "East is dry.", "West is dry."]);
+    let Some(Data::Result(data)) = &out.data else {
+        panic!("Missing result data")
+    };
+    assert_eq!(data.against_text, None);
+    for part in [
+        "2 of 5 ballots give no option more points than A.\nView against: 1 prefer B. 2 more ballots give other options more points than A.\n",
+        "\nVIEW AGAINST, for B\nThe ballots that prefer it name no fact and give no reason.\n",
+        "\nFirst vote, top options: A.\nLast vote, top options: A.\n",
+    ] {
+        assert!(out.text.contains(part), "{part}\n{}", out.text);
+    }
+    let out = last(["", "", "South is dry.", "", ""]);
+    let start = "\nVIEW AGAINST, for B\nOne ballot that prefers it gives this reason:\n";
+    let (_, reason) = out.text.split_once(start).unwrap();
+    assert!(
+        reason
+            .lines()
+            .next()
+            .unwrap()
+            .ends_with(" s3 | South is dry.")
+    );
+}
+
+#[test]
+fn a_last_vote_with_no_ballot_keeps_the_order_of_the_first_vote() {
+    let mut play = first(3, false);
+    scores(&mut play, &[(3, 8), (4, 9), (2, 7)]);
+    play.pass_due();
+    play.pass_due();
+    let text = result(&play).text;
+    for part in [
+        "\nVOTES, average points, best first\nOption   First vote   Last vote\nB              8.00           -\nA              3.00           -\n",
+        "\nFirst vote, top options: B.\nLast vote, top options: none.\n",
+        "\nOPTIONS, best first\nOPTION B\n",
+    ] {
+        assert!(text.contains(part), "{part}\n{text}");
+    }
+    end(&play, Outcome::TooFew);
 }
 
 #[test]

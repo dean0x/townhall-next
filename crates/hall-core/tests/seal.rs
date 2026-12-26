@@ -260,6 +260,25 @@ fn examine_counts(out: &Output, stage: Stage, kind: ViewKind, samples: &[Sample]
             assert_eq!(data.ruling_reason.is_some(), matches!(stage, Stage::Ruled));
             assert_eq!(data.ruling.is_some(), matches!(stage, Stage::Ruled));
             for sample in samples {
+                let shows_options = sample.batch == Options
+                    && matches!(stage, Stage::Ruling | Stage::Ruled | Stage::StoppedVote);
+                assert_eq!(
+                    data.options.iter().any(|line| line.entry == sample.id),
+                    shows_options,
+                    "Option: {stage:?}"
+                );
+                for line in &data.options {
+                    let seen = if shows_options && line.entry == sample.id {
+                        Seen::Body
+                    } else {
+                        Seen::None
+                    };
+                    examine(&line.text, sample, seen, stage, kind);
+                }
+                for line in &data.open_objection_texts {
+                    assert_ne!(line.entry, sample.id);
+                    examine(&line.text, sample, Seen::None, stage, kind);
+                }
                 assert!(!data.open_objections.contains(&sample.id));
                 examine(&data.next, sample, Seen::None, stage, kind);
                 examine(&data.talk, sample, Seen::None, stage, kind);
