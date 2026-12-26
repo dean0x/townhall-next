@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use hall_core::engine::NoAnswer;
 use hall_core::entry::SeatId;
 use hall_core::text::{AnswerError, escape};
+use hall_core::view::RULING;
 use serde::Deserialize;
 use serde_json::json;
 use tokio::signal::unix::{SignalKind, signal};
@@ -40,6 +41,8 @@ const ANSWER_CAP: usize = 128 * 1024;
 // A program that the hall ended can hold the lock of its seat for a moment.
 const LOCK_MOMENT: Duration = Duration::from_secs(5);
 const END_TIME: Duration = Duration::from_secs(10);
+// A step that takes longer than this says again which seats it waits for.
+const LONG_STEP: Duration = Duration::from_secs(30);
 const LOST: &str = "Not known if saved. Run the same command again.";
 const NO_START: &str = "The program did not start.";
 const OUTDATED: &str = "An order came before this answer. The seat gets a new card.";
@@ -53,6 +56,8 @@ pub struct Options {
     pub width: u16,
     pub retries: u16,
     pub starts: Option<u16>,
+    /// Show a line for each answer and each refused try.
+    pub details: bool,
 }
 
 /// Give the seats of Codex to the models of Claude Code, in turn from the first one.
@@ -104,11 +109,19 @@ struct Total {
 
 impl Total {
     fn add(&mut self, report: &Report) {
-        if let Some(n) = report.tokens {
-            self.reports += 1;
+        self.join(&Self {
+            tokens: report.tokens,
+            price: report.price,
+            reports: report.tokens.is_some().into(),
+        });
+    }
+
+    fn join(&mut self, other: &Self) {
+        self.reports += other.reports;
+        if let Some(n) = other.tokens {
             self.tokens = Some(self.tokens.unwrap_or(0).saturating_add(n));
         }
-        if let Some(price) = report.price {
+        if let Some(price) = other.price {
             self.price = Some(self.price.unwrap_or(0.0) + price);
         }
     }
@@ -182,6 +195,7 @@ struct Due {
     seats: Vec<SeatId>,
     holding: Vec<SeatId>,
     ruling: bool,
+    name: String,
     order: u32,
     no_answer: Vec<NoAnswer>,
     next: String,
@@ -250,6 +264,43 @@ impl Closed {
     }
 }
 
+/// The last line about the present step.
+#[derive(Default)]
+struct Progress {
+    act: Act,
+    seats: Vec<SeatId>,
+    shown: Option<Instant>,
+}
+
+impl Progress {
+    /// Give one line when a step starts. A long step gets one more line each time that fewer
+    /// seats work, but not for each answer.
+    fn news(&mut self, due: &Due, now: Instant) -> Option<String> {
+        let act = (due.run, due.step, due.lap);
+        let is_new = self.shown.is_none() || self.act != act;
+        let is_long = self
+            .shown
+            .is_some_and(|shown| now.saturating_duration_since(shown) >= LONG_STEP);
+        let mut seats = due.seats.clone();
+        seats.sort_unstable();
+        if seats.is_empty() || !(is_new || is_long && self.seats != seats) {
+            return None;
+        }
+        let names: Vec<_> = seats.iter().map(ToString::to_string).collect();
+        *self = Self {
+            act,
+            seats,
+            shown: Some(now),
+        };
+        Some(format!(
+            "Step {} ({}) waits for {}.",
+            due.step,
+            due.name,
+            names.join(", ")
+        ))
+    }
+}
+
 struct Runner<'a> {
     home: &'a Home,
     talk: String,
@@ -272,6 +323,9 @@ struct Runner<'a> {
     send: Sender<Event>,
     receive: Receiver<Event>,
     closed: Closed,
+    progress: Progress,
+    /// Show a line for each answer and each refused try.
+    details: bool,
     show: &'a mut dyn FnMut(&str),
 }
 
@@ -403,6 +457,8 @@ fn prepare<'a>(
         send,
         receive,
         closed: Closed::default(),
+        progress: Progress::default(),
+        details: options.details,
         show,
     })
 }
@@ -499,14 +555,17 @@ impl Runner<'_> {
             // A result exists, or a ruling waits. An agent can not add to it.
             if due.next == format!("hall result {}", self.talk) {
                 let state = if due.ruling {
-                    "waits for a ruling"
+                    format!("waits for a ruling.\n{RULING}\n")
                 } else {
-                    "ended"
+                    "ended. ".into()
                 };
                 return Ok(Response::text(
                     0,
-                    format!("{0} {state}. Run hall result {0}.", self.talk),
+                    format!("{0} {state}Run hall result {0}.", self.talk),
                 ));
+            }
+            if let Some(line) = self.progress.news(&due, Instant::now()) {
+                (self.show)(&line);
             }
             self.turn((due.run, due.step, due.lap), due.order);
             if self.say_silent(&due)? {
@@ -1001,7 +1060,13 @@ If too few other seats answered, hall silent ends the talk."
         seat.ended = Some(Instant::now());
         self.totals[seat.model].add(&report);
         let act = seat.act;
-        for note in &report.notes {
+        // The line of a failed try does not repeat an error that a note has.
+        let notes = if self.details || fault(&report).is_some() {
+            report.notes.as_slice()
+        } else {
+            &[]
+        };
+        for note in notes {
             match note {
                 Some(text) => self.line(i, &format!("Codex reported: {text}")),
                 None => self.line(i, "Codex reported an error."),
@@ -1014,7 +1079,7 @@ If too few other seats answered, hall silent ends the talk."
         let old = running.order != self.seats[i].order;
         if let Some((cause, reason)) = fault(&report) {
             if old {
-                self.line(i, OUTDATED);
+                self.detail(i, OUTDATED);
             } else {
                 self.fail(i, &reason, cause);
             }
@@ -1026,7 +1091,7 @@ If too few other seats answered, hall silent ends the talk."
                 drop(running.lock);
                 return said;
             }
-            Ok(_) if old => self.line(i, OUTDATED),
+            Ok(_) if old => self.detail(i, OUTDATED),
             Ok(_) => {
                 #[cfg(debug_assertions)]
                 if let Ok(answer) = &report.result {
@@ -1066,7 +1131,7 @@ If too few other seats answered, hall silent ends the talk."
                 let mut used = Total::default();
                 used.add(report);
                 let time = report.time.as_secs();
-                self.line(i, &format!("Saved{entry}. {time} s, {}.", used.text()));
+                self.detail(i, &format!("Saved{entry}. {time} s, {}.", used.text()));
             }
             2 if !old => {
                 #[cfg(debug_assertions)]
@@ -1075,9 +1140,9 @@ If too few other seats answered, hall silent ends the talk."
             }
             3 | 6 => {
                 self.seats[i].silent = true;
-                self.line(i, "The step closed before this answer. It does not count.");
+                self.detail(i, "The step closed before this answer. It does not count.");
             }
-            2 | 4 => self.line(i, OUTDATED),
+            2 | 4 => self.detail(i, OUTDATED),
             _ => return Err(Response::text(5, LOST)),
         }
         Ok(())
@@ -1119,6 +1184,8 @@ If too few other seats answered, hall silent ends the talk."
 
     fn fail(&mut self, i: usize, reason: &str, cause: Cause) {
         let most = self.retries + 1;
+        // A person can repair a program, but not an answer.
+        let shown = self.details || !matches!(cause, Cause::Answer);
         let seat = &mut self.seats[i];
         seat.tries += 1;
         if matches!(cause, Cause::Program | Cause::Output) {
@@ -1131,11 +1198,21 @@ If too few other seats answered, hall silent ends the talk."
         seat.silent = seat.tries >= most;
         let (tries, silent) = (seat.tries, seat.silent);
         let broken = seat.is_broken(self.retries);
+        if !shown {
+            return;
+        }
         self.line(i, &format!("Try {tries} of {most} failed. {reason}"));
         if broken {
             self.line(i, "This seat has no try left in this step.");
         } else if silent {
             self.line(i, "This seat gives no answer in this step.");
+        }
+    }
+
+    /// A line that only a runner with `--details` shows.
+    fn detail(&mut self, i: usize, text: &str) {
+        if self.details {
+            self.line(i, text);
         }
     }
 
@@ -1183,6 +1260,26 @@ If too few other seats answered, hall silent ends the talk."
         let mut text = format!("Starts: {} of {}.", self.used, self.cap);
         for (model, total) in self.models.iter().zip(&self.totals) {
             text.push_str(&format!("\n{}: {}.", model.label(), total.text()));
+        }
+        if self.models.len() > 1 {
+            let mut all = Total::default();
+            for total in &self.totals {
+                all.join(total);
+            }
+            text.push_str(&format!("\nTotal: {}.", all.text()));
+            let no_price: Vec<_> = self
+                .models
+                .iter()
+                .zip(&self.totals)
+                .filter(|(_, total)| total.reports > 0 && total.price.is_none())
+                .map(|(model, _)| model.label())
+                .collect();
+            if all.price.is_some() && !no_price.is_empty() {
+                text.push_str(&format!(
+                    " The price does not include {}.",
+                    no_price.join(", ")
+                ));
+            }
         }
         match missing {
             Ok(0) => (),

@@ -77,7 +77,15 @@ impl Runner {
         command
             .args(["run", &talk.id])
             .args(MODELS)
-            .args(["--width", "4", "--starts", &cap, "--lead", &talk.lead])
+            .args([
+                "--width",
+                "4",
+                "--starts",
+                &cap,
+                "--details",
+                "--lead",
+                &talk.lead,
+            ])
             .env("HALL_TEST_REFUSED", permit.out.join(REFUSED))
             .process_group(0)
             .stdin(Stdio::null())

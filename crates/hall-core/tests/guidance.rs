@@ -4,7 +4,7 @@ pub mod support;
 
 use std::time::Duration;
 
-use hall_core::engine::{Control, Input, Open, Reply, Rule, Say, Stop};
+use hall_core::engine::{Control, Input, Open, Refusal, Reply, Rule, Say, Stop};
 use hall_core::entry::{Door, TalkId};
 use hall_core::talk::{MAIN, Outcome, Talk};
 use hall_core::text::{AnswerInput, OptionId};
@@ -207,6 +207,27 @@ fn a_saved_cli_answer_says_to_stop_or_wait_as_requested_at_open() {
     }
 }
 
+#[test]
+fn a_refused_seat_gets_a_command_that_it_can_run() {
+    let play = Play::open(3, false, 1);
+    for refusal in [Refusal::NotDue, Refusal::Full] {
+        let next = |viewer, word| {
+            let receipt = Request::Receipt(Receipt {
+                reply: Reply::Refused(refusal),
+                word,
+                submitted_pass: false,
+            });
+            let out = render(&play.talk, MAIN, viewer, receipt).unwrap();
+            out.text.lines().last().unwrap().to_owned()
+        };
+        assert_eq!(
+            next(Viewer::Seat(seat(1)), Some("card-word")),
+            "Run hall next card-word."
+        );
+        assert_eq!(next(Viewer::Lead, None), "Run hall due t9m1.");
+    }
+}
+
 fn result_after(ballot: &str) -> String {
     let mut play = Play::open(3, true, 1);
     reach_first(&mut play);
@@ -225,14 +246,19 @@ fn result_after(ballot: &str) -> String {
 fn the_printed_ruling_command_names_the_winner() {
     let text = result_after("score A=3 B=8\nSouth is dry.");
     assert!(text.ends_with("\nRun hall rule t9m1-o0 B.\n"), "{text}");
+    // The best option is first, and its text is below its letter.
+    let options =
+        "\nOPTIONS, best first\nOPTION B\ne3 person | South\nOPTION A\ne2 person | North\n";
+    assert!(text.contains(options), "{text}");
+    let words = "\nA ruling is the final decision of a person. The person can choose each option, also one that is not at the top, or none.\nFor another choice, write its letter, or none, in place of B.\n";
+    assert!(text.contains(words), "{text}");
     assert!(!text.contains("LETTER"));
 }
 
 #[test]
 fn the_printed_ruling_command_names_no_option_in_a_tie() {
     let text = result_after("score A=6 B=6\nBoth are dry.");
-    let end =
-        "\nEqual at the top: A, B. Choose one of them for LETTER.\nRun hall rule t9m1-o0 LETTER.\n";
+    let end = "\nEqual at the top: A, B. Write a letter, or none, in place of LETTER.\nRun hall rule t9m1-o0 LETTER.\n";
     assert!(text.ends_with(end), "{text}");
 }
 

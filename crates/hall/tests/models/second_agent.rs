@@ -55,7 +55,7 @@ impl Scene {
             .stage
             .home
             .command(&args)
-            .args(["--codex", "default=1"])
+            .args(["--codex", "default=1", "--details"])
             .env("HOME", self.place.path(""))
             .env("TMPDIR", self.place.path(""))
             .env(

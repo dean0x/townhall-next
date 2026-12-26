@@ -145,7 +145,7 @@ const SPECS: &[Spec] = &[
     Spec::new(
         Name::Run,
         "run",
-        "<talk> [--claude <model=n>] [--codex <model=n>] [--no-codex] [--dir <path>] [--width <n>] [--retries <n>] [--starts <n>] [--lead <word>]",
+        "<talk> [--claude <model=n>] [--codex <model=n>] [--no-codex] [--dir <path>] [--width <n>] [--retries <n>] [--starts <n>] [--details] [--lead <word>]",
         &[
             ("--claude", Repeat),
             ("--codex", Repeat),
@@ -154,6 +154,7 @@ const SPECS: &[Spec] = &[
             ("--width", Value),
             ("--retries", Value),
             ("--starts", Value),
+            ("--details", Switch),
             ("--lead", Value),
         ],
     ),
@@ -660,6 +661,7 @@ fn options(args: &Args<'_>) -> Result<Options, String> {
         width: number("--width", 1, 50)?.unwrap_or(5),
         retries: number("--retries", 0, 5)?.unwrap_or(2),
         starts: number("--starts", 1, u16::MAX)?,
+        details: args.has("--details"),
     })
 }
 

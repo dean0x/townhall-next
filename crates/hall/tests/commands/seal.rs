@@ -27,6 +27,9 @@ const KEYS: &[&str] = &[
     "ruling_reason",
     "against_text",
     "open_objections",
+    "open_objection_texts",
+    "options",
+    "name",
     "facts_not_shown",
     "no_answer",
 ];

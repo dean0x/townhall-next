@@ -47,7 +47,7 @@ fn why_compares_counted_top_sets_after_both_tallies() {
     let text = why(&play);
     let expected = format!("s1 changed top options: A, B ({old}) to A ({new}).");
     assert!(text.contains(&expected), "Counted top sets did not appear");
-    assert!(text.find("Last vote:") < text.find(&expected));
+    assert!(text.find("Last vote").unwrap() < text.find(&expected).unwrap());
     assert_eq!(text.matches("changed top options:").count(), 1);
     replay(&play.talk);
 }
@@ -665,8 +665,8 @@ fn tied_count_and_three_changed_seats_match_a_hand_count() {
         &last,
         [[18, 15], [16, 16]],
         [
-            "First vote: 3 ballots.\nA: 6.00\nB: 5.00",
-            "Last vote: 3 ballots.\nA: 5.33\nB: 5.33\nTop: A, B.",
+            "A              6.00        5.33\nB              5.00        5.33\n",
+            "Ballots           3           3\n",
         ],
     );
     assert!(
@@ -703,8 +703,8 @@ fn a_ruling_can_differ_without_altering_either_count() {
         &last,
         [[21, 12], [27, 9]],
         [
-            "First vote: 3 ballots.\nA: 7.00\nB: 4.00",
-            "Last vote: 3 ballots.\nA: 9.00\nB: 3.00\nTop: A.",
+            "A              7.00        9.00\nB              4.00        3.00\n",
+            "Ballots           3           3\n",
         ],
     );
     assert!(why(&play).contains("No seat changed its top options."));
@@ -743,8 +743,8 @@ fn the_minority_keeps_its_fact_and_the_unanswered_objection() {
         &last,
         [[28, 22], [35, 24]],
         [
-            "First vote: 5 ballots.\nA: 5.60\nB: 4.40",
-            "Last vote: 5 ballots.\nA: 7.00\nB: 4.80\nTop: A.",
+            "A              5.60        7.00\nB              4.40        4.80\n",
+            "Ballots           5           5\n",
         ],
     );
     let out = result(&play);
@@ -758,7 +758,16 @@ fn the_minority_keeps_its_fact_and_the_unanswered_objection() {
     assert_eq!(data.open_objections, [debt]);
     // Five facts; the group saw one of them.
     assert_eq!(data.facts_not_shown, 4);
-    assert!(out.text.contains("View against: 2 prefer B."));
+    let objection = &data.open_objection_texts[0];
+    assert_eq!(objection.option, OptionId::new(b'A').unwrap());
+    assert_eq!(objection.text, format!("{debt} s1 | The gate has no ramp."));
+    for part in [
+        "Top of the last vote: A. 3 of 5 ballots give no option more points than A.\nView against: 2 prefer B.\n".into(),
+        format!("\nOBJECTION {debt} to A\n{debt} s1 | The gate has no ramp.\n"),
+        format!("\nVIEW AGAINST, for B\nThe ballots that prefer it name this fact most often:\n{fact} "),
+    ] {
+        assert!(out.text.contains(&part), "{part}\n{}", out.text);
+    }
     assert!(out.text.contains(&format!("Open objections: {debt}.")));
     assert!(
         out.text

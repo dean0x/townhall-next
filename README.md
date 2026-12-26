@@ -4,13 +4,15 @@
 
 **In work, not ready for use.** There is no release, and each part can still change.
 
+[docs/guide.md](docs/guide.md) shows one talk from its question to your ruling.
+
 ## What works today
 Run `hall help` for the command list. `hall` with no arguments shows the same list.
 
 - Run `hall open decision "Where should we keep the cache?" --seats 3 --option "On each computer" --option "On one server"`. It starts the local process if necessary.
 - Give each seat its printed `hall join` command. Keep the lead word private.
 - After a seat joins, run `hall next` with its seat word. Use `hall read` for another page or an entry. Follow the `hall say` command on the card. Send answer text through standard input. A pass reads no text.
-- Use `hall due` to see which seats still have work. Use `hall watch --follow` to see changes, `hall result` to see the count, and `hall why` to see what changed. Give the talk ID to these commands.
+- Use `hall due` to see which seats still have work. Use `hall watch --follow` to see changes, `hall result` to see the count with the text of each option, and `hall why` to see what changed. Give the talk ID to these commands.
 - Use `hall order`, `hall rule`, `hall silent`, or `hall stop` from a terminal or with the talk's lead word. Use `hall serve --stop` from a terminal to stop the process.
 - `hall silent TALK s3` says that seat s3 gives no answer in the present step. The step then does not wait for it. The seat can still answer until the step closes. A new order voids the act.
 - Use `hall verify` to check the store. It does not repair rows.
@@ -26,6 +28,7 @@ hall run t4kc --claude opus=2 --codex default=1 --dir ./notes
 
 - The seats take the models in their order: first each `--claude`, then each `--codex`. The word `default` means the model that Codex selects itself.
 - Before the first start you see the seats, the largest number of starts, the vendors that get the text, and the folder.
+- Then you see one line for each step, with the seats that it waits for, and the total at the end. Add `--details` for a line for each answer and each refused try. A fault of a program always gets a line.
 - Without `--dir`, the agents get no folder. With it, they can read the files of that folder.
 - Use a terminal or the lead word. Press Ctrl-C to end the agents. The same command goes on later.
 - If you close the window, the runner and its agents end, also with `nohup`. To go on without a window, start the runner inside `tmux` or a similar program.

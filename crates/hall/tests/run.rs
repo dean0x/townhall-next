@@ -120,6 +120,7 @@ impl Play {
             .command(&["run", &self.talk, "--lead", &self.lead]);
         command
             .args(args)
+            .arg("--details")
             .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
             .env("TMPDIR", self.dir.join("tmp"))
             .env("HALL_TEST_PAUSE_MS", "1");
@@ -374,11 +375,14 @@ To run without Codex, add --no-codex to the same command.
         "Starts: {starts} of 36.
 claude opus: {} tokens, ${:.4}.
 codex default: {} tokens.
+Total: {} tokens, ${:.4}. The price does not include codex default.
 {talk} ended. Run hall result {talk}.
 ",
         2 * per_seat * 120,
         2.0 * per_seat as f64 * 0.25,
         per_seat * 1050,
+        per_seat * (2 * 120 + 1050),
+        2.0 * per_seat as f64 * 0.25,
     );
     assert!(shown.ends_with(&end), "{shown}");
     let answers: Vec<_> = shown
@@ -1175,6 +1179,7 @@ The agents get no folder.
 A Codex agent can read each file that your user can read. What it reads can go to OpenAI and to the other agents.
 Your private AGENTS.md reaches it.
 To run without Codex, add --no-codex to the same command.
+Step 1 (fact) waits for s1, s2, s3.
 s1 codex gpt-9: ",
         play.talk
     );
@@ -1834,10 +1839,50 @@ fn one_hang_of_codex_counts_for_each_codex_seat_of_the_round() {
 }
 
 #[test]
+fn without_details_the_runner_shows_the_steps_and_the_total() {
+    let play = Play::new(3);
+    // One refused answer, and one program that fails.
+    play.mode("s1.1", "text\nNo right word.");
+    play.mode("s2.1", "fail");
+    let mut command = play
+        .home
+        .command(&["run", &play.talk, "--lead", &play.lead]);
+    command
+        .args(["--claude", "opus=2", "--claude", "haiku=1"])
+        .env(
+            "PATH",
+            format!("{}:/usr/bin:/bin", play.dir.join("bin").display()),
+        )
+        .env("TMPDIR", play.dir.join("tmp"))
+        .env("HALL_TEST_PAUSE_MS", "1");
+    let out = support::output(&mut command);
+    let shown = exit(&out, 0);
+    let steps: Vec<_> = shown
+        .lines()
+        .filter(|line| line.starts_with("Step "))
+        .collect();
+    assert_eq!(steps[0], "Step 1 (fact) waits for s1, s2, s3.", "{shown}");
+    assert_eq!(steps[1], "Step 2 (option) waits for s1, s2, s3.", "{shown}");
+    let last = steps.last().unwrap();
+    assert!(last.starts_with("Step 5 (last vote) waits for s1, s2, s3."));
+    for hidden in ["Saved as", "refused", "tokens reported"] {
+        assert!(!shown.contains(hidden), "{shown}");
+    }
+    // A person can repair a program, so its fault stays.
+    assert!(shown.contains("s2 claude opus: Try 1 of 3 failed. The program ended with exit 3"));
+    assert_eq!(shown.matches("\nTotal: ").count(), 1, "{shown}");
+}
+
+#[test]
 fn a_talk_that_waits_for_a_ruling_ends_the_runner() {
     let play = Play::open(3, &["--ruling"]);
     let args = ["--claude", "opus=3"];
-    let waits = format!("{0} waits for a ruling. Run hall result {0}.\n", play.talk);
+    let waits = format!(
+        "{0} waits for a ruling.
+A ruling is the final decision of a person. The person can choose each option, also one that is not at the top, or none.
+Run hall result {0}.\n",
+        play.talk
+    );
     let first = play.start(&args);
     first.says(&waits);
     let (code, shown) = first.end();

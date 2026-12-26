@@ -67,3 +67,30 @@ fn a_card_that_does_not_say_if_the_seat_owes_an_answer_is_refused() {
         );
     }
 }
+
+#[test]
+fn a_step_gets_one_line_and_a_long_step_says_who_still_works() {
+    let due = |step: u16, seats: &[u16]| -> Due {
+        serde_json::from_value(json!({"run":0,"step":step,"lap":1,"seats":seats,"holding":seats,"ruling":false,"name":"fact","order":0,"no_answer":[],"next":""}))
+            .unwrap()
+    };
+    let mut progress = Progress::default();
+    let start = Instant::now();
+    let mut at = |due: Due, seconds| progress.news(&due, start + Duration::from_secs(seconds));
+    let line = |text: &str| Some(text.to_owned());
+    assert_eq!(
+        at(due(1, &[2, 3, 1]), 0),
+        line("Step 1 (fact) waits for s1, s2, s3.")
+    );
+    // A fast answer gets no line.
+    assert_eq!(at(due(1, &[2, 3]), 29), None);
+    assert_eq!(
+        at(due(1, &[2, 3]), 30),
+        line("Step 1 (fact) waits for s2, s3.")
+    );
+    // With no change there is nothing to say.
+    assert_eq!(at(due(1, &[2, 3]), 90), None);
+    assert_eq!(at(due(1, &[3]), 91), line("Step 1 (fact) waits for s3."));
+    assert_eq!(at(due(2, &[]), 92), None);
+    assert_eq!(at(due(2, &[1]), 93), line("Step 2 (fact) waits for s1."));
+}

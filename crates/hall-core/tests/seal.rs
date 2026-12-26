@@ -172,7 +172,7 @@ fn examine_counts(out: &Output, stage: Stage, kind: ViewKind, samples: &[Sample]
         kind,
         ViewKind::Result | ViewKind::ResultJson | ViewKind::Why
     );
-    for (title, tally) in ["First vote:", "Last vote:"].into_iter().zip(expected) {
+    for (title, tally) in ["First vote", "Last vote"].into_iter().zip(expected) {
         assert_eq!(
             out.text.contains(title),
             summary && tally.is_some(),
@@ -183,7 +183,7 @@ fn examine_counts(out: &Output, stage: Stage, kind: ViewKind, samples: &[Sample]
         .text
         .lines()
         .filter(|line| {
-            ["A: ", "B: ", "C: "]
+            ["A  ", "B  ", "C  "]
                 .iter()
                 .any(|label| line.starts_with(label))
         })
@@ -191,7 +191,7 @@ fn examine_counts(out: &Output, stage: Stage, kind: ViewKind, samples: &[Sample]
     assert_eq!(
         point_lines,
         if summary {
-            3 * expected.iter().flatten().count()
+            3 * usize::from(expected.iter().any(Option::is_some))
         } else {
             0
         }
@@ -398,6 +398,17 @@ fn check(talk: &Talk, stage: Stage, samples: &[Sample], refusal: Reply) {
                         }
                         ViewKind::Result | ViewKind::ResultJson
                             if i == 1 && matches!(stage, Stage::Ruling) =>
+                        {
+                            Seen::Body
+                        }
+                        // A result shows each option.
+                        ViewKind::Result | ViewKind::ResultJson
+                            if sample.batch == Options
+                                && allowed
+                                && matches!(
+                                    stage,
+                                    Stage::Ruling | Stage::Ruled | Stage::StoppedVote
+                                ) =>
                         {
                             Seen::Body
                         }

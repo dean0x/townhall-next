@@ -604,7 +604,10 @@ fn can_run(saved: &Loaded) -> Result<Response> {
     if due.ruling && due.seats.is_empty() {
         return Ok(Response::text(
             0,
-            format!("{id} waits for a ruling. Run hall result {id}."),
+            format!(
+                "{id} waits for a ruling.\n{}\nRun hall result {id}.",
+                view::RULING
+            ),
         ));
     }
     let mut response = Response::text(0, format!("{id} is open. Run hall due {id}."));
