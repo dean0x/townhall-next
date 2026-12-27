@@ -351,11 +351,8 @@ Run hall open NAME QUESTION --seats N.
     make_dir(&home.path, 0o700);
     assert_eq!(json(&home.run(&["format", "--json"]), 0)["text"], LIST);
     assert!(std::fs::read_dir(&home.path).is_ok_and(|mut files| files.next().is_none()));
-    // The other commands need a home folder.
-    let bare = |name: &str| {
-        let mut command = home.command(&[name]);
-        output(command.env_remove("HOME").env_remove("HALL_HOME"))
-    };
+    // The other commands need a hall folder, and an empty name is none.
+    let bare = |name: &str| output(home.command(&[name]).env("HALL_HOME", ""));
     assert_eq!(bare("format").status.code(), Some(0));
     assert_eq!(bare("watch").status.code(), Some(5));
     assert_eq!(
