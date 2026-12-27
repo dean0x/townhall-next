@@ -251,7 +251,8 @@ mod seal {
         let show = match (&entry.row.action, &entry.row.data.value) {
             (Action::Say { key, arrival, .. }, Payload::Say(act)) => {
                 let def = step(talk, place.step)?;
-                if def.kind == StepKind::Vote || matches!(act, Act::Score { .. }) {
+                // A pass in a vote stays sealed too.
+                if def.kind == StepKind::Vote || act.is_ballot() {
                     released() || (own(key.seat) && talk.run(track) == Some(place.run))
                 } else if def.kind == StepKind::Collect || *arrival == Arrival::Late {
                     own(key.seat) || talk.close_for(place).is_some()
@@ -311,6 +312,9 @@ mod seal {
                 Payload::Say(Act::Score { scores, because }) => Some((scores, because)),
                 _ => None,
             }
+        }
+        pub(super) fn is_ballot(self) -> bool {
+            self.0.is_ballot()
         }
         pub(super) fn is_text(self) -> bool {
             matches!(self.0.row.data.value, Payload::Say(Act::Text { .. }))
@@ -1459,7 +1463,7 @@ impl View<'_> {
                 let message = if let Some(entry) = entry {
                     if let Some(door) = entry.control_label() {
                         format!("Saved as {id} ({door}).")
-                    } else if entry.score().is_some() && request.submitted_pass {
+                    } else if entry.is_ballot() && request.submitted_pass {
                         if self.in_force(id) {
                             format!("The vote stays: {id}. The pass was not saved.")
                         } else {

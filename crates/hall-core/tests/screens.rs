@@ -454,7 +454,7 @@ impl Fixture {
 }
 
 fn options(ids: &[u64]) -> Vec<OptionLine> {
-    (b'A'..)
+    (0..)
         .zip(ids)
         .map(|(c, &n)| OptionLine {
             label: OptionId::new(c).unwrap(),
@@ -549,10 +549,10 @@ fn vote_fixture() -> Fixture {
     let choices = &[2, 19, 22];
     f.start(3, 1, start(&[3], choices));
     f.pad(71);
-    let scores = (*b"ABC")
+    let scores = ["A", "B", "C"]
         .into_iter()
         .zip([3, 6, 7])
-        .map(|(letter, value)| (OptionId::new(letter).unwrap(), value))
+        .map(|(letter, value)| (OptionId::parse(letter).unwrap(), value))
         .collect();
     f.act(
         3,
@@ -809,7 +809,7 @@ fn full_card(n: u16) -> (Fixture, Vec<EntryNo>) {
     let scores = options
         .iter()
         .enumerate()
-        .map(|(i, _)| (OptionId::new(b'A' + i as u8).unwrap(), 10))
+        .map(|(i, _)| (OptionId::new(i).unwrap(), 10))
         .collect::<BTreeMap<_, _>>();
     f.act(
         1,

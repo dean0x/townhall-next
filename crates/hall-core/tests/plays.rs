@@ -282,13 +282,13 @@ fn end(play: &Play, outcome: Outcome) {
     replay(&play.talk);
 }
 
-fn rule(play: &mut Play, run: u32, choice: u8) -> Reply {
+fn rule(play: &mut Play, run: u32, choice: &str) -> Reply {
     play.send(Input::Rule(Rule {
         id: rid("pick"),
         track: MAIN,
         actor: Control::Terminal,
         run,
-        choice: OptionId::new(choice),
+        choice: OptionId::parse(choice),
         reason: "Use the route on public land.",
     }))
 }
@@ -315,7 +315,7 @@ fn late_rulings_and_orders_for_the_wrong_step_do_not_change_the_talk() {
     ));
     let before = play.talk.clone();
     assert_eq!(
-        rule(&mut play, 0, b'A'),
+        rule(&mut play, 0, "A"),
         Refusal::WrongRun { current: 1 }.into()
     );
     assert_eq!(play.say(&unused, NORTH).exit(), 4);
@@ -323,7 +323,7 @@ fn late_rulings_and_orders_for_the_wrong_step_do_not_change_the_talk() {
     assert!(play.talk == before, "A stale request changed the talk");
     assert_eq!(play.talk.due(MAIN).unwrap().seats.len(), 3);
     let current = ballots(&mut play, 3, NORTH);
-    assert_eq!(rule(&mut play, 1, b'B').exit(), 0);
+    assert_eq!(rule(&mut play, 1, "B").exit(), 0);
     assert_eq!(
         play.talk
             .result(MAIN)
@@ -768,7 +768,7 @@ fn a_ruling_can_differ_without_altering_either_count() {
     play.pass_due();
     let last = scores(&mut play, &[(10, 2), (8, 4), (9, 3)]);
     assert!(result(&play).text.contains("no ruling yet"));
-    assert_eq!(rule(&mut play, 0, b'B').exit(), 0);
+    assert_eq!(rule(&mut play, 0, "B").exit(), 0);
     // First: (8+7+6, 3+4+5). Last: (10+8+9, 2+4+3). Divide each sum by three.
     count_by_hand(
         &play,
@@ -894,13 +894,13 @@ fn the_minority_keeps_its_fact_and_the_unanswered_objection() {
     };
     let minority = data.last.as_ref().unwrap().against.as_ref().unwrap();
     assert_eq!(minority.ballots, last[3..]);
-    assert_eq!(minority.option, OptionId::new(b'B').unwrap());
+    assert_eq!(minority.option, OptionId::parse("B").unwrap());
     assert_eq!(minority.fact, Some(fact));
     assert_eq!(data.open_objections, [debt]);
     // Five facts; the group saw one of them.
     assert_eq!(data.facts_not_shown, 4);
     let objection = &data.open_objection_texts[0];
-    assert_eq!(objection.option, OptionId::new(b'A').unwrap());
+    assert_eq!(objection.option, OptionId::parse("A").unwrap());
     assert_eq!(objection.text, format!("{debt} s1 | The gate has no ramp."));
     for part in [
         "Top of the last vote: A. 3 of 5 ballots give no option more points than A.\nView against: 2 prefer B.\n".into(),

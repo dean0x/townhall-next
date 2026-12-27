@@ -1,7 +1,46 @@
 //! Text of others can not hide a sign or act on the terminal.
 #![allow(clippy::unwrap_used)]
 
-use hall_core::text::escape;
+use std::collections::BTreeMap;
+
+use hall_core::text::{OptionId, escape};
+
+#[test]
+fn options_after_z_have_two_letters_and_keep_their_order() {
+    for (index, letters) in [
+        (0, "A"),
+        (25, "Z"),
+        (26, "AA"),
+        (39, "AN"),
+        (51, "AZ"),
+        (52, "BA"),
+        (701, "ZZ"),
+    ] {
+        let id = OptionId::new(index).unwrap();
+        assert_eq!(id.to_string(), letters);
+        assert_eq!(OptionId::parse(letters), Some(id));
+    }
+    assert_eq!(OptionId::new(702), None);
+    let all: Vec<_> = (0..702)
+        .map(|index| OptionId::new(index).unwrap())
+        .collect();
+    assert!(all.is_sorted_by(|a, b| a < b));
+}
+
+#[test]
+fn forty_options_never_use_the_template_word() {
+    assert!((0..40).all(|index| OptionId::new(index).unwrap().to_string() != "ID"));
+}
+
+#[test]
+fn an_option_is_only_one_or_two_capital_letters() {
+    for wrong in ["", "a", "1", "É", "Aa", "aA", "A1", " A", "A ", "AAA"] {
+        assert_eq!(OptionId::parse(wrong), None, "{wrong:?}");
+    }
+    let saved = toml::from_str::<BTreeMap<OptionId, i16>>("AA = 3\nZ = 2\nA = 1").unwrap();
+    assert!(saved.into_values().eq([1, 2, 3]));
+    assert!(toml::from_str::<BTreeMap<OptionId, i16>>("Aa = 1").is_err());
+}
 
 #[test]
 fn control_signs_and_line_breaks_show_as_codes() {

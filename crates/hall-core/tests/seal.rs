@@ -4,8 +4,8 @@ mod support;
 
 use std::time::Duration;
 
-use hall_core::engine::{Control, Input, Refusal, Reply, Rule, Silent, Stop};
-use hall_core::entry::{EntryNo, SeatId};
+use hall_core::engine::{Control, Input, Planned, Refusal, Reply, Rule, Silent, Stop};
+use hall_core::entry::{Draft, EntryNo, SeatId};
 use hall_core::talk::{MAIN, Outcome, Talk};
 use hall_core::text::{AnswerError, Fault, OptionId};
 use hall_core::view::{
@@ -226,17 +226,17 @@ fn examine_counts(out: &Output, stage: Stage, kind: ViewKind, samples: &[Sample]
                     assert_eq!(tally.counted, ids);
                     assert_eq!(tally.points.iter().map(|p| p.sum).collect::<Vec<_>>(), sums);
                     let top = if batch == First {
-                        b'B'
+                        "B"
                     } else if batch == Last {
-                        b'C'
+                        "C"
                     } else {
-                        b'A'
+                        "A"
                     };
-                    assert_eq!(tally.top, [OptionId::new(top).unwrap()]);
+                    assert_eq!(tally.top, [OptionId::parse(top).unwrap()]);
                     if batch == Last {
                         let against = tally.against.as_ref().unwrap();
                         assert_eq!(against.ballots, [ids[2]]);
-                        assert_eq!(against.option, OptionId::new(b'A').unwrap());
+                        assert_eq!(against.option, OptionId::parse("A").unwrap());
                         assert_eq!(against.fact, Some(samples[1].id));
                     } else {
                         assert!(tally.against.is_none());
@@ -524,7 +524,9 @@ fn every_view_keeps_each_batch_sealed_until_its_release() {
     collect(&mut play, &mut samples, 1, Facts, "fact");
     check(&play.talk, Stage::Fact, &samples, BAD_CODE);
     collect(&mut play, &mut samples, 2, Facts, "fact");
+    check(&play.talk, Stage::Fact, &samples, BAD_CODE);
     collect(&mut play, &mut samples, 3, Facts, "fact");
+    check(&play.talk, Stage::Option, &samples, BAD_CODE);
     collect(&mut play, &mut samples, 1, Options, "option");
     check(&play.talk, Stage::Option, &samples, BAD_CODE);
     play.pass_due();
@@ -533,16 +535,20 @@ fn every_view_keeps_each_batch_sealed_until_its_release() {
     assert_eq!(refusal.exit(), 2);
     check(&play.talk, Stage::First, &samples, refusal);
     vote(&mut play, &mut samples, 2, 1, First);
+    check(&play.talk, Stage::First, &samples, refusal);
     vote(&mut play, &mut samples, 3, 2, First);
+    check(&play.talk, Stage::Object, &samples, BAD_CODE);
     play.cast(2, "objection --to C\nThe slope is steep.");
     check(&play.talk, Stage::Object, &samples, BAD_CODE);
     play.pass_due();
     check(&play.talk, Stage::Answer, &samples, BAD_CODE);
     play.pass_due();
+    check(&play.talk, Stage::Last, &samples, BAD_CODE);
     vote(&mut play, &mut samples, 1, 3, Last);
     check(&play.talk, Stage::Last, &samples, BAD_CODE);
     let old_revision = play.code(1);
     vote(&mut play, &mut samples, 2, 4, Last);
+    check(&play.talk, Stage::Last, &samples, BAD_CODE);
     vote(&mut play, &mut samples, 3, 5, Last);
     check(&play.talk, Stage::Ruling, &samples, BAD_CODE);
 
@@ -563,13 +569,122 @@ fn every_view_keeps_each_batch_sealed_until_its_release() {
             track: MAIN,
             actor: Control::Terminal,
             run: 1,
-            choice: OptionId::new(b'A'),
+            choice: OptionId::parse("A"),
             reason: "Rule for the path."
         }))
         .exit(),
         0
     );
     check(&play.talk, Stage::Ruled, &samples, BAD_CODE);
+}
+
+#[test]
+fn a_ballot_stays_sealed_in_a_step_that_is_no_vote() {
+    let mut play = Play::open(3, false, 27);
+    let mut samples = Vec::new();
+    for n in 1..=3 {
+        collect(&mut play, &mut samples, n, Facts, "fact");
+    }
+    collect(&mut play, &mut samples, 1, Options, "option");
+    play.pass_due();
+    vote(&mut play, &mut samples, 1, 0, First);
+    let ballot = play.talk.entry(samples[4].id).unwrap().clone();
+    play.cast(2, "score A=0 B=0 C=0");
+    play.cast(3, "score A=0 B=0 C=0");
+
+    // No format of today makes this row. It guards a later one.
+    let mut row = ballot.row;
+    row.place = play.talk.current(MAIN).unwrap().0;
+    row.used = Duration::ZERO;
+    let id = EntryNo::new(u64::try_from(play.talk.entries().count()).unwrap() + 1).unwrap();
+    let body = Some("QuartzEarlyValueEnd".to_owned());
+    Planned {
+        n: id,
+        draft: Draft { row, body },
+    }
+    .apply(&mut play.talk)
+    .unwrap();
+    let early = Sample {
+        batch: First,
+        author: seat(1),
+        id,
+        marker: "QuartzEarlyValueEnd".into(),
+        ballot: samples.pop().unwrap().ballot,
+    };
+    check(&play.talk, Stage::Object, &[early], BAD_CODE);
+}
+
+/// Each view of the talk that a viewer other than s2 can ask for.
+fn views_without_the_second_seat(talk: &Talk) -> Vec<(ViewKind, String)> {
+    let ids = || talk.entries().map(|row| row.n);
+    let mut texts = Vec::new();
+    for viewer in [
+        Viewer::Seat(seat(1)),
+        Viewer::Seat(seat(3)),
+        Viewer::Person,
+        Viewer::Lead,
+    ] {
+        let mut look = |kind: ViewKind, request: Request<'_>| {
+            let out = render(talk, MAIN, viewer, request).unwrap();
+            texts.push((kind, format!("{} {}", out.exit, out.text)));
+        };
+        if let Viewer::Seat(seat) = viewer {
+            let card = || SeatCard {
+                seat,
+                key: &KEY,
+                wait: false,
+                elapsed: Duration::ZERO,
+            };
+            look(ViewKind::RelayCard, Request::RelayCard(card()));
+            look(
+                ViewKind::CliCard,
+                Request::CliCard(CliCard {
+                    seat: card(),
+                    word: WORD,
+                    end: "endword",
+                    page: 1,
+                }),
+            );
+        }
+        look(ViewKind::Due, Request::Due(()));
+        look(ViewKind::Watch, Request::Watch(Duration::ZERO));
+        look(ViewKind::Result, Request::Result(()));
+        look(ViewKind::Why, Request::Why(None));
+        for id in ids() {
+            look(ViewKind::Why, Request::Why(Some(id)));
+            look(
+                ViewKind::Receipt,
+                Request::Receipt(Receipt {
+                    reply: Reply::Saved(id),
+                    submitted_pass: true,
+                    word: Some(WORD),
+                }),
+            );
+            look(
+                ViewKind::ReadEntry,
+                Request::ReadEntry(ReadEntry { id, word: WORD }),
+            );
+        }
+    }
+    texts
+}
+
+#[test]
+fn nobody_can_tell_a_pass_from_a_vote_before_the_release() {
+    let open = || {
+        let mut play = Play::open(3, false, 27);
+        play.pass_due();
+        play.pass_due();
+        play
+    };
+    let (mut voted, mut passed) = (open(), open());
+    voted.cast(2, "score A=8 B=3");
+    passed.cast(2, "pass");
+    let [voted, passed] = [voted, passed].map(|play| views_without_the_second_seat(&play.talk));
+    assert_eq!(voted.len(), passed.len());
+    for ((kind, voted), (_, passed)) in voted.iter().zip(&passed) {
+        assert!(voted == passed, "A view shows the pass: {kind:?}");
+    }
 }
 
 #[test]

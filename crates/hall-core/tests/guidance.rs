@@ -100,10 +100,7 @@ fn the_printed_ruling_command_uses_the_run_even_after_an_order() {
     let (target, choice) = command.split_once(' ').unwrap();
     let (talk, run) = target.rsplit_once("-o").unwrap();
     assert_eq!(&TalkId::parse(talk).unwrap(), play.talk.id());
-    let [letter] = choice.as_bytes() else {
-        panic!("The printed choice is not one letter");
-    };
-    let choice = OptionId::new(*letter).unwrap();
+    let choice = OptionId::parse(choice).unwrap();
 
     let reply = play.send(Input::Rule(Rule {
         id: rid("rule"),

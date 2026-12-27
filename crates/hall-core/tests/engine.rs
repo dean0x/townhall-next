@@ -340,7 +340,7 @@ fn only_the_latest_ballot_revision_counts_and_pass_does_not_replace_it() {
     assert_eq!(counted.counted.len(), 2);
     assert_eq!(
         counted.tally.as_ref().unwrap().top,
-        [OptionId::new(b'B').unwrap()]
+        [OptionId::parse("B").unwrap()]
     );
     assert_eq!(say(&mut talk, &old, &vote(0, 10), 0), first_receipt);
 }
@@ -388,7 +388,7 @@ fn ruling_requires_the_present_run_and_restarts_last_after_release() {
             track: TRACK,
             actor: Control::Terminal,
             run,
-            choice: OptionId::new(b'A'),
+            choice: OptionId::parse("A"),
             reason: "Policy requires it.",
         })
     };
@@ -400,10 +400,10 @@ fn ruling_requires_the_present_run_and_restarts_last_after_release() {
     assert_eq!(send(&mut talk, pick(1), 0).exit(), 0);
     let result = talk.result(TRACK).unwrap();
     assert_eq!(result.outcome, Some(Outcome::Ruled));
-    assert_eq!(result.ruling.unwrap().1, OptionId::new(b'A'));
+    assert_eq!(result.ruling.unwrap().1, OptionId::parse("A"));
     assert_eq!(
         result.last.as_ref().unwrap().top,
-        [OptionId::new(b'B').unwrap()]
+        [OptionId::parse("B").unwrap()]
     );
     assert_eq!(result.last.as_ref().unwrap().counted.len(), 2);
     replay(&talk);
@@ -493,7 +493,7 @@ fn a_lead_ruling_keeps_its_author_and_receipt() {
             track: TRACK,
             actor: Control::Lead(Door::Terminal),
             run: 0,
-            choice: OptionId::new(b'A'),
+            choice: OptionId::parse("A"),
             reason: "North is shorter.",
         })
     };
@@ -755,7 +755,7 @@ fn replay_checks_where_and_what_a_ruling_decides() {
             track: TRACK,
             actor: Control::Terminal,
             run: 0,
-            choice: OptionId::new(b'A'),
+            choice: OptionId::parse("A"),
             reason: "North is shorter.",
         }),
         &env(0),
@@ -771,7 +771,7 @@ fn replay_checks_where_and_what_a_ruling_decides() {
     let mut unknown_choice = wrong_step.clone();
     unknown_choice.row.place = talk.current(TRACK).unwrap().0;
     unknown_choice.row.data.value = hall_core::talk::Payload::Rule {
-        choice: OptionId::new(b'C'),
+        choice: OptionId::parse("C"),
         lead: false,
     };
     rejects_rows(vec![
@@ -803,7 +803,7 @@ fn timeout_at_last_rejects_a_ballot_and_count_by_hand_is_exact() {
     );
     assert_eq!(
         tally.against.as_ref().unwrap().option,
-        OptionId::new(b'B').unwrap()
+        OptionId::parse("B").unwrap()
     );
     replay(&talk);
 }

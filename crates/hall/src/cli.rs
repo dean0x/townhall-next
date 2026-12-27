@@ -556,12 +556,7 @@ fn build(
                 .ok_or("Give the talk and run in one argument.")?;
             let choice = match args.position(1, "option")? {
                 "none" => None,
-                value => {
-                    let [letter] = value.as_bytes() else {
-                        return Err("Give an option letter or none.".into());
-                    };
-                    Some(OptionId::new(*letter).ok_or("Give an option letter or none.")?)
-                }
+                value => Some(OptionId::parse(value).ok_or("Give an option letter or none.")?),
             };
             Command::Rule {
                 talk: talk(name)?,

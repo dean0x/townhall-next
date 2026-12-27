@@ -867,7 +867,7 @@ fn low_space_permits_step_starts_but_not_joins_or_rulings() {
                 id: rid("rule"),
                 actor: Control::Terminal,
                 run: 1,
-                choice: OptionId::new(b'A'),
+                choice: OptionId::parse("A"),
                 reason: "Follow the votes.".into(),
             },
         )
@@ -1529,7 +1529,7 @@ fn replays_a_ruled_play_with_all_view_and_act_rows() {
         id: rid("ruling"),
         actor: Control::Terminal,
         run: 0,
-        choice: OptionId::new(b'A'),
+        choice: OptionId::parse("A"),
         reason: "Follow the votes.".into(),
     };
     let work = session

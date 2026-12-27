@@ -101,6 +101,13 @@ pub enum Act {
     },
 }
 
+impl Act {
+    /// Whether the act has a value that stays sealed. A new kind of act is a ballot by default.
+    pub fn is_ballot(&self) -> bool {
+        !matches!(self, Self::Pass | Self::Text { .. })
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Close {
     pub enough: bool,
@@ -800,6 +807,10 @@ pub(crate) fn record(kind: &str) -> Action {
 }
 
 impl Saved {
+    pub fn is_ballot(&self) -> bool {
+        matches!(&self.row.data.value, Payload::Say(act) if act.is_ballot())
+    }
+
     pub fn author(&self) -> crate::entry::Author {
         use crate::entry::Author;
         match (&self.row.action, &self.row.data.value) {

@@ -253,8 +253,12 @@ impl<'a> Text<'a> {
     }
 }
 
+/// A to Z, then AA to ZZ. The order of the fields puts Z before AA.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub struct OptionId(u8);
+pub struct OptionId {
+    first: Option<u8>,
+    last: u8,
+}
 
 impl serde::Serialize for OptionId {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -265,26 +269,44 @@ impl serde::Serialize for OptionId {
 impl<'de> serde::Deserialize<'de> for OptionId {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let value = <String as serde::Deserialize>::deserialize(deserializer)?;
-        Self::parse(&value).ok_or_else(|| serde::de::Error::custom("An option is one letter."))
+        Self::parse(&value)
+            .ok_or_else(|| serde::de::Error::custom("An option is one or two capital letters."))
     }
 }
 
 impl OptionId {
-    pub fn new(letter: u8) -> Option<Self> {
-        letter.is_ascii_uppercase().then_some(Self(letter))
+    /// The letters of the option at this place in the list. The first place is 0.
+    pub fn new(index: usize) -> Option<Self> {
+        let letter = |n| (b'A'..=b'Z').nth(n);
+        let first = match index / 26 {
+            0 => None,
+            n => Some(letter(n - 1)?),
+        };
+        Some(Self {
+            first,
+            last: letter(index % 26)?,
+        })
     }
 
-    fn parse(token: &str) -> Option<Self> {
-        match token.as_bytes() {
-            &[letter] => Self::new(letter),
-            _ => None,
-        }
+    pub fn parse(token: &str) -> Option<Self> {
+        let (first, last) = match *token.as_bytes() {
+            [last] => (None, last),
+            [first, last] => (Some(first), last),
+            _ => return None,
+        };
+        token
+            .bytes()
+            .all(|letter| letter.is_ascii_uppercase())
+            .then_some(Self { first, last })
     }
 }
 
 impl fmt::Display for OptionId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", char::from(self.0))
+        if let Some(first) = self.first {
+            write!(f, "{}", char::from(first))?;
+        }
+        write!(f, "{}", char::from(self.last))
     }
 }
 

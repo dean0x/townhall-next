@@ -110,6 +110,24 @@ fn default_open_width_is_five_and_seats_are_a_format_value() {
 }
 
 #[test]
+fn a_ruling_takes_one_or_two_capital_letters_or_none() {
+    let choice = |value: &str| {
+        let args = ["rule", "tabcd-o0", value].map(OsString::from);
+        match parse(&args, &mut io::empty(), false).0 {
+            Ok(Action::Send(Command::Rule { choice, .. })) => Ok(choice.map(|id| id.to_string())),
+            Err(error) => Err(error.text),
+            Ok(_) => panic!("This is not a ruling."),
+        }
+    };
+    assert_eq!(choice("B"), Ok(Some("B".into())));
+    assert_eq!(choice("AN"), Ok(Some("AN".into())));
+    assert_eq!(choice("none"), Ok(None));
+    for wrong in ["b", "A1", "AAA"] {
+        assert!(choice(wrong).is_err_and(|text| text.contains("Give an option letter or none.")));
+    }
+}
+
+#[test]
 fn a_runner_has_at_most_five_agents_at_a_time_by_default() {
     let args = ["run", "tabcd", "--claude", "opus=9"].map(OsString::from);
     let (result, _) = parse(&args, &mut io::empty(), false);

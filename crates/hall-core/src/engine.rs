@@ -320,8 +320,7 @@ impl Talk {
         let step = step(self, lap.place.step)?;
         let current = lap.latest.get(&(seat, SLOT.into()));
         let previous = current.and_then(|act| self.entry(act.first));
-        let voted = previous
-            .is_some_and(|entry| matches!(entry.row.data.value, Payload::Say(Act::Score { .. })));
+        let voted = previous.is_some_and(Saved::is_ballot);
         let passed =
             previous.is_some_and(|entry| matches!(entry.row.data.value, Payload::Say(Act::Pass)));
         let eligible =
@@ -350,19 +349,14 @@ impl Talk {
             .and_then(|l| l.latest.get(&(seat, SLOT.into())))
             .and_then(|act| self.entry(act.first));
         let own_first = prior
-            .filter(|row| {
-                row.row.place.run == lap.place.run
-                    && matches!(row.row.data.value, Payload::Say(Act::Score { .. }))
-            })
+            .filter(|row| row.row.place.run == lap.place.run && row.is_ballot())
             .map(|row| row.n);
         let first_superseded = own_first.is_none()
             && log.receipts.iter().any(|((place, _, _), &id)| {
                 place.track == track
                     && place.step == first_step
                     && place.run != lap.place.run
-                    && self.entry(id).is_some_and(|row| {
-                        matches!(row.row.data.value, Payload::Say(Act::Score { .. }))
-                    })
+                    && self.entry(id).is_some_and(Saved::is_ballot)
             });
         Some(Card {
             place: lap.place,
@@ -1110,7 +1104,7 @@ impl Tx<'_> {
                 .filter(|((n, _), _)| *n >= s)
                 .flat_map(|(_, lap)| lap.latest.values())
                 .filter_map(|act| self.talk.entry(act.first))
-                .filter(|row| matches!(row.row.data.value, Payload::Say(Act::Score { .. })))
+                .filter(|row| row.is_ballot())
                 .count()
         });
         let order = Order {
@@ -1978,11 +1972,11 @@ fn latest_options(talk: &Talk, id: TrackId) -> Vec<OptionLine> {
     groups
         .iter()
         .take(12)
-        .zip(b'A'..=b'Z')
-        .filter_map(|(ids, letter)| {
+        .enumerate()
+        .filter_map(|(index, ids)| {
             Some(OptionLine {
                 entry: *ids.first()?,
-                label: OptionId::new(letter)?,
+                label: OptionId::new(index)?,
             })
         })
         .collect()

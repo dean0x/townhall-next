@@ -318,7 +318,7 @@ fn a_ruling_is_refused_before_the_vote() {
             track: MAIN,
             actor: Control::Terminal,
             run: 0,
-            choice: OptionId::new(b'A'),
+            choice: OptionId::parse("A"),
             reason: "Use the level path.",
         }))
     });
