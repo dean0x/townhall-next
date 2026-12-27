@@ -801,6 +801,10 @@ fn parse_choice<'a>(
             reason: read_reason(body)?,
         });
     }
+    // Only a number can stand alone here. A choice needs a reason.
+    if body.is_empty() {
+        return Err(Fault::Number.into());
+    }
     let option = if word == "none" {
         None
     } else {
