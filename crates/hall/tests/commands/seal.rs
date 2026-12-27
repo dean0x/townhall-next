@@ -477,7 +477,7 @@ fn a_follow_and_wait_start_while_ballots_are_sealed() {
         for marker in [marks[1 - seat], scores[1 - seat]] {
             lacks(&raw(&next), marker, "next --wait");
         }
-        assert!(answer(&next, 0).contains(": object"));
+        assert!(answer(&next, 0).contains(": objections"));
         if seat == 1 {
             sealed_keys(&json(&next, 0));
         }

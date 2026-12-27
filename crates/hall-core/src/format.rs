@@ -131,6 +131,13 @@ pub struct Step {
     pub again: Option<String>,
 }
 
+impl Step {
+    /// The name as a person reads it. A command takes `name` itself.
+    pub(crate) fn title(&self) -> String {
+        self.name.replace('_', " ")
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StepKind {
     Collect,

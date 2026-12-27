@@ -399,16 +399,11 @@ impl Talk {
     /// The name of a step as a card shows it.
     pub(crate) fn step_name(&self, place: Place) -> Option<String> {
         let step = step(self, place.step)?;
-        let name = match step.name.as_str() {
-            "first" => "first vote",
-            "last" => "last vote",
-            "object" => "objections",
-            other => other,
-        };
+        let name = step.title();
         Some(if step.kind == StepKind::Discuss {
             format!("{name}, round {} of {}", place.lap, self.format().laps())
         } else {
-            name.into()
+            name
         })
     }
 

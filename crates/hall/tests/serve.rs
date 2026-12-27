@@ -1247,7 +1247,7 @@ mod waits {
                 {
                     self.ordered = true;
                     return vec![send(
-                        json!({"op":"order","talk":self.id(),"lead":self.data["lead"],"id":format!("order-{index}"),"text":format!("Review marker {index} again."),"from":"first"}),
+                        json!({"op":"order","talk":self.id(),"lead":self.data["lead"],"id":format!("order-{index}"),"text":format!("Review marker {index} again."),"from":"first_vote"}),
                     )];
                 }
                 let seats = if index.is_multiple_of(3) && !self.ordered && step == 3 {
@@ -1986,7 +1986,7 @@ mod waits {
                     (
                         Peer::new(&hall.home),
                         json!({"op":"order","id":format!("race-{round}"),"talk":talk_id(talk),
-                            "text":format!("Check road marker {round} again."),"from":"first","retire":retire}),
+                            "text":format!("Check road marker {round} again."),"from":"first_vote","retire":retire}),
                     )
                 })
                 .collect();
@@ -2321,7 +2321,7 @@ mod waits {
         for n in 1..8 {
             vote(&mut peer, n);
         }
-        order(&mut peer, "o3", "Check the cost again.", Some("object"));
+        order(&mut peer, "o3", "Check the cost again.", Some("objections"));
         let due = peer.ok(json!({"op":"due","talk":talk,"json":true}));
         let due_seats = due["data"]["seats"]
             .as_array()

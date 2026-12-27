@@ -376,7 +376,7 @@ fn each_fact_that_a_vote_can_not_name_gets_the_same_refusal() {
     let mut play = Play::open(3, false, 1);
     let old = play.cast(1, "fact\nThe old map shows a gate.");
     play.show(1, vec![old]);
-    assert_eq!(play.order(Some("fact")).exit(), 0);
+    assert_eq!(play.order(Some("facts")).exit(), 0);
     let right = play.cast(1, "fact\nThe new map shows a gate.");
     let hidden = play.cast(2, "fact\nThe bridge is closed.");
     play.pass_due();
@@ -448,7 +448,7 @@ fn each_objection_that_a_seat_does_not_owe_gets_the_same_refusal() {
     );
     let old = play.cast(1, &format!("objection --to {mine}\nThe bank is steep."));
     play.show(2, vec![old]);
-    assert_eq!(play.order(Some("object")).exit(), 0);
+    assert_eq!(play.order(Some("objections")).exit(), 0);
     let owed = play.cast(1, &format!("objection --to {mine}\nThe bank is wet."));
     let shown = play.cast(4, &format!("objection --to {other}\nThe hill is high."));
     play.pass_due();
@@ -495,7 +495,7 @@ fn a_target_that_is_no_option_and_no_debt_needs_a_page_that_showed_it() {
     );
     let old = play.cast(1, "fact\nThe old map shows a gate.");
     play.show(1, vec![old]);
-    assert_eq!(play.order(Some("fact")).exit(), 0);
+    assert_eq!(play.order(Some("facts")).exit(), 0);
     let hidden = play.cast(2, "fact\nThe bridge is closed.");
     play.pass_due();
     let option = play.cast(2, "option\nFollow the river.");

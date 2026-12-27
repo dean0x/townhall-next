@@ -9,8 +9,8 @@ use serde_json::Value;
 
 /// The steps of a decision, and whether each one is a vote.
 const STEPS: [(&str, bool); 5] = [
-    ("fact", false),
-    ("option", false),
+    ("facts", false),
+    ("options", false),
     ("first vote", true),
     ("objections", false),
     ("last vote", true),

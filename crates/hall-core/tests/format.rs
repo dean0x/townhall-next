@@ -58,9 +58,12 @@ fn an_unknown_key_names_the_key_at_each_level() {
     for (from, to) in [
         ("version = 1", "version = 1\nmystery = 0"),
         ("panel     = 5", "panel     = 5\nmystery = 0"),
-        ("name  = \"fact\"", "name  = \"fact\"\nmystery = 0"),
+        ("name  = \"facts\"", "name  = \"facts\"\nmystery = 0"),
         ("{ when = \"all\"", "{ mystery = 0, when = \"all\""),
-        ("{ to = \"object\"", "{ mystery = 0, to = \"object\""),
+        (
+            "{ to = \"objections\"",
+            "{ mystery = 0, to = \"objections\"",
+        ),
         (
             "{ kind = \"fact\", max = 3",
             "{ mystery = 0, kind = \"fact\", max = 3",
@@ -85,12 +88,12 @@ fn deferred_keys_and_values_have_the_version_error() {
             ],
         ),
         (
-            "name  = \"fact\"",
+            "name  = \"facts\"",
             &[
-                "name = \"fact\"\nsee = \"side\"",
-                "name = \"fact\"\nper = \"pair\"",
-                "name = \"fact\"\nenough = 2",
-                "name = \"fact\"\non_limit = \"stop\"",
+                "name = \"facts\"\nsee = \"side\"",
+                "name = \"facts\"\nper = \"pair\"",
+                "name = \"facts\"\nenough = 2",
+                "name = \"facts\"\non_limit = \"stop\"",
             ],
         ),
         (
@@ -162,13 +165,13 @@ fn invalid_formats_fail_before_a_talk_can_use_them() {
         ("\"74h\"", "\"18446744073709551615h\""),
         ("seats     = [3, 50]", "seats     = [50, 3]"),
         ("who   = \"member:12\"", "who = \"missing:12\""),
-        ("same  = \"first\"", "same = \"last\""),
+        ("same  = \"first_vote\"", "same = \"last_vote\""),
         ("lap = 2", "lap = 3"),
         ("range = [0, 10]", "range = [10, 0]"),
         ("\"new\"", "\"new"),
         (
-            "shift = [\"first\", \"last\"]",
-            "shift = [\"first\", \"object\"]",
+            "shift = [\"first_vote\", \"last_vote\"]",
+            "shift = [\"first_vote\", \"objections\"]",
         ),
     ] {
         assert!(
@@ -242,11 +245,11 @@ fn a_number_is_a_vote_with_no_item_and_no_range() {
 
 #[test]
 fn a_result_names_one_or_two_votes_in_their_order() {
-    let shift = "shift = [\"first\", \"last\"]";
+    let shift = "shift = [\"first_vote\", \"last_vote\"]";
     for to in [
         "[]",
-        "[\"last\", \"first\"]",
-        "[\"first\", \"last\", \"ruling\"]",
+        "[\"last_vote\", \"first_vote\"]",
+        "[\"first_vote\", \"last_vote\", \"ruling\"]",
     ] {
         assert_eq!(
             Format::parse(&SOURCE.replacen(shift, &format!("shift = {to}"), 1)),

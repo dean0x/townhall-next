@@ -1160,7 +1160,7 @@ fn an_order_cannot_reopen_a_talk_when_all_places_are_in_use() {
     fill_places(&mut session, 200);
     let before = log_rows(&session.home);
     assert!(matches!(
-        submit(&mut session, reopen(&id, "fact")),
+        submit(&mut session, reopen(&id, "facts")),
         Err(Error::Full)
     ));
     assert_eq!(log_rows(&session.home), before);
@@ -1237,7 +1237,7 @@ fn text_cannot_include_a_word_from_an_ended_talk() {
     let lead_word = word(&id, None, &loaded.key);
     let other = opened(submit(&mut writer, opening("other", "Which route?"))).id;
     let before = log_rows(&home);
-    let mut request = reopen(&id, "fact");
+    let mut request = reopen(&id, "facts");
     let Request::Talk {
         call: Call::Order { text, .. },
         ..
@@ -1595,7 +1595,7 @@ fn an_order_reopens_a_talk_with_too_few_answers_on_disk() {
     let (clock, seconds) = clock();
     let mut writer = session(home, clock);
     let id = too_few(&mut writer, &seconds);
-    check_reopen(writer, id, Outcome::TooFew, "fact", 1);
+    check_reopen(writer, id, Outcome::TooFew, "facts", 1);
 }
 
 #[cfg(debug_assertions)]
@@ -1626,7 +1626,7 @@ fn an_order_reopens_a_talk_without_a_ruling_on_disk() {
         act(submit(&mut writer, target(&id, Call::Limit))),
         Reply::Unchanged
     );
-    check_reopen(writer, id, Outcome::NoRuling, "last", 5);
+    check_reopen(writer, id, Outcome::NoRuling, "last_vote", 5);
 }
 
 #[cfg(debug_assertions)]
@@ -1690,7 +1690,7 @@ fn a_newer_talk_takes_no_act_and_stops_no_other_talk() {
         order(&newer, "order", "Use a dry road."),
         stop(&newer, "stop"),
         next(&ended, 1),
-        reopen(&ended, "first"),
+        reopen(&ended, "first_vote"),
     ] {
         assert_eq!(submit(&mut restart, request).err(), Some(Error::Newer));
     }

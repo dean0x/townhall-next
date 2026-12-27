@@ -448,7 +448,7 @@ fn a_talk_goes_on_without_an_agent_that_ended_too_early() {
     let shown = place.run("small_model", Some("5"), Some(&place.path("out")));
     let all = support::text(&shown.stdout);
     assert!(all.contains("Whole: 4 of 5."), "{all}");
-    let gap = "  not whole. No valid entry in: option, round 1.";
+    let gap = "  not whole. No valid entry in: options, round 1.";
     assert_eq!(all.matches(gap).count(), 1, "{all}");
     assert!(all.contains("  Result: TIED."), "{all}");
 }
@@ -648,7 +648,7 @@ fn talk() -> Log {
 fn a_part_is_whole_only_with_a_valid_entry_in_each_step_that_asked_it() {
     let mut log = talk();
     assert_eq!(log.gap(1), None);
-    assert_eq!(log.gap(2).unwrap(), "fact, round 1");
+    assert_eq!(log.gap(2).unwrap(), "facts, round 1");
     log.0[3].late = false;
     assert_eq!(log.gap(2).unwrap(), "first vote, round 1");
     log.0[8].kind = "score".into();

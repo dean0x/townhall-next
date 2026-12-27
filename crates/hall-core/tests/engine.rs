@@ -918,7 +918,13 @@ fn orders_during_option_and_discussion_choose_only_a_started_step() {
     open(&mut talk, false);
     fill(&mut talk, ["pass"; 3]);
     assert_eq!(
-        order(&mut talk, "Not yet", Some("first"), Control::Terminal, 0),
+        order(
+            &mut talk,
+            "Not yet",
+            Some("first_vote"),
+            Control::Terminal,
+            0
+        ),
         Refusal::OrderStep.into()
     );
     assert!(matches!(
@@ -969,7 +975,7 @@ fn normalized_equal_options_are_one_option_and_a_closed_talk_can_reopen() {
         order(
             &mut talk,
             "Find two routes",
-            Some("option"),
+            Some("options"),
             Control::Terminal,
             0
         ),

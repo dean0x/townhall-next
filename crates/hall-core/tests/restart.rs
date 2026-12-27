@@ -164,11 +164,11 @@ fn an_early_end_names_the_closed_step_in_the_reopen_command() {
     let before = play.talk.clone();
     let refusal = order(&mut play, "new-order", None);
     assert_eq!(refusal, Refusal::OrderStep.into());
-    assert_eq!(order(&mut play, "new-order", Some("option")), refusal);
+    assert_eq!(order(&mut play, "new-order", Some("options")), refusal);
     assert!(play.talk == before);
-    reopening_line(&play, "fact", refusal);
+    reopening_line(&play, "facts", refusal);
     assert!(matches!(
-        order(&mut play, "new-order", Some("fact")),
+        order(&mut play, "new-order", Some("facts")),
         Reply::Ordered {
             restart: Some(1),
             ..
@@ -176,6 +176,22 @@ fn an_early_end_names_the_closed_step_in_the_reopen_command() {
     ));
     assert!(play.talk.result(MAIN).is_none());
     replay(&play.talk);
+}
+
+#[test]
+fn an_order_takes_the_name_in_the_file_and_the_hall_prints_it_with_a_space() {
+    let mut play = first(3, false);
+    let refusal = order(&mut play, "new-order", Some("first vote"));
+    assert_eq!(refusal, Refusal::OrderStep.into());
+    let reply = order(&mut play, "new-order", Some("first_vote"));
+    let receipt = Request::Receipt(Receipt {
+        reply,
+        word: None,
+        submitted_pass: false,
+    });
+    let output = render(&play.talk, MAIN, Viewer::Person, receipt).unwrap();
+    let line = "Step first vote starts again. Votes that no longer count: 0.\n";
+    assert!(output.text.contains(line), "{}", output.text);
 }
 
 #[test]
@@ -193,14 +209,14 @@ fn the_same_order_text_reopens_an_empty_vote_but_not_a_live_vote() {
     };
     let live = play.talk.clone();
     assert_eq!(
-        order(&mut play, "order-two", Some("fact")),
+        order(&mut play, "order-two", Some("facts")),
         Reply::InForce { entry, order: 1 }
     );
     assert!(play.talk == live);
     play.pass_due();
     assert_eq!(outcome(&play), Some(Outcome::TooFew));
     let ended = play.talk.clone();
-    assert_eq!(order(&mut play, "order-one", Some("fact")), original);
+    assert_eq!(order(&mut play, "order-one", Some("facts")), original);
     assert!(play.talk == ended);
     let reopened = order(&mut play, "order-two", None);
     assert!(matches!(
@@ -233,7 +249,7 @@ fn an_absent_ruling_reopens_the_last_vote_not_the_ruling() {
     let refusal = order(&mut play, "new-order", Some("ruling"));
     assert_eq!(refusal, Refusal::OrderStep.into());
     assert!(play.talk == before);
-    reopening_line(&play, "last", refusal);
+    reopening_line(&play, "last_vote", refusal);
     assert!(matches!(
         order(&mut play, "new-order", None),
         Reply::Ordered {
@@ -384,7 +400,7 @@ fn a_repeat_of_a_text_removed_by_an_order_says_that_it_does_not_count() {
     let live = receipt(&play, 1, play.clone().say(&code, FACT));
     assert_eq!(live.text, format!("Saved as {id}.\nStop here.\n"));
     assert!(matches!(
-        play.order(Some("fact")),
+        play.order(Some("facts")),
         Reply::Ordered {
             restart: Some(1),
             ..
@@ -501,7 +517,7 @@ fn an_order_from_first_during_last_voids_ballots_from_both_votes() {
     play.cast(1, SOUTH);
     play.cast(2, SOUTH);
     assert!(matches!(
-        play.order(Some("first")),
+        play.order(Some("first_vote")),
         Reply::Ordered {
             restart: Some(3),
             voided: 5,
@@ -593,7 +609,7 @@ fn a_restart_drops_only_the_lines_of_the_steps_that_start_again() {
     play.cast(2, "fact\nThe road is dry.");
     let code = play.code(3);
     play.send_at(Input::Limit(MAIN), 900);
-    let fact = no_answer(0, 1, 1, "fact", &[3]);
+    let fact = no_answer(0, 1, 1, "facts", &[3]);
     shows(&play, std::slice::from_ref(&fact));
     // A late text does not count, so the step still closed without this seat.
     let late = play.say(&code, "fact\nThe gate is shut.");
@@ -604,7 +620,7 @@ fn a_restart_drops_only_the_lines_of_the_steps_that_start_again() {
     play.send_at(Input::Limit(MAIN), 600);
     let vote = no_answer(0, 3, 1, "first vote", &[3]);
     shows(&play, &[fact.clone(), vote]);
-    assert_eq!(order(&mut play, "again", Some("first")).exit(), 0);
+    assert_eq!(order(&mut play, "again", Some("first_vote")).exit(), 0);
     shows(&play, std::slice::from_ref(&fact));
     votes(&mut play, 2, NORTH);
     play.send_at(Input::Limit(MAIN), 600);

@@ -699,7 +699,7 @@ fn a_tool_that_the_hall_does_not_know_ends_the_seat() {
     // No seat gets a new start, so nobody is left who can answer.
     let (code, shown) = runner.end();
     assert_eq!(code, Some(0), "{shown}");
-    assert!(shown.contains("Step 1 (fact) closed with no answer from s1, s2, s3."));
+    assert!(shown.contains("Step 1 (facts) closed with no answer from s1, s2, s3."));
     let result = play.home.run(&["result", &play.talk]);
     assert!(exit(&result, 0).contains(&format!("{}: TOO_FEW", play.talk)));
     assert!(!shown.contains("Saved as"), "{shown}");
@@ -733,8 +733,8 @@ fn a_seat_with_an_unknown_tool_gets_no_start_in_a_later_step_or_after_an_order()
         .filter(|line| line.contains(" closed with no answer from "))
         .collect();
     let steps = [
-        "Step 1 (fact) closed with no answer from s1.",
-        "Step 2 (option) closed with no answer from s1.",
+        "Step 1 (facts) closed with no answer from s1.",
+        "Step 2 (options) closed with no answer from s1.",
         "Step 3 (first vote) closed with no answer from s1.",
         "Step 4 (objections, round 1 of 2) closed with no answer from s1.",
         "Step 5 (last vote) closed with no answer from s1.",
@@ -828,11 +828,11 @@ fn a_refused_answer_gets_a_new_start_with_the_reason() {
     runner.says("s3 claude opus: Try 1 of 3 failed. The program ended with exit 3 and no full answer. Its last error line: No login for this program.");
     runner.says("s3 claude opus: Saved as e");
     // The step does not wait for its time limit.
-    runner.says("Step 1 (fact) closed with no answer from s2.");
+    runner.says("Step 1 (facts) closed with no answer from s2.");
     let next = || (9..=11).all(|n| play.stub(&format!("start-{n}/ready")).exists());
     assert!(wait_until(next), "{}", runner.text());
     let result = play.home.run(&["due", &play.talk]);
-    let line = "No answer in step 1 (fact): s2. The lead saved this for s2.\n";
+    let line = "No answer in step 1 (facts): s2. The lead saved this for s2.\n";
     assert!(exit(&result, 0).contains(line));
     let shown = runner.stop();
     assert!(!shown.contains("Marker"), "{shown}");
@@ -1183,7 +1183,7 @@ The agents get no folder.
 A Codex agent can read each file that your user can read. What it reads can go to OpenAI and to the other agents.
 Your private AGENTS.md reaches it.
 To run without Codex, add --no-codex to the same command.
-Step 1 (fact) waits for s1, s2, s3.
+Step 1 (facts) waits for s1, s2, s3.
 s1 codex gpt-9: ",
         play.talk
     );
@@ -1326,8 +1326,8 @@ fn a_process_that_left_its_group_keeps_the_step_waiting() {
         play.mode(&format!("s{n}.2"), "hold");
     }
     kill_process(old, Signal::KILL).unwrap();
-    runner.says("Step 1 (fact) closed with no answer from s3.");
-    let saved = "silent: s3 gives no answer in step 1 (fact). Saved by: lead, agent.";
+    runner.says("Step 1 (facts) closed with no answer from s3.");
+    let saved = "silent: s3 gives no answer in step 1 (facts). Saved by: lead, agent.";
     assert!(why(&play).contains(saved));
     // The next step does not wait for this seat, so it gets no line there.
     let silent = "s3 claude opus: This seat gives no answer in this step.";
@@ -1386,7 +1386,7 @@ fn the_answers_of_other_seats_come_in_after_a_seat_is_silent() {
     for n in [1, 2] {
         runner.says(&format!("s{n} claude opus: Saved as e"));
     }
-    runner.says("Step 1 (fact) closed with no answer from s3.");
+    runner.says("Step 1 (facts) closed with no answer from s3.");
     runner.stop();
 }
 
@@ -1511,7 +1511,7 @@ fn a_program_with_too_much_output_is_not_out_of_order() {
     let failed = "s1 claude opus: Try 1 of 1 failed. Its output was too long.\ns1 claude opus: This seat gives no answer in this step.\n";
     assert!(shown.contains(failed), "{shown}");
     assert!(!shown.contains("has no try left"), "{shown}");
-    assert!(shown.contains("Step 1 (fact) closed with no answer from s1."));
+    assert!(shown.contains("Step 1 (facts) closed with no answer from s1."));
     let why = why(&play);
     assert!(
         why.contains("silent: s1 gives no answer in step 1"),
@@ -1854,8 +1854,11 @@ fn without_details_the_runner_shows_the_steps_and_the_total() {
         .lines()
         .filter(|line| line.starts_with("Step "))
         .collect();
-    assert_eq!(steps[0], "Step 1 (fact) waits for s1, s2, s3.", "{shown}");
-    assert_eq!(steps[1], "Step 2 (option) waits for s1, s2, s3.", "{shown}");
+    assert_eq!(steps[0], "Step 1 (facts) waits for s1, s2, s3.", "{shown}");
+    assert_eq!(
+        steps[1], "Step 2 (options) waits for s1, s2, s3.",
+        "{shown}"
+    );
     let last = steps.last().unwrap();
     assert!(last.starts_with("Step 5 (last vote) waits for s1, s2, s3."));
     for hidden in ["Saved as", "refused", "tokens reported"] {
@@ -1881,7 +1884,7 @@ fn without_details_each_try_with_no_answer_gets_a_line() {
     for line in [
         "s1 claude opus: Try 1 of 3 failed. It reached its time limit after 4 s.\n",
         "s3 codex default: Codex reported: Slow network.\ns3 codex default: The hall ended this agent,",
-        "Step 1 (fact) closed with no answer from s3.\nStep 2 (option) waits for s1, s2.\n",
+        "Step 1 (facts) closed with no answer from s3.\nStep 2 (options) waits for s1, s2.\n",
     ] {
         assert!(shown.contains(line), "{line}\n{shown}");
     }

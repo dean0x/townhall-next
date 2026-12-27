@@ -297,7 +297,7 @@ fn rule(play: &mut Play, run: u32, choice: &str) -> Reply {
 #[test]
 fn late_rulings_and_orders_for_the_wrong_step_do_not_change_the_talk() {
     let mut play = first(3, true);
-    assert_eq!(play.order(Some("last")), Refusal::OrderStep.into());
+    assert_eq!(play.order(Some("last_vote")), Refusal::OrderStep.into());
     ballots(&mut play, 3, NORTH);
     play.pass_due();
     let used = play.code(1);
@@ -938,7 +938,10 @@ fn vote_in(changes: &[(&str, &str)]) -> Play {
 
 #[test]
 fn a_talk_with_one_counted_vote_has_no_first_vote_to_compare() {
-    let mut play = vote_in(&[("shift = [\"first\", \"last\"]", "shift = [\"last\"]")]);
+    let mut play = vote_in(&[(
+        "shift = [\"first_vote\", \"last_vote\"]",
+        "shift = [\"last_vote\"]",
+    )]);
     for n in 1..=3 {
         play.cast(n, "score A=2 B=7\nSouth is dry.");
     }

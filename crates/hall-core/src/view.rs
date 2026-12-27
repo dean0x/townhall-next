@@ -953,7 +953,6 @@ impl View<'_> {
             .get(&self.track)
             .into_iter()
             .flat_map(|t| t.laps.values())
-            .filter(|lap| step(self.talk, lap.place.step).is_some_and(|s| s.name == "fact"))
             .filter_map(|lap| self.talk.closed(lap))
             .flat_map(|close| &close.joined)
             .collect();
@@ -1151,15 +1150,6 @@ fn seat_ended(outcome: Outcome) -> String {
 
 fn brief(def: &Step, lap: u16) -> Result<String, ViewError> {
     let source = def.brief.for_lap(lap).ok_or(ViewError::Row)?;
-    if def.name == "last"
-        && let Some((first, rest)) = source.split_once(" from ")
-    {
-        return Ok(format!(
-            "DO   {} from\n     {}\n",
-            crate::text::escape(first),
-            crate::text::escape(rest)
-        ));
-    }
     Ok(format!("DO   {}\n", crate::text::escape(source)))
 }
 
@@ -1522,7 +1512,7 @@ impl View<'_> {
                     writeln!(
                         text,
                         "Step {} starts again. Votes that no longer count: {voided}.",
-                        step.name
+                        step.title()
                     )?;
                 }
                 if after_release {

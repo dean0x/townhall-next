@@ -114,14 +114,14 @@ close = {{ when = "all", need = 1, limit = "5m", short = "stop" }}
 
 {vote}"#
     );
-    let no_again = "again = { to = \"object\", while = \"new\" }\n";
+    let no_again = "again = { to = \"objections\", while = \"new\" }\n";
     let discuss = "who   = \"member:panel\"";
     let cases: &[(Problem, &str, &[Change<'_>])] = &[
         // The step shows, names or answers something that comes later.
         (
             Problem::KindTooEarly,
             DECISION,
-            &[("name  = \"fact\"", "name = \"fact\"\nshow = [\"option\"]")],
+            &[("name  = \"facts\"", "name = \"facts\"\nshow = [\"option\"]")],
         ),
         (
             Problem::KindTooEarly,
@@ -198,7 +198,10 @@ close = {{ when = "all", need = 1, limit = "5m", short = "stop" }}
         (
             Problem::CountedVote,
             DECISION,
-            &[("shift = [\"first\", \"last\"]", "shift = [\"first\"]")],
+            &[(
+                "shift = [\"first_vote\", \"last_vote\"]",
+                "shift = [\"first_vote\"]",
+            )],
         ),
         (Problem::Count, SURVEY, &[("\"each\"", "\"median\"")]),
         (Problem::Count, LENGTH, &[("\"median\"", "\"each\"")]),
@@ -227,7 +230,7 @@ close = {{ when = "all", need = 1, limit = "5m", short = "stop" }}
         (
             Problem::Again,
             DECISION,
-            &[("{ to = \"object\"", "{ to = \"first\"")],
+            &[("{ to = \"objections\"", "{ to = \"first_vote\"")],
         ),
         // A fixed number of answers, and a step between a text and its answer.
         (Problem::Answers, DECISION, &[("\"debts\"", "1")]),
