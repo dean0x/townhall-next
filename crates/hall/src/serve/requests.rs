@@ -519,7 +519,7 @@ impl Dispatch {
             text.push_str("Some talks have damaged ids. Run hall verify.\n");
         }
         if text.is_empty() {
-            text.push_str("No open talks. Run hall open decision QUESTION.\n");
+            text.push_str("No open talks. Run hall format.\n");
         }
         Ok((Response::text(0, text), state.open.is_empty()))
     }

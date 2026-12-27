@@ -532,7 +532,10 @@ fn open_refuses_wrong_numbers_with_one_reason_and_saves_nothing() {
         let args = [&["open", format, "Which way?", "--seats", seats], &more[..]].concat();
         assert_eq!(run(&home, &args, 2), format!("{reason}\n"), "{format}");
     }
-    assert!(run(&home, &["watch"], 0).starts_with("No open talks."));
+    assert_eq!(
+        run(&home, &["watch"], 0),
+        "No open talks. Run hall format.\n"
+    );
 }
 
 #[test]
@@ -543,7 +546,7 @@ review, 3 to 14 seats: Find what is wrong with a work. The author answers. The r
 devil, 3 to 14 seats: Try to break one proposal before it costs something. The owner answers each attack.
 forecast, 3 to 50 seats: Estimate one number. Keep the spread, and the reasons for the lowest and the highest number.
 cause, 3 to 50 seats: Find the most likely cause of a failure, and the test that can show it wrong.
-debate, 4 to 12 seats: Give each position a defender. Then see which position is the strongest.
+debate, 4 to 12 seats: Give each position a defender. Then see which position is the strongest. Write each position after --option.
 retro, 3 to 20 seats: Look back on finished work. Choose the changes for the next time.
 Run hall open NAME QUESTION --seats N.
 ";
@@ -575,5 +578,8 @@ fn open_takes_no_unknown_name_and_no_file() {
         let args = ["open", name, "Which way?", "--seats", "4"];
         assert_eq!(run(&home, &args, 2), UNKNOWN);
     }
-    assert!(run(&home, &["watch"], 0).starts_with("No open talks."));
+    assert_eq!(
+        run(&home, &["watch"], 0),
+        "No open talks. Run hall format.\n"
+    );
 }

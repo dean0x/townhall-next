@@ -1,6 +1,6 @@
 format  = "debate"
 version = 1
-purpose = "Give each position a defender. Then see which position is the strongest."
+purpose = "Give each position a defender. Then see which position is the strongest. Write each position after --option."
 limit   = "4h"
 laps    = 2
 
