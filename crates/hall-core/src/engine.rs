@@ -1790,25 +1790,11 @@ fn asked_seats(
     let lot = pick::lot(
         seed,
         &domain("seats", place, None),
-        role_seats(talk, def, roster).iter().copied(),
+        roster.role_seats(talk.format(), def).iter().copied(),
         |s| u64::from(SeatId::get(s)),
     );
     let asked = lot.iter().take(usize::from(take)).copied().collect();
     Ok((lot, asked))
-}
-
-/// The seats of the role that a step asks. A role with one seat has the last seat.
-fn role_seats<'a>(talk: &Talk, def: &Step, roster: &'a Roster) -> &'a [SeatId] {
-    let format = talk.format();
-    let single = usize::from(format.single_seats());
-    let (many, last) = roster
-        .seats
-        .split_at(roster.seats.len().saturating_sub(single));
-    if format.role(def).is_some_and(Role::is_single) {
-        last
-    } else {
-        many
-    }
 }
 
 /// Each seat of the step that deals gets one item. The lot goes around the items, so each item gets
@@ -1828,7 +1814,7 @@ fn draw_sides(
     pick::lot(
         seed,
         &domain("sides", place, None),
-        role_seats(talk, def, roster).iter().copied(),
+        roster.role_seats(talk.format(), def).iter().copied(),
         |s| u64::from(s.get()),
     )
     .into_iter()

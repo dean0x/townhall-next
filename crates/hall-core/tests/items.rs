@@ -941,6 +941,17 @@ fn a_saved_talk_has_positions_only_if_its_format_deals_them() {
     let refused = Some(ApplyError::Row);
     assert_eq!(loaded(&debate, &sides), None);
     assert_eq!(loaded(&debate, &BTreeMap::new()), refused);
+    let mut incomplete = sides.clone();
+    let side = incomplete.remove(&seat(1)).unwrap();
+    assert_eq!(loaded(&debate, &incomplete), refused);
+    let other = *sides.values().find(|&&id| id != side).unwrap();
+    incomplete.insert(seat(1), other);
+    assert_eq!(loaded(&debate, &incomplete), refused);
+    let mut unknown = sides.clone();
+    for label in unknown.values_mut().filter(|label| **label == side) {
+        *label = OptionId::new(2).unwrap();
+    }
+    assert_eq!(loaded(&debate, &unknown), refused);
     let stranger = BTreeMap::from([(seat(5), OptionId::new(0).unwrap())]);
     assert_eq!(loaded(&debate, &stranger), refused);
     let decision = Play::open(4, false, 1).talk;

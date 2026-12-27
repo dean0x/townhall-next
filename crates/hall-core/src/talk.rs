@@ -59,6 +59,42 @@ pub struct Roster {
     pub sides: BTreeMap<SeatId, OptionId>,
 }
 
+impl Roster {
+    /// A role with one seat has the last seat.
+    pub(crate) fn role_seats(&self, format: &Format, step: &Step) -> &[SeatId] {
+        let single = usize::from(format.single_seats());
+        let (many, last) = self.seats.split_at(self.seats.len().saturating_sub(single));
+        if format.role(step).is_some_and(|role| role.is_single()) {
+            last
+        } else {
+            many
+        }
+    }
+
+    fn sides_fit(&self, format: &Format) -> bool {
+        let Some(step) = format.steps().iter().find(|step| step.deal.is_some()) else {
+            return self.sides.is_empty();
+        };
+        let seats = self.role_seats(format, step);
+        self.sides.len() == seats.len() && seats.iter().all(|seat| self.sides.contains_key(seat))
+    }
+
+    /// Only the start row has the letters to compare with the saved sides.
+    fn has_defenders(&self, options: &[OptionLine]) -> bool {
+        if self.sides.is_empty() {
+            return true;
+        }
+        let mut counts = BTreeMap::new();
+        for &side in self.sides.values() {
+            *counts.entry(side).or_insert(0_usize) += 1;
+        }
+        counts.len() == options.len()
+            && options
+                .iter()
+                .all(|line| counts.remove(&line.label).is_some_and(|n| n >= 2))
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct OptionLine {
     pub label: OptionId,
@@ -433,7 +469,9 @@ fn definition(talk: &Talk, place: Place) -> Option<&Step> {
 
 fn check_start(talk: &Talk, place: Place, plan: &Start) -> Result<(), ApplyError> {
     let def = definition(talk, place).ok_or(ApplyError::Row)?;
-    if place.lap == 0
+    let roster = talk.roster().ok_or(ApplyError::Row)?;
+    if !roster.has_defenders(&plan.options)
+        || place.lap == 0
         || place.lap > talk.format.laps()
         || (place.lap > 1 && def.again.is_none())
         || plan
@@ -626,13 +664,11 @@ pub(crate) fn apply_saved(talk: &mut Talk, entry: Saved) -> Result<(), ApplyErro
         (A::Open(_), P::Open(roster)) if talk.open.is_none() => {
             let (low, high) = talk.format.seat_range();
             let count = u16::try_from(roster.seats.len()).map_err(|_| ApplyError::Row)?;
-            let deals = talk.format.steps().iter().any(|step| step.deal.is_some());
             if (row.place.run, row.place.step, row.place.lap) != (0, 1, 1)
                 || !(low..=high).contains(&count)
                 || !(1..=MOST_WIDTH).contains(&roster.width)
                 || roster.seats.iter().collect::<BTreeSet<_>>().len() != usize::from(count)
-                || roster.sides.is_empty() == deals
-                || roster.sides.keys().any(|seat| !roster.seats.contains(seat))
+                || !roster.sides_fit(&talk.format)
                 || roster.format_sum
                     != crate::integrity::format_sum(talk.format.source().as_bytes())
             {
