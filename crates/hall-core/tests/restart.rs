@@ -181,8 +181,21 @@ fn an_early_end_names_the_closed_step_in_the_reopen_command() {
 #[test]
 fn an_order_takes_the_name_in_the_file_and_the_hall_prints_it_with_a_space() {
     let mut play = first(3, false);
-    let refusal = order(&mut play, "new-order", Some("first vote"));
-    assert_eq!(refusal, Refusal::OrderStep.into());
+    for wrong in ["first vote", "last_vote", "ruling", "elsewhere"] {
+        let reply = order(&mut play, "new-order", Some(wrong));
+        assert_eq!(reply, Refusal::OrderStep.into());
+        let receipt = Request::Receipt(Receipt {
+            reply,
+            word: None,
+            submitted_pass: false,
+        });
+        let output = render(&play.talk, MAIN, Viewer::Person, receipt).unwrap();
+        assert_eq!(output.exit, 3);
+        assert_eq!(
+            output.text,
+            "Not saved. That step can not start again. --from takes one of these names, if the step has started: facts, options, first_vote, objections, last_vote.\nRun hall due t9m1.\n"
+        );
+    }
     let reply = order(&mut play, "new-order", Some("first_vote"));
     let receipt = Request::Receipt(Receipt {
         reply,
