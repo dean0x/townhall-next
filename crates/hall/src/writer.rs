@@ -137,6 +137,8 @@ pub enum Error {
     Busy,
     #[error("This talk has damaged rows. Run hall verify.")]
     Damaged,
+    #[error("A newer hall wrote this talk.")]
+    Newer,
     #[error("Not saved: {0} contains a seat or lead word. Remove it and send the request again.")]
     Word(Field),
     #[error("Not saved: {0} contains an act code. Remove it and send the request again.")]
@@ -168,6 +170,14 @@ impl Error {
             Self::Duplicate(_) | Self::Full => 3,
             _ => 5,
         }
+    }
+}
+
+/// Why a talk does not replay.
+pub fn unreadable(error: &store::Error) -> Error {
+    match error {
+        store::Error::NewerTalk => Error::Newer,
+        _ => Error::Damaged,
     }
 }
 
@@ -204,14 +214,22 @@ impl Active {
 #[derive(Clone, Default)]
 pub struct Snapshot {
     pub open: BTreeMap<TalkId, Active>,
-    pub damaged: BTreeSet<TalkId>,
+    /// Each open talk that does not replay, with the reason.
+    pub unreadable: BTreeMap<TalkId, Error>,
     pub invalid_open: usize,
     pub offline: bool,
 }
 
 impl Snapshot {
+    pub fn talk(&self, id: &TalkId) -> Result<Option<&Active>, Error> {
+        match self.unreadable.get(id) {
+            Some(error) => Err(error.clone()),
+            None => Ok(self.open.get(id)),
+        }
+    }
+
     fn is_full(&self) -> bool {
-        self.open.len() + self.damaged.len() + self.invalid_open >= MAX_OPEN as usize
+        self.open.len() + self.unreadable.len() + self.invalid_open >= MAX_OPEN as usize
     }
 
     fn duplicate(&self, question: &str) -> Option<&TalkId> {
@@ -347,7 +365,9 @@ impl From<store::Error> for Failure {
             store::Error::Schema => "The writer found an unknown store. Check HALL_HOME.",
             store::Error::Journal => "The writer could not use the WAL. Run hall verify.",
             store::Error::Checkpoint => "The store could not finish a checkpoint. Run hall verify.",
-            store::Error::Damage => "The writer could not replay a saved talk. Run hall verify.",
+            store::Error::Damage | store::Error::NewerTalk => {
+                "The writer could not replay a saved talk. Run hall verify."
+            }
             store::Error::Random => "The writer could not get random bytes. Run hall serve.",
         })
     }
@@ -692,8 +712,11 @@ impl Session {
                         },
                     );
                 }
-                Ok(None) | Err(_) => {
-                    state.damaged.insert(id);
+                Ok(None) => {
+                    state.unreadable.insert(id, Error::Damaged);
+                }
+                Err(error) => {
+                    state.unreadable.insert(id, unreadable(&error));
                 }
             }
         }
@@ -831,8 +854,9 @@ impl Session {
                         })
                     }
                     Ok(None) if old.is_none() => None,
-                    Ok(None) | Err(_) => {
-                        changed |= state.damaged.insert(id.clone());
+                    failed => {
+                        let error = failed.err().map_or(Error::Damaged, |e| unreadable(&e));
+                        changed |= state.unreadable.insert(id.clone(), error).is_none();
                         None
                     }
                 };
@@ -855,10 +879,8 @@ impl Session {
                         (_, Request::Talk { id, .. }) => Some(id),
                         _ => None,
                     };
-                    if target.is_some_and(|id| {
-                        touched.contains_key(id) && self.state.damaged.contains(id)
-                    }) {
-                        return Err(Error::Damaged);
+                    if let Some(id) = target.filter(|id| touched.contains_key(*id)) {
+                        self.state.talk(id)?;
                     }
                     let p = match (p, &job.request) {
                         (Err(Error::Duplicate(_)), Request::Open(open)) => {
@@ -978,10 +1000,7 @@ impl Session {
         ended: &mut Ended,
         id: &TalkId,
     ) -> Result<Active, Error> {
-        if state.damaged.contains(id) {
-            return Err(Error::Damaged);
-        }
-        if let Some(active) = state.open.get(id) {
+        if let Some(active) = state.talk(id)? {
             return Ok(active.clone());
         }
         let saved = if let Some(saved) = ended.get(id) {
@@ -991,7 +1010,7 @@ impl Session {
             self.replays.set(self.replays.get() + 1);
             let saved = Arc::new(
                 store::replay(db, id)
-                    .map_err(|_| Error::Damaged)?
+                    .map_err(|error| unreadable(&error))?
                     .ok_or(Error::NoTalk)?,
             );
             ended.remember(&saved);

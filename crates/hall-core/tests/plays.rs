@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use hall_core::engine::{Control, Input, Open, Planned, Refusal, Reply, Rule, Say};
 use hall_core::entry::{
-    Action, Arrival, Door, Draft, Entry, EntryNo, PartKey, Place, SeatId, TrackId,
+    Action, Arrival, Data as Saved, Door, Draft, Entry, EntryNo, PartKey, Place, SeatId, TrackId,
 };
 use hall_core::talk::{Act, ApplyError, MAIN, Outcome, Payload, Talk, apply};
 use hall_core::text::{AnswerInput, OptionId};
@@ -225,6 +225,25 @@ fn a_talk_keeps_its_rules_number_in_each_row_and_page() {
         let mut rows = play.talk.entries();
         assert!(rows.all(|row| row.row.data.rules == number));
     }
+}
+
+#[test]
+fn a_new_talk_has_rules_number_2() {
+    let play = Play::open(3, false, 3);
+    let mut rows = play.talk.entries();
+    assert!(rows.all(|row| row.row.data.rules == 2));
+}
+
+#[test]
+fn an_open_row_with_an_unknown_field_is_refused() {
+    let row = format!(
+        "rules = 2\n[value.Open]\nseats = [1, 2, 3]\nwidth = 3\nruling = false\nstay = false\n\
+        run_limit = {{ secs = 60, nanos = 0 }}\nformat_sum = {:?}\n",
+        [0; 32]
+    );
+    assert!(toml::from_str::<Saved<Payload>>(&row).is_ok());
+    let error = toml::from_str::<Saved<Payload>>(&format!("{row}groups = 2\n"));
+    assert!(error.unwrap_err().message().contains("`groups`"));
 }
 
 #[test]

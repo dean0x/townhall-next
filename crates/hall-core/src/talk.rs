@@ -13,9 +13,8 @@ use crate::entry::{
 use crate::format::{Format, Step, StepKind};
 use crate::text::OptionId;
 
-/// The rules number of a new talk.
-pub const RULES: u32 = 1;
-const KNOWN_RULES: std::ops::RangeInclusive<u32> = 1..=2;
+/// The rules number of a new talk. This build knows each number from 1 to this one.
+pub const RULES: u32 = 2;
 pub const MAIN: TrackId = TrackId { panel: 0, grp: 0 };
 pub const SLOT: &str = "";
 const CHUNK: usize = 64;
@@ -44,7 +43,9 @@ impl Outcome {
     }
 }
 
+// An unknown field can hold a rule about who sees which text. So it is an error.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Roster {
     pub seats: Vec<SeatId>,
     pub width: u16,
@@ -261,7 +262,7 @@ impl Talk {
 
     /// An empty talk for saved rows. It keeps the rules number that the talk got when it began.
     pub fn saved(id: TalkId, format: Format, rules: u32) -> Result<Self, ApplyError> {
-        if !KNOWN_RULES.contains(&rules) {
+        if !(1..=RULES).contains(&rules) {
             return Err(ApplyError::Rules);
         }
         Ok(Self {

@@ -19,7 +19,7 @@ use hall_core::entry::{
 };
 use hall_core::format::Format;
 use hall_core::integrity::{body_sum, format_sum, row_sum, talk_sum};
-use hall_core::talk::{self, MAIN, Payload, Talk};
+use hall_core::talk::{self, MAIN, Payload, RULES, Talk};
 use rusqlite::{Connection, OpenFlags as Flags, OptionalExtension, config::DbConfig, params};
 use thiserror::Error;
 
@@ -78,6 +78,8 @@ pub enum Error {
     Checkpoint,
     #[error("This talk has damaged rows. Run hall verify.")]
     Damage,
+    #[error("A newer hall wrote this talk.")]
+    NewerTalk,
     #[error("The hall could not get random bytes. Run the same command again.")]
     Random,
 }
@@ -583,7 +585,7 @@ pub fn replay(db: &Connection, id: &TalkId) -> Result<Option<Loaded>, Error> {
                 Ok((
                     r.get::<_, [u8; 32]>(0)?,
                     r.get::<_, [u8; 32]>(1)?,
-                    r.get::<_, u32>(2)?,
+                    r.get::<_, i64>(2)?,
                     r.get::<_, bool>(3)?,
                     r.get::<_, i64>(4)?,
                     r.get::<_, [u8; 32]>(5)?,
@@ -594,6 +596,10 @@ pub fn replay(db: &Connection, id: &TalkId) -> Result<Option<Loaded>, Error> {
     else {
         return Ok(None);
     };
+    if rules > i64::from(RULES) {
+        return Err(Error::NewerTalk);
+    }
+    let rules = num(rules)?;
     if !(1..=MAX_ROWS).contains(&n) {
         return Err(Error::Damage);
     }

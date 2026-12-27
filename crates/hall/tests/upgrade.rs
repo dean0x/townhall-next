@@ -5,8 +5,10 @@ use std::fmt::Display;
 use std::fs::OpenOptions;
 use std::io::{Seek, Write};
 use std::os::unix::fs::OpenOptionsExt;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
+use hall_core::entry::{SeatId, TalkId};
+use hall_core::integrity::word;
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use support::Home;
@@ -75,6 +77,20 @@ impl Old {
     fn result(&self) -> Value {
         self.call(&["result", self.id()])["data"].clone()
     }
+
+    fn db(&self) -> Connection {
+        must(Connection::open(self.home.path.join("hall.db")))
+    }
+}
+
+/// Each rules number that the store holds for a talk, in its head and in its rows.
+fn rules(db: &Connection, talk: &str) -> Vec<u32> {
+    let mut select = must(db.prepare(
+        "SELECT rules FROM talk WHERE id=?1
+        UNION SELECT json_extract(CAST(data AS TEXT), '$.rules') FROM entry WHERE talk=?1",
+    ));
+    let rows = must(select.query_map([talk], |row| row.get(0)));
+    must(rows.collect())
 }
 
 #[track_caller]
@@ -214,6 +230,109 @@ fn a_talk_with_open_debts_goes_on_to_a_result() {
     assert_eq!(count(&result["last"]), (vec![("A", 28), ("B", 19)], 4));
     assert_eq!(result["open_objections"], json!([]));
     old.call(&["verify", old.id()]);
+}
+
+#[test]
+fn an_old_talk_keeps_its_rules_number_and_a_new_one_gets_the_next() {
+    let old = Old::new("first");
+    let server = old.home.serve();
+    old.say(printed("first", "act-s3"), &["score", "A=2", "B=8"], "");
+    old.act("s4", &["pass"]);
+    let new = old.call(&[
+        "open",
+        "decision",
+        "Which gate opens first?",
+        "--seats",
+        "3",
+    ]);
+    drop(server);
+    let db = old.db();
+    assert_eq!(rules(&db, old.id()), [1]);
+    assert_eq!(rules(&db, some(new["data"]["talk"].as_str())), [2]);
+}
+
+const NEWER: &str = "A newer hall wrote this talk.";
+
+#[test]
+fn a_talk_of_a_newer_hall_shows_only_that_and_other_talks_go_on() {
+    let old = Old::new("first");
+    let (open, ended) = (printed("ruling", "talk"), printed("ended", "talk"));
+    let db = old.db();
+    let state = |db: &Connection| -> (u32, u32, Vec<u8>, i64) {
+        let sql = "SELECT ended, tail_n, tail_sum, (SELECT count(*) FROM entry WHERE talk=?1)
+            FROM talk WHERE id=?1";
+        let read =
+            |row: &rusqlite::Row<'_>| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?));
+        must(db.query_row(sql, [open], read))
+    };
+    for talk in [open, ended] {
+        let sql = "UPDATE talk SET rules=3 WHERE id=?1";
+        assert_eq!(must(db.execute(sql, [talk])), 1);
+    }
+    let before = state(&db);
+    let key = must(db.query_row("SELECT key FROM talk WHERE id=?1", [open], |r| r.get(0)));
+    drop(db);
+    let seat = word(&some(TalkId::parse(open)), SeatId::new(1), &key);
+    let (seat, lead) = (seat.as_str(), printed("ruling", "lead"));
+    let code = format!("{open}-s1-3.1-o0.0-00000000");
+    let server = old.home.serve();
+
+    let run = printed("ruling", "run");
+    for (args, exit) in [
+        (&["join", seat][..], 5),
+        (&["next", seat], 5),
+        (&["next", seat, "--wait"], 5),
+        (&["read", seat, "1"], 5),
+        (&["read", seat, "e1"], 5),
+        (&["say", &code, "pass"], 5),
+        (&["order", "Look again.", "--talk", open, "--lead", lead], 5),
+        (&["rule", run, "B", "--lead", lead], 5),
+        (&["stop", open, "--lead", lead], 5),
+        (&["silent", open, "s1", "--lead", lead], 5),
+        (&["run", open, "--claude", "haiku=3", "--lead", lead], 5),
+        (&["due", open], 5),
+        (&["due", open, "--words", "--lead", lead], 5),
+        (&["result", open], 5),
+        (&["result", ended], 5),
+        (&["why", open], 5),
+        (&["why", ended, "e1"], 5),
+        (&["watch", open], 5),
+        (&["watch", open, "--follow"], 5),
+        (&["watch", ended], 5),
+        (&["verify", open], 1),
+        (&["verify", ended], 1),
+    ] {
+        let out = support::output_with_input(&mut old.home.command(args), Stdio::null());
+        assert_eq!(support::text(&out.stderr), format!("{NEWER}\n"), "{args:?}");
+        assert_eq!((out.status.code(), out.stdout.len()), (Some(exit), 0));
+        let mut json = old.home.command(args);
+        let out = support::output_with_input(json.arg("--json"), Stdio::null());
+        let shown: Value = must(serde_json::from_slice(&out.stderr));
+        assert_eq!(
+            (&shown["text"], &shown["data"]),
+            (&json!(NEWER), &json!(null))
+        );
+    }
+
+    let watch = old.home.run(&["watch"]);
+    let lines = support::text(&watch.stdout);
+    let about: Vec<_> = lines.lines().filter(|line| line.contains(open)).collect();
+    assert_eq!(about, [format!("{open}: {NEWER}")]);
+    let verify = old.home.run(&["verify"]);
+    assert_eq!(verify.status.code(), Some(1));
+    assert_eq!(
+        support::text(&verify.stderr),
+        format!(
+            "Checked 3 talks. No damage found.\n{open}: {NEWER}\n{ended}: {NEWER}\nRun hall watch.\n"
+        )
+    );
+
+    old.say(printed("first", "act-s3"), &["score", "A=2", "B=8"], "");
+    old.act("s4", &["score", "A=6", "B=5"]);
+    assert_eq!(old.due(), [1, 2, 3, 4]);
+    drop(server);
+    assert!(!old.home.path.join(format!("{open}.words")).exists());
+    assert_eq!(state(&old.db()), before);
 }
 
 #[test]

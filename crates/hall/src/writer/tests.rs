@@ -1631,21 +1631,23 @@ fn an_order_reopens_a_talk_without_a_ruling_on_disk() {
 
 #[cfg(debug_assertions)]
 #[test]
-fn recovery_leaves_other_talks_available_when_one_talk_has_damage() {
+fn recovery_leaves_other_talks_available_when_one_talk_does_not_replay() {
+    let damage = "UPDATE entry SET at=18 WHERE talk=?1 AND n=3";
+    recover_without(damage, Error::Damaged);
+    recover_without(NEWER, Error::Newer);
+}
+
+/// The form in which a newer hall saves a talk.
+const NEWER: &str = "UPDATE talk SET rules=3 WHERE id=?1";
+
+#[cfg(debug_assertions)]
+fn recover_without(sql: &str, reason: Error) {
     let (_root, home) = home();
     let mut writer = session(home, clock().0);
     let bad = opened(submit(&mut writer, opening("bad", "Which road?"))).id;
     let good = opened(submit(&mut writer, opening("good", "Which route?"))).id;
-    writer
-        .store
-        .as_ref()
-        .unwrap()
-        .db
-        .execute(
-            "UPDATE entry SET at=18 WHERE talk=?1 AND n=3",
-            [bad.as_str()],
-        )
-        .unwrap();
+    let db = &writer.store.as_ref().unwrap().db;
+    assert_eq!(db.execute(sql, [bad.as_str()]).unwrap(), 1);
     writer.hooks.commit = Some(Box::new(|stage| stage == CommitStage::BeforeCommit));
     let jobs = [
         job(next(&bad, 1)),
@@ -1654,23 +1656,64 @@ fn recovery_leaves_other_talks_available_when_one_talk_has_damage() {
     ];
     let (answers, recovered, changed) = writer.process(&jobs).unwrap();
     assert!(recovered && changed);
-    assert!(matches!(
-        answers.as_slice(),
-        [
-            Err(Error::Damaged),
-            Err(Error::Damaged),
-            Err(Error::NotSaved)
-        ]
-    ));
-    assert_eq!(Error::Damaged.exit(), 5);
-    assert!(writer.state.damaged.contains(&bad));
+    let errors: Vec<_> = answers.into_iter().map(Result::err).collect();
+    let expected = [&reason, &reason, &Error::NotSaved];
+    assert_eq!(errors, expected.map(|error| Some(error.clone())));
+    assert_eq!(reason.exit(), 5);
+    assert_eq!(writer.state.unreadable.get(&bad), Some(&reason));
     assert!(!writer.state.open.contains_key(&bad));
     writer.hooks.commit = None;
     assert_eq!(act(submit(&mut writer, stop(&good, "good-stop"))), saved(5));
-    assert!(matches!(
-        submit(&mut writer, next(&bad, 1)),
-        Err(Error::Damaged)
-    ));
+    assert_eq!(submit(&mut writer, next(&bad, 1)).err(), Some(reason));
+}
+
+#[test]
+fn a_newer_talk_takes_no_act_and_stops_no_other_talk() {
+    let (_root, home) = home();
+    let (clock_1, seconds) = clock();
+    let mut first = session(home.clone(), clock_1);
+    let newer = opened(submit(&mut first, opening("a", "Which bridge?"))).id;
+    let good = opened(submit(&mut first, opening("b", "Which route?"))).id;
+    let ended = too_few(&mut first, &seconds);
+    let code = code(&first, &newer, 1);
+    let db = &first.store.as_ref().unwrap().db;
+    for id in [&newer, &ended] {
+        assert_eq!(db.execute(NEWER, [id.as_str()]).unwrap(), 1);
+    }
+    drop(first);
+    let rows = log_rows(&home);
+    let mut restart = session(home.clone(), clock().0);
+    for request in [
+        opening("a", "Which bridge?"),
+        next(&newer, 1),
+        say(&newer, code, "fact\nThe south road is dry."),
+        order(&newer, "order", "Use a dry road."),
+        stop(&newer, "stop"),
+        next(&ended, 1),
+        reopen(&ended, "first"),
+    ] {
+        assert_eq!(submit(&mut restart, request).err(), Some(Error::Newer));
+    }
+    assert_eq!(log_rows(&home), rows);
+    assert_eq!(act(submit(&mut restart, stop(&good, "stop"))), saved(5));
+}
+
+#[test]
+fn a_newer_talk_keeps_its_open_place() {
+    let (_root, home) = home();
+    let mut first = session(home.clone(), clock().0);
+    let good = opened(submit(&mut first, opening("a", "Which road?"))).id;
+    let db = &first.store.as_ref().unwrap().db;
+    for n in 1..200 {
+        db.execute("INSERT INTO talk SELECT ?1, format_sum, 3, key, ended, tail_n, tail_sum FROM talk WHERE id=?2", params![format!("t0{n:03}"), good.as_str()]).unwrap();
+    }
+    drop(first);
+    let mut restart = session(home, clock().0);
+    assert_eq!(restart.state.unreadable.len(), 199);
+    let full = submit(&mut restart, opening("b", "Which trail?"));
+    assert_eq!(full.err(), Some(Error::Full));
+    assert_eq!(act(submit(&mut restart, stop(&good, "stop"))), saved(5));
+    opened(submit(&mut restart, opening("b", "Which trail?")));
 }
 
 #[test]
