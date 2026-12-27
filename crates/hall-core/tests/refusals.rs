@@ -6,10 +6,10 @@ pub mod support;
 use std::time::Duration;
 
 use hall_core::engine::{Input, Refusal, Reply, Say};
-use hall_core::entry::{Door, EntryNo};
+use hall_core::entry::{Action, Door, EntryNo};
 use hall_core::format::Format;
-use hall_core::talk::MAIN;
-use hall_core::text::{Answer, AnswerError, AnswerInput, Fault};
+use hall_core::talk::{Act, MAIN, Payload};
+use hall_core::text::{Answer, AnswerError, AnswerInput, Fault, OptionId};
 use hall_core::view::{Receipt, Request, SeatCard, Viewer, render};
 use support::{KEY, Play, seat};
 
@@ -25,8 +25,8 @@ const PASS: &str = "A pass has no other text. To pass, write only: pass";
 const SAME_LINE: &str = "Other text is on the first line. Write your text on the next line.";
 const FLAG: &str = "A flag is not valid, or it comes two times.";
 const TO: &str = "The part --to is missing or not valid.";
-const BECAUSE: &str = "The part --because is not valid. Name facts from your card, with only a comma between them, or leave it out.";
-const NUMBERS: &str = "The numbers are not valid. Give each option on your card one number.";
+const BECAUSE: &str = "The part --because is not valid. Leave it out, or give only ids that your card permits there, with a comma between them.";
+const NUMBERS: &str = "The numbers are not valid. Give each letter on your card one number.";
 const SEPARATOR: &str = "A line --- is not valid here.";
 const NO_TEXT: &str = "There is no text.";
 const HEAD: &str = "Each text after a line --- needs its own first line.";
@@ -93,7 +93,6 @@ fn a_refused_text_names_its_wrong_part() {
             ("fact: the road is dry.", WORD),
             ("option\nTake the road.", WORD),
             ("pass\nI know nothing.", PASS),
-            ("fact The road is dry.", SAME_LINE),
             ("fact Dry", SAME_LINE),
             ("fact A=3\nThe road is dry.", SAME_LINE),
             ("fact --about A\nThe road is dry.", FLAG),
@@ -123,7 +122,6 @@ fn the_likely_errors_in_the_option_step_get_a_line_to_copy() {
             ("pass My way is in the list.", PASS),
             ("Pass. My way is in the list.", PASS),
             ("I propose this option:\noption\nUse a list.", WORD),
-            ("option Use a list", SAME_LINE),
             ("option List", SAME_LINE),
             (
                 "option\nUse a list.\n---\nUse a map.",
@@ -146,9 +144,7 @@ fn a_refused_vote_names_its_wrong_part() {
             ("score A=8 B=-1\nNorth is level.", NUMBERS),
             ("score A=8 B=3 C=2\nNorth is level.", NUMBERS),
             ("score A=8 A=3\nNorth is level.", NUMBERS),
-            ("score A=8, B=3\nNorth is level.", NUMBERS),
             ("score A=high B=low\nNorth is level.", NUMBERS),
-            ("score A: 8 B: 3\nNorth is level.", NUMBERS),
             ("score A", NUMBERS),
             ("score A=8 B=3 North is level.", SAME_LINE),
             ("score A=8 B=3 --to A\nNorth is level.", TO),
@@ -158,11 +154,10 @@ fn a_refused_vote_names_its_wrong_part() {
             ("score A=8 B=3 --because e4 e5\nNorth is level.", SAME_LINE),
             (
                 "score A=8 B=3 --because e4,e5,e6,e7\nNorth is level.",
-                "The part --because has too many facts. Name at most 3.",
+                "The part --because has too many ids. Name at most 3.",
             ),
             ("score A=8 B=3\nNorth is level.\n---\nIt is dry.", SEPARATOR),
             ("score A=NUMBER B=NUMBER\nNorth is level.", TEMPLATE),
-            ("A=8 B=3\nNorth is level.", WORD),
             ("pass North is level.", PASS),
         ],
     );
@@ -430,4 +425,260 @@ fn receipt_for(play: &Play, n: u16, reply: Reply) -> String {
     render(&play.talk, MAIN, Viewer::Seat(seat(n)), request)
         .unwrap()
         .text
+}
+
+/// Each kind and text that one answer of s1 adds.
+fn added(play: &mut Play, answer: AnswerInput<'_>) -> Vec<(String, Act, String)> {
+    let before = play.talk.entries().count();
+    let reply = play.send(Input::Say(Say {
+        code: &play.code(1),
+        answer,
+        door: Door::Relay,
+    }));
+    assert!(matches!(reply, Reply::Saved(_)), "{reply:?}");
+    let rows = play.talk.entries().skip(before);
+    rows.filter_map(|saved| match (&saved.row.action, &saved.row.data.value) {
+        (Action::Say { kind, .. }, Payload::Say(act)) => {
+            let body = saved.body.clone().unwrap_or_default();
+            Some((kind.clone(), act.clone(), body))
+        }
+        _ => None,
+    })
+    .collect()
+}
+
+fn points(a: i16, b: i16, because: Vec<EntryNo>) -> Act {
+    let letters = ["A", "B"].map(|letter| OptionId::parse(letter).unwrap());
+    let scores = letters.into_iter().zip([a, b]).collect();
+    Act::Score { scores, because }
+}
+
+#[test]
+fn a_list_of_scores_with_a_small_fault_is_the_vote_that_it_says() {
+    let reason = "North is level.";
+    for list in [
+        "score A=8 B=3",
+        "score A=8, B=3",
+        "score A: 8 B: 3",
+        "score A: 8, B: 3",
+        "A=8 B=3",
+        "A=8, B=3",
+        "A: 8 B: 3",
+        "A: 8, B: 3",
+        "B=3 A=8",
+    ] {
+        let vote = [("score".to_owned(), points(8, 3, vec![]), reason.to_owned())];
+        let source = format!("{list}\n{reason}\n");
+        assert_eq!(
+            added(&mut at_vote(), AnswerInput::Relay(&source)),
+            vote,
+            "{list}"
+        );
+        let head: Vec<_> = list.split(' ').collect();
+        let (head, body) = (&head[..], reason);
+        assert_eq!(
+            added(&mut at_vote(), AnswerInput::Cli { head, body }),
+            vote,
+            "{list}"
+        );
+    }
+    let mut play = Play::open(3, false, 1);
+    let fact = play.cast(1, "fact\nThe road is dry.");
+    play.pass_due();
+    play.pass_due();
+    play.show(1, vec![fact]);
+    let line = format!("A: 10, B: 0 --because {fact}");
+    assert_eq!(
+        added(&mut play, AnswerInput::Relay(&line)),
+        [("score".to_owned(), points(10, 0, vec![fact]), String::new())]
+    );
+}
+
+#[test]
+fn a_pass_alone_has_a_few_forms_and_each_other_one_is_refused() {
+    for word in [
+        "pass",
+        "Pass.",
+        "PASS",
+        "**pass**",
+        "**Pass.**",
+        "**pass**.",
+    ] {
+        for mut play in [Play::open(3, false, 1), at_vote(), at_objections()] {
+            let pass = [("pass".to_owned(), Act::Pass, String::new())];
+            let relay = format!("{word}\n");
+            assert_eq!(
+                added(&mut play.clone(), AnswerInput::Relay(&relay)),
+                pass,
+                "{word}"
+            );
+            let (head, body) = (&[word][..], "");
+            assert_eq!(added(&mut play, AnswerInput::Cli { head, body }), pass);
+        }
+    }
+    for wrong in [
+        "Pass?",
+        "\"pass\"",
+        "*pass*",
+        "pass...",
+        "pass!",
+        "Pass. North is level.",
+        "**pass** North is level.",
+        "**pass**\nNorth is level.",
+        "PASS\nscore A=8 B=3",
+        "pass pass",
+        "pass --to A",
+    ] {
+        check(&mut at_vote(), SCORE, &[(wrong, PASS)]);
+    }
+}
+
+#[test]
+fn a_text_on_the_line_of_its_first_word_is_that_text() {
+    let texts = |kind: &str, texts: &[&str]| -> Vec<_> {
+        let act = Act::Text {
+            target: None,
+            because: vec![],
+        };
+        let one = |text: &&str| (kind.to_owned(), act.clone(), (*text).to_owned());
+        texts.iter().map(one).collect()
+    };
+    for (answer, expected) in [
+        ("fact The road is dry.", &["The road is dry."][..]),
+        ("fact The road is dry.\r\n\n", &["The road is dry."]),
+        ("fact   The road is  dry.", &["The road is  dry."]),
+        (
+            "fact The road is dry.\n---\nThe bridge is open.",
+            &["The road is dry.", "The bridge is open."],
+        ),
+        // The word goes out only if it stands alone on its line.
+        (
+            "fact\nThe road is dry.\n---\nfact\nThe bridge is open.\nIt has a gate.\n---\n fact \nIt rains.",
+            &[
+                "The road is dry.",
+                "The bridge is open.\nIt has a gate.",
+                "It rains.",
+            ],
+        ),
+        (
+            "fact\nThe road is dry.\n---\nfact or not, the bridge is open.",
+            &["The road is dry.", "fact or not, the bridge is open."],
+        ),
+        (
+            "fact\nThe road is dry.\n---\nFact\nThe bridge is open.",
+            &["The road is dry.", "Fact\nThe bridge is open."],
+        ),
+    ] {
+        let mut play = Play::open(3, false, 1);
+        let saved = added(&mut play, AnswerInput::Relay(answer));
+        assert_eq!(saved, texts("fact", expected), "{answer}");
+    }
+    let saved = added(&mut at_option(), AnswerInput::Relay("option Use a list"));
+    assert_eq!(saved, texts("option", &["Use a list"]));
+    let saved = added(
+        &mut Play::open(3, false, 1),
+        AnswerInput::Cli {
+            head: &["fact"],
+            body: "The road is dry.\n---\nfact\nThe bridge is open.",
+        },
+    );
+    let expected = ["The road is dry.", "fact\nThe bridge is open."];
+    assert_eq!(saved, texts("fact", &expected));
+}
+
+#[test]
+fn a_text_with_two_meanings_is_refused() {
+    let long = format!("fact {}", "n".repeat(301));
+    let mut play = Play::open(3, false, 1);
+    check(
+        &mut play,
+        FACT,
+        &[
+            ("The road is dry.", WORD),
+            ("Fact The road is dry.", WORD),
+            ("**fact** The road is dry.", WORD),
+            ("A=8 B=3", WORD),
+            ("A: the road is dry.", WORD),
+            ("fact pass", PASS),
+            ("fact Pass. I know nothing.", PASS),
+            ("fact none", SAME_LINE),
+            ("fact Road:\nIt is dry.", SAME_LINE),
+            ("fact The road:\nIt is dry.", SAME_LINE),
+            ("fact The road is dry. --because e1", SAME_LINE),
+            ("fact --to A The road is dry.", SAME_LINE),
+            ("fact A: 8 B: 3", SAME_LINE),
+            ("fact The road is dry.\n---\n", SEPARATOR),
+            ("fact\nThe road is dry.\n---\nfact", NO_TEXT),
+            ("fact\nThe road is dry.\n---\nfact --to A\nIt is wet.", TO),
+            ("fact your text, at most 300 characters", TEMPLATE),
+        ],
+    );
+    assert!(relay(&mut play, 1, &format!("{long} n")).starts_with("This text counts as 303 "));
+
+    check(
+        &mut at_vote(),
+        SCORE,
+        &[
+            // A list needs each letter one time, and one whole number for each.
+            ("A=8\nNorth is level.", NUMBERS),
+            ("A: 8\nB: 3", WORD),
+            ("A: 8\nNorth is level.", NUMBERS),
+            ("A=8 A=3", NUMBERS),
+            ("A: 8 B:", NUMBERS),
+            ("A: 8.5 B: 3", NUMBERS),
+            ("A=8,5 B=3", NUMBERS),
+            ("A=8, 5 B=3", WORD),
+            ("A=8/10 B=3/10", NUMBERS),
+            ("A=11 B=3", NUMBERS),
+            ("A=8 B=3 C=2", NUMBERS),
+            ("score A=8, B=3,", NUMBERS),
+            ("score A=8,, B=3", NUMBERS),
+            ("score A=8,B=3", NUMBERS),
+            ("a=8 b=3", WORD),
+            ("A:8 B:3", WORD),
+            ("A 8 B 3", WORD),
+            ("8 3", WORD),
+            ("A=NUMBER B=NUMBER", TEMPLATE),
+            ("A: NUMBER B: NUMBER", TEMPLATE),
+            ("score: A=8 B=3", WORD),
+            // The first line is a list only if nothing else is on it.
+            ("A: 8 hours. B: 3 hours.", WORD),
+            ("A=8 B=3 North is level.", WORD),
+            ("A=8 B=3 --to A", TO),
+            ("A=8 B=3 --because e4 e5", WORD),
+            // The hall does not choose between two votes.
+            ("A=8 B=3\nscore A=3 B=8\nSouth is dry.", WORD),
+            ("A=8 B=3\nNorth is level.\nA: 3 B: 8", WORD),
+            ("A=8 B=3\npass", WORD),
+            ("score North is level.", NUMBERS),
+        ],
+    );
+    check(
+        &mut at_objections(),
+        OBJECTION,
+        &[
+            ("objection The slope is steep.", SAME_LINE),
+            ("A=8 B=3", WORD),
+            (
+                "objection --to A\nIt is steep.\n---\nobjection\nIt is wet.",
+                TO,
+            ),
+        ],
+    );
+}
+
+#[test]
+fn a_number_has_no_near_form() {
+    let (mut play, _) = at_number();
+    check(
+        &mut play,
+        NUMBER,
+        &[
+            ("number 1,450\nIt is far.", DIGITS),
+            ("number 14,\nIt is far.", DIGITS),
+            ("number: 14\nIt is far.", WORD),
+            ("A=14\nIt is far.", WORD),
+            ("A: 14\nIt is far.", WORD),
+        ],
+    );
 }

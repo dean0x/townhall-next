@@ -9,7 +9,7 @@ use hall_core::engine::{Control, Extent, Refusal, Reply};
 use hall_core::entry::{Place, RequestId, SeatId, TalkId};
 use hall_core::integrity::word;
 use hall_core::talk::MAIN;
-use hall_core::text::{Field, escape};
+use hall_core::text::{self, Field, escape};
 use hall_core::view::{self, Receipt, ResultForm, Same, Viewer};
 use serde_json::json;
 use tokio::sync::Semaphore;
@@ -283,7 +283,7 @@ impl Dispatch {
                 let (answer, who) = if matches!(source, Source::Relay) {
                     (Answer::Relay(body), Who::Relay(code.clone()))
                 } else {
-                    let pass = head == ["pass"];
+                    let pass = matches!(&head[..], [word] if text::is_pass(word));
                     (Answer::Cli { head, body }, Who::Code(code.clone(), pass))
                 };
                 (id, Call::Say { code, answer, door }, who)

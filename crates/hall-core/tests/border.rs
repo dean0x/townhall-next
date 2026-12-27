@@ -2,6 +2,7 @@
 
 pub mod support;
 
+use hall_core::engine::{Refusal, Reply};
 use hall_core::entry::{Author, EntryNo, SeatId};
 use hall_core::format::Format;
 use hall_core::talk::MAIN;
@@ -523,4 +524,46 @@ fn a_target_that_is_no_option_and_no_debt_needs_a_page_that_showed_it() {
         1,
         &format!("{}\nThe river is not closed.", objection(&hidden)),
     );
+}
+
+/// Each place of a value in a form that the hall takes with a small fault.
+const NEAR_FORMS: [&str; 12] = [
+    "Pass.\n{}",
+    "**pass** {}",
+    "fact {} is here.",
+    "fact The road is {}",
+    "fact The road is dry.\n---\n{}",
+    "fact\nThe road is dry.\n---\nfact\n{}",
+    "score A=8, B=3\n{}",
+    "score A=8, B={}",
+    "A: 8 B: 3\n{}",
+    "A: {} B: 3",
+    "A=8 B=3\n{}",
+    "A=8 B=3 --because {}",
+];
+
+#[test]
+fn a_secret_in_a_near_form_is_refused_first_and_never_repeated() {
+    let facts = Play::open(3, false, 1);
+    let mut vote = facts.clone();
+    vote.pass_due();
+    vote.pass_due();
+    for (kind, value, form) in key_headers().chain(token_cases()) {
+        for near in NEAR_FORMS {
+            let source = near.replace("{}", &value);
+            for mut play in [facts.clone(), vote.clone()] {
+                let before = play.talk.entries().count();
+                let reply = play.say(&play.code(1), &source);
+                let Reply::Refused(Refusal::Answer(AnswerError::Secret(refusal))) = reply else {
+                    panic!("{kind}: {near}: {reply:?}")
+                };
+                assert_eq!((refusal.field, refusal.form), (Field::Answer, form));
+                assert_eq!(play.talk.entries().count(), before);
+                let viewer = Viewer::Seat(seat(1));
+                let request = Request::RelayReceipt(reply);
+                let shown = render(&play.talk, MAIN, viewer, request).unwrap().text;
+                assert!(!shown.contains(&value), "{kind}: {near}");
+            }
+        }
+    }
 }

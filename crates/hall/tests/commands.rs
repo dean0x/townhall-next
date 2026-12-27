@@ -96,7 +96,7 @@ fn a_pass_saves_without_waiting_for_input_or_saving_it() {
 
     let (reader, writer) = std::io::pipe().unwrap();
     let out =
-        support::output_with_input(&mut home.command(&["say", &act(0), "pass"]), reader.into());
+        support::output_with_input(&mut home.command(&["say", &act(0), "Pass."]), reader.into());
     assert!(answer(&out, 0).starts_with("Saved as e"));
     drop(writer);
 
@@ -414,12 +414,12 @@ fn a_talk_runs_from_open_to_the_ruling() {
         0,
     );
     assert!(saved.contains("A=5 B=2 C=8"), "{saved}");
-    for word in &words[1..] {
-        run(
-            &home,
-            &["say", &code(&home, word), "score", "A=5", "B=2", "C=8"],
-            0,
-        );
+    let kept = run(&home, &["say", &code(&home, words[0]), "Pass."], 0);
+    assert!(kept.contains("The vote stays: "), "{kept}");
+    let list = ["A:", "5", "B:", "2", "C:", "8"];
+    for (word, head) in [(words[1], &scores[..4]), (words[2], &list)] {
+        let saved = run(&home, &[&["say", &code(&home, word)][..], head].concat(), 0);
+        assert!(saved.contains("A=5 B=2 C=8"), "{saved}");
     }
     for word in words {
         run(&home, &["say", &code(&home, word), "pass"], 0);

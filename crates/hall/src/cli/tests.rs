@@ -39,7 +39,15 @@ fn text_answers_refuse_terminal_input_without_reading() {
         Some("Put the answer text on standard input. Use a pipe or a here-document.")
     );
     assert_eq!(unreadable.position(), 0);
-    let ballots: [&[&str]; 3] = [&["pass"], &["score", "A=5", "B=8"], &["number", "14"]];
+    let ballots: [&[&str]; 7] = [
+        &["pass"],
+        &["Pass."],
+        &["**pass**"],
+        &["score", "A=5", "B=8"],
+        &["A=5,", "B=8"],
+        &["A:", "5", "B:", "8"],
+        &["number", "14"],
+    ];
     for head in ballots {
         assert_eq!(body(&mut unreadable, true, head).as_deref(), Ok(""));
         assert_eq!(unreadable.position(), 0);
@@ -61,8 +69,10 @@ fn a_list_of_facts_can_have_spaces_after_its_commas() {
 #[test]
 fn a_pipe_is_read_for_a_score_but_not_for_a_pass() {
     let mut input = Cursor::new(b"This option costs less.");
-    assert_eq!(body(&mut input, false, &["pass"]).as_deref(), Ok(""));
-    assert_eq!(input.position(), 0);
+    for pass in ["pass", "Pass.", "PASS", "**pass**"] {
+        assert_eq!(body(&mut input, false, &[pass]).as_deref(), Ok(""));
+        assert_eq!(input.position(), 0);
+    }
     assert_eq!(
         body(&mut input, false, &["score", "A=5", "B=8"]).as_deref(),
         Ok("This option costs less.")

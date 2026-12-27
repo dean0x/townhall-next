@@ -429,6 +429,7 @@ pub enum Answer<'a> {
         parts: Vec<Part<'a>>,
     },
     Score {
+        /// Empty if the list of scores has no first word.
         kind: &'a str,
         scores: BTreeMap<OptionId, i16>,
         because: Vec<EntryNo>,
@@ -454,6 +455,8 @@ pub enum AnswerInput<'a> {
 }
 
 pub struct CheckedAnswer<'a>(AnswerInput<'a>);
+
+const MAX_BYTES: usize = 1024 * 1024;
 
 /// A pass, a pure score or a pure number needs no text.
 pub fn body_optional(head: &[&str]) -> bool {
@@ -486,14 +489,21 @@ pub enum Rest {
     ScoresAndWords,
 }
 
-/// A small model writes "Pass." or a pass with a sentence.
+/// The one word of an answer that is a pass. Small models write it in these forms too.
 pub fn is_pass(word: &str) -> bool {
+    ["pass", "pass.", "**pass**", "**pass.**", "**pass**."]
+        .iter()
+        .any(|form| word.eq_ignore_ascii_case(form))
+}
+
+/// A seat that writes this begins a pass. It is a pass only if nothing else is there.
+pub fn starts_pass(word: &str) -> bool {
     word.trim_matches(|sign: char| !sign.is_ascii_alphanumeric())
         .eq_ignore_ascii_case("pass")
 }
 
 impl<'a> CheckedAnswer<'a> {
-    /// The first word and the form of the rest of its line.
+    /// The first word and the form of the rest of its line. A list of scores can have no first word.
     /// The step compares them with its own form before the parser reads the parts.
     pub fn opening(&self) -> (&'a str, Rest) {
         match self.0 {
@@ -502,8 +512,42 @@ impl<'a> CheckedAnswer<'a> {
         }
     }
 
+    /// Read texts of which the first one stands on the line of the first word.
+    /// The command line loses the borders of the words, so only a relay answer can have this form.
+    pub fn parse_same_line(self) -> Result<Answer<'a>, AnswerError> {
+        let AnswerInput::Relay(source) = self.0 else {
+            return Err(Fault::SameLine.into());
+        };
+        if source.len() > MAX_BYTES {
+            return Err(AnswerError::TooBig);
+        }
+        let mut sections = parts(source);
+        let line = sections.next().unwrap_or_default().trim();
+        let (kind, text) = line
+            .split_once(|c: char| c.is_ascii_whitespace())
+            .ok_or(Fault::NoText)?;
+        let mut words = text.split_ascii_whitespace();
+        if words.next().is_some_and(starts_pass) {
+            return Err(Fault::Pass.into());
+        }
+        // One word can be a title or a "none". A second line can be the real text.
+        if words.next().is_none()
+            || text.contains('\n')
+            || text
+                .split_ascii_whitespace()
+                .any(|word| word.starts_with("--"))
+        {
+            return Err(Fault::SameLine.into());
+        }
+        let first = Part {
+            to: None,
+            because: Vec::new(),
+            text: read_body(text.trim_start())?,
+        };
+        more_texts(kind, first, sections, false)
+    }
+
     pub fn parse(self) -> Result<Answer<'a>, AnswerError> {
-        const MAX_BYTES: usize = 1024 * 1024;
         match self.0 {
             AnswerInput::Cli { head, body } => {
                 let mut left = MAX_BYTES
@@ -529,7 +573,9 @@ impl<'a> CheckedAnswer<'a> {
 
 fn opening<'a>(tokens: impl Iterator<Item = &'a str>) -> (&'a str, Rest) {
     let mut tokens = tokens.peekable();
-    let word = tokens.next().unwrap_or_default();
+    let word = tokens
+        .next_if(|word| !starts_score(word))
+        .unwrap_or_default();
     let mut rest = Rest::Nothing;
     while let Some(token) = tokens.next() {
         if token.starts_with("--") {
@@ -540,6 +586,9 @@ fn opening<'a>(tokens: impl Iterator<Item = &'a str>) -> (&'a str, Rest) {
             }
         } else if token.contains('=') {
             rest = Rest::Scores;
+        } else if starts_score(token) {
+            tokens.next_if(|number| !number.starts_with("--"));
+            rest = Rest::Scores;
         } else if rest == Rest::Scores {
             return (word, Rest::ScoresAndWords);
         } else {
@@ -547,6 +596,22 @@ fn opening<'a>(tokens: impl Iterator<Item = &'a str>) -> (&'a str, Rest) {
         }
     }
     (word, rest)
+}
+
+/// `A=8`, or the `A:` of `A: 8`.
+fn starts_score(word: &str) -> bool {
+    word.split_once('=')
+        .map_or_else(|| word.strip_suffix(':'), |(letter, _)| Some(letter))
+        .is_some_and(|letter| OptionId::parse(letter).is_some())
+}
+
+/// Whether a line can be an answer of its own: a list of scores or a pass.
+fn is_ballot(line: &str) -> bool {
+    match opening(line.split_ascii_whitespace()) {
+        (_, Rest::Scores) => true,
+        (word, Rest::Nothing) => starts_pass(word),
+        _ => false,
+    }
 }
 
 /// Read the value of a flag. A list of facts can have spaces around its commas.
@@ -626,23 +691,36 @@ fn entry_no(value: &str) -> Option<EntryNo> {
 }
 
 fn parse_answer<'a>(
-    mut tokens: impl Iterator<Item = &'a str>,
+    tokens: impl Iterator<Item = &'a str>,
     body: &'a str,
     cli: bool,
 ) -> Result<Answer<'a>, AnswerError> {
-    let kind = tokens.next().ok_or(Fault::Word)?;
-    let mut chars = kind.bytes();
-    if !chars.next().is_some_and(|b| b.is_ascii_lowercase())
-        || !chars.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-    {
-        return Err(Fault::Word.into());
+    let mut tokens = tokens.peekable();
+    if tokens.peek().is_some_and(|word| starts_score(word)) {
+        // The hall does not choose between two votes, or between a vote and a pass.
+        if body.lines().any(is_ballot) {
+            return Err(Fault::Word.into());
+        }
+        let head = read_head(tokens)?;
+        return if head.to.is_none() {
+            parse_ballot("", head, body)
+        } else {
+            Err(Fault::To.into())
+        };
     }
-    if kind == "pass" {
+    let kind = tokens.next().ok_or(Fault::Word)?;
+    if is_pass(kind) {
         return if tokens.next().is_none() && body.trim().is_empty() {
             Ok(Answer::Pass)
         } else {
             Err(Fault::Pass.into())
         };
+    }
+    let mut chars = kind.bytes();
+    if !chars.next().is_some_and(|b| b.is_ascii_lowercase())
+        || !chars.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    {
+        return Err(Fault::Word.into());
     }
     let head = read_head(tokens)?;
     if head.words.is_empty() {
@@ -664,24 +742,39 @@ fn parse_ballot<'a>(
     }
     let body = strip_eol(body);
     let because = head.because;
-    if !head.words.iter().any(|word| word.contains('=')) {
+    if !head
+        .words
+        .iter()
+        .any(|word| word.contains('=') || starts_score(word))
+    {
         return parse_choice(kind, &head.words, because, body);
-    }
-    let mut scores = BTreeMap::new();
-    for word in head.words {
-        let (option, score) = word.split_once('=').ok_or(Fault::Numbers)?;
-        let option = OptionId::parse(option).ok_or(Fault::Numbers)?;
-        let score = score.parse().map_err(|_| Fault::Numbers)?;
-        if scores.insert(option, score).is_some() {
-            return Err(Fault::Numbers.into());
-        }
     }
     Ok(Answer::Score {
         kind,
-        scores,
+        scores: read_scores(&head.words).ok_or(Fault::Numbers)?,
         because,
         reason: read_reason(body)?,
     })
+}
+
+/// Read `A=8 B=3` or `A: 8 B: 3`. One comma can stand between two scores.
+fn read_scores(words: &[&str]) -> Option<BTreeMap<OptionId, i16>> {
+    let mut words = words.iter().peekable();
+    let mut scores = BTreeMap::new();
+    while let Some(word) = words.next() {
+        let (letter, mut score) = match word.split_once('=') {
+            Some(score) => score,
+            None => (word.strip_suffix(':')?, *words.next()?),
+        };
+        if words.peek().is_some() {
+            score = score.strip_suffix(',').unwrap_or(score);
+        }
+        let last = scores.insert(OptionId::parse(letter)?, score.parse().ok()?);
+        if last.is_some() {
+            return None;
+        }
+    }
+    Some(scores)
 }
 
 /// A ballot with one word: a number, an option or `none`.
@@ -744,10 +837,10 @@ fn parse_texts<'a>(
     body: &'a str,
     cli: bool,
 ) -> Result<Answer<'a>, AnswerError> {
-    let mut parts = parts(body);
-    let first = parts.next().ok_or(Fault::NoText)?;
+    let mut sections = parts(body);
+    let first = sections.next().ok_or(Fault::NoText)?;
     let first = if cli && head.to.is_none() && head.because.is_empty() && has_head(kind, first) {
-        text_part(kind, first, true)?
+        text_part(kind, first)?
     } else {
         Part {
             to: head.to,
@@ -755,13 +848,34 @@ fn parse_texts<'a>(
             text: read_body(first)?,
         }
     };
+    more_texts(kind, first, sections, cli)
+}
+
+/// Read each text after a line `---`.
+fn more_texts<'a>(
+    kind: &'a str,
+    first: Part<'a>,
+    sections: impl Iterator<Item = &'a str>,
+    cli: bool,
+) -> Result<Answer<'a>, AnswerError> {
     let targeted = first.to.is_some();
     let mut out = vec![first];
-    for section in parts {
+    for section in sections {
         if section.trim().is_empty() {
             return Err(Fault::Separator.into());
         }
-        let part = text_part(kind, section, targeted || has_head(kind, section))?;
+        let part = if targeted || has_head(kind, section) {
+            text_part(kind, section)?
+        } else {
+            let (line, rest) = first_line(section);
+            // A small model writes the first word again above each text.
+            let is_repeat = !cli && line.trim() == kind;
+            Part {
+                to: None,
+                because: Vec::new(),
+                text: read_body(if is_repeat { rest } else { section })?,
+            }
+        };
         if part.to.is_some() != targeted {
             return Err(Fault::To.into());
         }
@@ -770,14 +884,8 @@ fn parse_texts<'a>(
     Ok(Answer::Texts { kind, parts: out })
 }
 
-fn text_part<'a>(kind: &str, section: &'a str, headed: bool) -> Result<Part<'a>, AnswerError> {
-    if !headed {
-        return Ok(Part {
-            to: None,
-            because: Vec::new(),
-            text: read_body(section)?,
-        });
-    }
+/// Read a text that has its own first line.
+fn text_part<'a>(kind: &str, section: &'a str) -> Result<Part<'a>, AnswerError> {
     let (line, body) = first_line(section);
     let mut tokens = line.split_ascii_whitespace();
     if tokens.next() != Some(kind) {
@@ -878,13 +986,13 @@ impl fmt::Display for Fault {
             Self::Flag => "A flag is not valid, or it comes two times.",
             Self::To => "The part --to is missing or not valid.",
             Self::Because => {
-                "The part --because is not valid. Name facts from your card, with only a comma between them, or leave it out."
+                "The part --because is not valid. Leave it out, or give only ids that your card permits there, with a comma between them."
             }
             Self::ManyFacts(most) => {
-                return write!(f, "The part --because has too many facts. Name at most {most}.");
+                return write!(f, "The part --because has too many ids. Name at most {most}.");
             }
             Self::Numbers => {
-                "The numbers are not valid. Give each option on your card one number."
+                "The numbers are not valid. Give each letter on your card one number."
             }
             Self::Number => {
                 "The number is not valid. Write one whole number with only digits, with no comma, point or unit."

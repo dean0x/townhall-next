@@ -1034,7 +1034,7 @@ impl Tx<'_> {
                 input.door,
                 Action::Say {
                     key,
-                    kind: part.kind.into(),
+                    kind: part.kind,
                     arrival,
                 },
                 Payload::Say(part.act),
@@ -1365,7 +1365,7 @@ fn printed_chars(text: &str) -> usize {
 }
 
 struct Part<'a> {
-    kind: &'a str,
+    kind: String,
     act: Act,
     body: Option<&'a str>,
 }
@@ -1378,10 +1378,10 @@ fn checked_act<'a>(
     input: CheckedAnswer<'a>,
 ) -> Result<Vec<Part<'a>>, Refusal> {
     let (word, rest) = input.opening();
-    if text::is_pass(word) {
+    if text::starts_pass(word) {
         return if matches!(input.parse(), Ok(Answer::Pass)) {
             Ok(vec![Part {
-                kind: "pass",
+                kind: "pass".into(),
                 act: Act::Pass,
                 body: None,
             }])
@@ -1391,27 +1391,32 @@ fn checked_act<'a>(
     }
     let rule = step
         .rules(code.place.lap)
-        .find(|rule| rule.kind == word)
+        .find(|rule| {
+            // Only a vote has a list of scores, so the list alone names its rule.
+            let is_list = word.is_empty() && rest == Rest::Scores;
+            rule.kind == word || is_list && matches!(rule.form, Form::Score { .. })
+        })
         .ok_or(Fault::Word)?;
-    match (&rule.form, rest) {
+    let answer = match (&rule.form, rest) {
         (Form::Text { .. }, Rest::Nothing)
         | (Form::Score { .. }, Rest::Scores)
-        | (Form::Number { .. }, Rest::Words) => (),
+        | (Form::Number { .. }, Rest::Words) => input.parse()?,
+        (Form::Text { to: None, .. }, Rest::Words) => input.parse_same_line()?,
         (Form::Text { .. }, _) | (Form::Score { .. }, Rest::ScoresAndWords) => {
             return Err(Fault::SameLine.into());
         }
         (Form::Score { .. }, _) => return Err(Fault::Numbers.into()),
         (Form::Number { .. }, _) => return Err(Fault::Number.into()),
         (Form::Pick { .. }, _) => return Err(Fault::Word.into()),
-    }
-    match (&rule.form, input.parse()?) {
+    };
+    match (&rule.form, answer) {
         (
             Form::Score { range, reason, .. },
             Answer::Score {
-                kind,
                 scores,
                 because,
                 reason: body,
+                ..
             },
         ) => {
             if scores.len() != plan.options.len()
@@ -1426,7 +1431,7 @@ fn checked_act<'a>(
             body.check_limit(usize::from(*reason))?;
             citations(talk, code, plan, rule, &because)?;
             Ok(vec![Part {
-                kind,
+                kind: rule.kind.clone(),
                 act: Act::Score { scores, because },
                 body: Some(body.as_str()),
             }])
@@ -1434,22 +1439,22 @@ fn checked_act<'a>(
         (
             Form::Number { reason },
             Answer::Number {
-                kind,
                 value,
                 because,
                 reason: body,
+                ..
             },
         ) => {
             body.check_limit(usize::from(*reason))?;
             citations(talk, code, plan, rule, &because)?;
             Ok(vec![Part {
-                kind,
+                kind: rule.kind.clone(),
                 act: Act::Number { value, because },
                 body: Some(body.as_str()),
             }])
         }
         (Form::Number { .. }, _) => Err(Fault::Number.into()),
-        (Form::Text { chars, to, effect }, Answer::Texts { kind, parts }) => {
+        (Form::Text { chars, to, effect }, Answer::Texts { parts, .. }) => {
             let max = match rule.max {
                 Maximum::Fixed(n) => usize::from(n),
                 Maximum::Debts => plan.debts.iter().filter(|d| d.seat == code.seat).count(),
@@ -1489,7 +1494,7 @@ fn checked_act<'a>(
                         _ => return Err(Fault::To.into()),
                     };
                     Ok(Part {
-                        kind,
+                        kind: rule.kind.clone(),
                         act: Act::Text {
                             target,
                             because: p.because,

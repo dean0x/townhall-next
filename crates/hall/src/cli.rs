@@ -719,7 +719,7 @@ fn say(args: &Args<'_>, input: &mut impl Read, terminal: bool) -> Result<Command
 }
 
 fn body(input: &mut impl Read, terminal: bool, head: &[&str]) -> Result<String, String> {
-    if head == ["pass"] {
+    if matches!(head, [word] if text::is_pass(word)) {
         return Ok(String::new());
     }
     if terminal {

@@ -1339,6 +1339,75 @@ fn text_with_an_act_code_does_not_use_the_act() {
 }
 
 #[test]
+fn a_word_or_a_code_in_a_near_form_is_refused_first_and_not_repeated() {
+    let (_root, home) = home();
+    let mut session = session(home.clone(), clock().0);
+    let talk = opened(submit(&mut session, opening("open", "Which route?")));
+    let id = &talk.id;
+    let own = code(&session, id, 1);
+    let before = log_rows(&home);
+    for (value, is_code) in [
+        (&talk.seats[0].1, false),
+        (&talk.seats[1].1, false),
+        (&talk.lead, false),
+        (&own, true),
+    ] {
+        for value in [value.clone(), value.to_ascii_uppercase()] {
+            for near in [
+                "Pass.\n{}",
+                "**pass** {}",
+                "fact {} is here.",
+                "fact The road is {}",
+                "fact The road is dry.\n---\n{}",
+                "fact\nThe road is dry.\n---\nfact\n{}",
+                "score A=8, B=3\n{}",
+                "score A=8, B={}",
+                "A: 8 B: 3\n{}",
+                "A: {} B: 3",
+                "A=8 B=3\n{}",
+                "A=8 B=3 --because {}",
+            ] {
+                let source = near.replace("{}", &value);
+                let (head, body) = source.split_once('\n').unwrap_or((&source, ""));
+                let head: Vec<_> = head.split(' ').map(str::to_owned).collect();
+                let field = if body.contains(&value) {
+                    Field::Answer
+                } else {
+                    Field::AnswerHead
+                };
+                let cli = Call::Say {
+                    code: own.clone(),
+                    answer: Answer::Cli {
+                        head,
+                        body: body.to_owned(),
+                    },
+                    door: Door::Cli,
+                };
+                for (request, field) in [
+                    (say(id, own.clone(), &source), Field::Answer),
+                    (target(id, cli), field),
+                ] {
+                    let Err(error) = submit(&mut session, request) else {
+                        panic!("{near} is not refused")
+                    };
+                    let expected = if is_code {
+                        Error::ActCode(field)
+                    } else {
+                        Error::Word(field)
+                    };
+                    assert_eq!(error, expected, "{near}");
+                    assert!(!error.to_string().contains(&value), "{near}");
+                }
+            }
+        }
+    }
+    assert_eq!(log_rows(&home), before);
+    // Without the value, the same form is saved.
+    let reply = submit(&mut session, say(id, own, "fact The road is dry."));
+    assert!(matches!(act(reply), Reply::Saved(_)));
+}
+
+#[test]
 fn words_in_text_are_refused_before_other_checks_and_not_echoed() {
     let (_root, home) = home();
     let mut session = session(home, clock().0);
