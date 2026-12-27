@@ -491,7 +491,7 @@ pub enum Rest {
 
 /// The one word of an answer that is a pass. Small models write it in these forms too.
 pub fn is_pass(word: &str) -> bool {
-    ["pass", "pass.", "**pass**", "**pass.**", "**pass**."]
+    ["pass", "pass.", "**pass**"]
         .iter()
         .any(|form| word.eq_ignore_ascii_case(form))
 }

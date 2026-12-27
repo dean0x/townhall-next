@@ -499,14 +499,7 @@ fn a_list_of_scores_with_a_small_fault_is_the_vote_that_it_says() {
 
 #[test]
 fn a_pass_alone_has_a_few_forms_and_each_other_one_is_refused() {
-    for word in [
-        "pass",
-        "Pass.",
-        "PASS",
-        "**pass**",
-        "**Pass.**",
-        "**pass**.",
-    ] {
+    for word in ["pass", "Pass.", "PASS", "**pass**"] {
         for mut play in [Play::open(3, false, 1), at_vote(), at_objections()] {
             let pass = [("pass".to_owned(), Act::Pass, String::new())];
             let relay = format!("{word}\n");
@@ -523,6 +516,8 @@ fn a_pass_alone_has_a_few_forms_and_each_other_one_is_refused() {
         "Pass?",
         "\"pass\"",
         "*pass*",
+        "**Pass.**",
+        "**pass**.",
         "pass...",
         "pass!",
         "Pass. North is level.",
