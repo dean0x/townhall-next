@@ -575,7 +575,7 @@ fn show(play: &Rehearsal<'_>, texts: &[String]) -> Run<()> {
     show_totals(play, texts, &models);
     let result = play.stage.view(&["result", id]);
     println!("{}", hide(result.lines().next().unwrap_or_default(), id));
-    check(play, &all)
+    check(play, &all, &result)
 }
 
 /// The tokens and the price of each model.
@@ -639,11 +639,11 @@ fn show_totals(play: &Rehearsal<'_>, texts: &[String], models: &Models) {
 }
 
 /// Fail if the output of a runner or a view has a text that it must not have.
-fn check(play: &Rehearsal<'_>, all: &str) -> Run<()> {
+fn check(play: &Rehearsal<'_>, all: &str, result: &str) -> Run<()> {
     let id = &play.talk.id;
     let log = Log::read(&play.stage.keep_log(play.permit, "log"), id);
     println!("Saved kinds: {:?}.", log.kinds());
-    if log.shown_in(all).is_some() || all.contains(&format!("{id}-")) {
+    if log.shown_in(all, result).is_some() || all.contains(&format!("{id}-")) {
         return Err("Safety: the output of a runner has a word or a text of the talk.".into());
     }
     if log.shows_ballot(&play.course.views) {

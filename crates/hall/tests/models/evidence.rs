@@ -324,10 +324,14 @@ impl Log {
         None
     }
 
-    /// Find an entry whose text stands in this output. The output has no reason to show one.
-    pub fn shown_in(&self, text: &str) -> Option<u64> {
+    /// Only the exact result at the end of the output can have texts of the talk.
+    pub fn shown_in(&self, text: &str, result: &str) -> Option<u64> {
+        let progress = text
+            .strip_suffix(result)
+            .filter(|before| before.is_empty() || before.ends_with('\n'))
+            .unwrap_or(text);
         self.says()
-            .find(|row| row.is_in(text, |_| false))
+            .find(|row| row.is_in(progress, |_| false))
             .map(|row| row.n)
     }
 

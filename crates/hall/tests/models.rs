@@ -701,8 +701,13 @@ fn an_entry_that_an_agent_saw_too_early_is_a_leak() {
 fn a_text_of_the_talk_in_a_wrong_place_is_found() {
     let log = talk();
     let clean = "s1 claude opus: Saved as e2. 14 s, 120 tokens, $0.2500.";
-    assert_eq!(log.shown_in(clean), None);
-    assert_eq!(log.shown_in("It says: The club has forty cups."), Some(2));
+    let result = "Result\ne2 s1 | The club has forty cups.\nRun hall result t1 --details.\n";
+    let early = "It says: The club has forty cups.";
+    assert_eq!(log.shown_in(clean, result), None);
+    assert_eq!(log.shown_in(early, result), Some(2));
+    assert_eq!(log.shown_in(&format!("{clean}\n{result}"), result), None);
+    assert_eq!(log.shown_in(&format!("{early}\n{result}"), result), Some(2));
+    assert_eq!(log.shown_in(&format!("{result}{clean}"), result), Some(2));
     assert!(!log.shows_ballot("e2 s1 | The club has forty cups."));
     assert!(log.shows_ballot("Reason: Tea is easy to make for forty."));
 }

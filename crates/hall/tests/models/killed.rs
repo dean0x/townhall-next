@@ -128,7 +128,8 @@ pub fn run(permit: &mut Permit) -> Run<()> {
     let models = show_events(&texts, &play.talk.id);
     show_totals(&play, &texts, &models);
     show_memory(&dir, &killed);
-    result.and(check(&play, &texts.concat()))
+    // Only one seat works, so neither runner can reach a result.
+    result.and(check(&play, &texts.concat(), ""))
 }
 
 fn show_memory(dir: &Path, killed: &HashSet<Pid>) {
