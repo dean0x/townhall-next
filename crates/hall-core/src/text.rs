@@ -212,6 +212,9 @@ pub fn print(entry: EntryNo, author: Author, text: &str) -> String {
     printed
 }
 
+/// The largest number of lines of one text.
+pub(crate) const MOST_LINES: usize = 8;
+
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub struct Text<'a>(&'a str);
 
@@ -233,7 +236,7 @@ impl<'a> Text<'a> {
         if text.trim().is_empty() {
             return Err(Fault::NoText.into());
         }
-        if text.split('\n').take(9).count() > 8 {
+        if text.split('\n').take(MOST_LINES + 1).count() > MOST_LINES {
             return Err(AnswerError::TooManyLines);
         }
         Ok(Self(text))

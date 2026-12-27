@@ -9,7 +9,8 @@ use serde::Serialize;
 use crate::count::Tally;
 use crate::engine::{Card, NoAnswer, Refusal, Reply};
 use crate::entry::{Action, Arrival, Author, EntryNo, Place, SeatId, TrackId};
-use crate::format::{Form, Say, Scope, Step, StepKind};
+use crate::format::{Form, ResultList, Role, Say, Scope, Step, StepKind, Use};
+use crate::pick::ALL_FACTS_UP_TO;
 use crate::talk::{Debt, Order, Outcome, Payload, SLOT, Saved, Shown, Start, Talk};
 use crate::text::{AnswerError, OptionId};
 
@@ -127,8 +128,8 @@ pub struct OptionText {
 #[derive(Serialize)]
 pub struct ObjectionText {
     pub entry: EntryNo,
-    /// The option that the objection is against.
-    pub option: OptionId,
+    /// The option that the objection is against, if it has one.
+    pub option: Option<OptionId>,
     pub text: String,
 }
 
@@ -375,7 +376,10 @@ mod seal {
                 Action::Rule(_) => "ruling",
                 Action::Stop(_) => "stop",
                 Action::Silent(_) => "silent",
-                _ => "option",
+                Action::Record { kind } => kind,
+                Action::Join(_) => "join",
+                Action::Shown(_) => "shown",
+                Action::Close => "close",
             }
         }
     }
@@ -553,9 +557,10 @@ impl<'a> View<'a> {
         } else {
             if let Some(result) = self.saved_result() {
                 let [first, last] = self.counts(result);
-                print_votes(&mut text, [first, last])?;
-                if let (Some(first), Some(last)) = (first, last) {
-                    self.print_changes(&mut text, first, last)?;
+                let item = self.talk.format().item();
+                print_votes(&mut text, item, [first, last])?;
+                if let (Some(item), Some(first), Some(last)) = (item, first, last) {
+                    self.print_changes(&mut text, item, first, last)?;
                 }
             }
             for entry in self
@@ -577,6 +582,7 @@ impl<'a> View<'a> {
     fn print_changes(
         &self,
         text: &mut String,
+        item: &str,
         first: &Tally,
         last: &Tally,
     ) -> Result<(), ViewError> {
@@ -589,7 +595,7 @@ impl<'a> View<'a> {
                 if before != after {
                     writeln!(
                         text,
-                        "{seat} changed top options: {} ({}) to {} ({}).",
+                        "{seat} changed top {item}s: {} ({}) to {} ({}).",
                         list(before, ", "),
                         old.id(),
                         list(after, ", "),
@@ -600,7 +606,7 @@ impl<'a> View<'a> {
             }
         }
         if !changed {
-            writeln!(text, "No seat changed its top options.")?;
+            writeln!(text, "No seat changed its top {item}s.")?;
         }
         Ok(())
     }
@@ -685,12 +691,51 @@ impl Block {
     }
 }
 
-fn option_label(plan: &Start, id: EntryNo) -> Result<OptionId, ViewError> {
+fn label(plan: &Start, id: EntryNo) -> Option<OptionId> {
     plan.options
         .iter()
         .find(|line| line.entry == id)
         .map(|line| line.label)
-        .ok_or(ViewError::Row)
+}
+
+/// The name of a text on a card: its letter, or its number if it has no letter.
+fn name_of(plan: &Start, id: EntryNo) -> String {
+    label(plan, id).map_or_else(|| id.to_string(), |label| label.to_string())
+}
+
+/// The title of a text, with its number and its target.
+fn numbered(plan: &Start, entry: Visible<'_>) -> String {
+    let to = entry
+        .target()
+        .map(|id| format!(" to {}", name_of(plan, id)))
+        .unwrap_or_default();
+    format!("{} {}{to}", entry.kind().to_uppercase(), entry.id())
+}
+
+/// The title of a text, with its letter if it has one.
+fn title(plan: &Start, entry: Visible<'_>) -> String {
+    label(plan, entry.id()).map_or_else(
+        || numbered(plan, entry),
+        |label| format!("{} {label}", entry.kind().to_uppercase()),
+    )
+}
+
+/// A kind at the start of a line.
+fn capital(kind: &str) -> String {
+    let mut chars = kind.chars();
+    chars
+        .next()
+        .map(|first| first.to_uppercase().chain(chars).collect())
+        .unwrap_or_default()
+}
+
+/// Print a title only if a text stands below it.
+fn section(blocks: &mut Vec<Block>, title: String, texts: Vec<Block>) {
+    if !texts.is_empty() {
+        blocks.push(Block::text(title));
+        blocks.extend(texts);
+        blocks.push(Block::text("\n"));
+    }
 }
 
 fn cited(entry: Visible<'_>) -> String {
@@ -804,21 +849,18 @@ impl View<'_> {
     fn material(&self, card: &Card<'_>, def: &Step) -> Result<Vec<Block>, ViewError> {
         let mut blocks = Vec::new();
         for kind in def.show.iter().flatten() {
-            match kind.as_str() {
-                "objection" => self.discussion(&mut blocks, card, def)?,
-                "option" => {
-                    for option in &card.plan.options {
-                        if let Some(entry) = self.entry(option.entry) {
-                            blocks
-                                .push(Block::entry(&format!("OPTION {}\n", option.label), entry)?);
-                        }
-                    }
-                    if !card.plan.options.is_empty() {
-                        blocks.push(Block::text("\n"));
-                    }
+            match self.talk.format().use_of(kind) {
+                Some(Use::Item) => {
+                    let ids = card.plan.options.iter().map(|line| line.entry);
+                    self.texts(&mut blocks, card, def, kind, ids)?;
                 }
-                "fact" => self.facts(&mut blocks, card)?,
-                _ => {}
+                Some(Use::Against) => {
+                    let ids = card.plan.discussion.iter().copied();
+                    self.texts(&mut blocks, card, def, kind, ids)?;
+                }
+                Some(Use::Material) => self.facts(&mut blocks, card, kind)?,
+                // An answer stands below its target.
+                Some(Use::Answer) | None => (),
             }
         }
         if usize::from(card.place.step) == self.talk.format().result().counted + 1 {
@@ -836,96 +878,92 @@ impl View<'_> {
         Ok(blocks)
     }
 
-    fn discussion(
+    /// The texts that this round gives to this seat, and the reason.
+    fn own_debts<'c>(
+        &'c self,
+        card: &'c Card<'_>,
+    ) -> impl Iterator<Item = (&'c Debt, Visible<'c>)> {
+        card.debts
+            .iter()
+            .filter_map(|&debt| Some((debt, self.entry(debt.objection)?)))
+    }
+
+    /// Why this seat answers a text. A single author answers each text, so it needs no reason.
+    fn reason(&self, card: &Card<'_>, def: &Step, debt: &Debt, entry: Visible<'_>) -> String {
+        let Some(target) = entry.target() else {
+            return String::new();
+        };
+        let name = name_of(card.plan, target);
+        if debt.lot.is_empty() {
+            return self
+                .entry(target)
+                .map(|target| format!(". You wrote {} {name}.", target.kind()))
+                .unwrap_or_default();
+        }
+        if self.talk.format().role(def).is_some_and(Role::is_single) {
+            return String::new();
+        }
+        format!(". The author of {name} is not in this group. You got it by lot.")
+    }
+
+    /// The items, or the texts against something. In the round of the answers, the ones that this
+    /// seat owes an answer come first. Else each one has its answers below it.
+    fn texts(
         &self,
         blocks: &mut Vec<Block>,
         card: &Card<'_>,
         def: &Step,
+        kind: &str,
+        ids: impl Iterator<Item = EntryNo>,
     ) -> Result<(), ViewError> {
-        let entries: Vec<_> = card
-            .plan
-            .discussion
-            .iter()
-            .filter_map(|&id| self.entry(id))
-            .collect();
-        let objections = || {
-            entries
-                .iter()
-                .copied()
-                .filter(|entry| entry.kind() == "objection")
-        };
-        let answers = |id| {
-            entries
-                .iter()
-                .copied()
-                .filter(move |entry| entry.kind() == "answer" && entry.target() == Some(id))
-        };
-        let title = |entry: Visible<'_>| -> Result<(String, OptionId), ViewError> {
-            let option = option_label(card.plan, entry.target().ok_or(ViewError::Row)?)?;
-            Ok((
-                format!("OBJECTION {} to {option}{}", entry.id(), cited(entry)),
-                option,
-            ))
-        };
-        let before = blocks.len();
-        if def.kind == StepKind::Discuss && card.place.lap > 1 {
-            if !card.debts.is_empty() {
-                let n = card.debts.len();
-                let plural = if n == 1 { "ANSWER" } else { "ANSWERS" };
-                blocks.push(Block::text(format!("YOU OWE {n} {plural}\n")));
-                for debt in &card.debts {
-                    if let Some(entry) = self.entry(debt.objection) {
-                        let (head, option) = title(entry)?;
-                        let label = if debt.lot.is_empty() {
-                            format!("You wrote option {option}.")
-                        } else {
-                            format!(
-                                "The author of {option} is not in this group. You got it by lot."
-                            )
-                        };
-                        blocks.push(Block::entry(&format!("{head}. {label}\n"), entry)?);
-                    }
-                }
-                blocks.push(Block::text("\n"));
-            }
-            let other: Vec<_> = card
-                .plan
+        let plan = card.plan;
+        let answer = def
+            .rules(card.place.lap)
+            .find(|rule| rule.answers() == Some(kind));
+        if let Some(rule) = answer {
+            let own = self
+                .own_debts(card)
+                .map(|(debt, entry)| {
+                    let reason = self.reason(card, def, debt, entry);
+                    let title = format!("{}{}{reason}\n", numbered(plan, entry), cited(entry));
+                    Block::entry(&title, entry)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let plural = if own.len() == 1 { "" } else { "S" };
+            let owed = format!(
+                "YOU OWE {} {}{plural}\n",
+                own.len(),
+                rule.kind.to_uppercase()
+            );
+            section(blocks, owed, own);
+            let other = plan
                 .debts
                 .iter()
                 .filter(|debt| !card.debts.contains(debt))
-                .collect();
-            if !other.is_empty() {
-                blocks.push(Block::text("OTHER OBJECTIONS\n"));
-                for &Debt {
-                    objection, seat, ..
-                } in other
-                {
-                    if let Some(entry) = self.entry(objection) {
-                        blocks.push(Block::entry(
-                            &format!("{}, for {seat}\n", title(entry)?.0),
-                            entry,
-                        )?);
-                    }
-                }
-                blocks.push(Block::text("\n"));
-            }
-            return Ok(());
+                .filter_map(|debt| Some((debt.seat, self.entry(debt.objection)?)))
+                .map(|(seat, entry)| {
+                    let title = format!("{}{}, for {seat}\n", numbered(plan, entry), cited(entry));
+                    Block::entry(&title, entry)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            section(blocks, format!("OTHER {}S\n", kind.to_uppercase()), other);
         }
-        for entry in objections() {
-            let (head, _) = title(entry)?;
-            let replies: Vec<_> = answers(entry.id()).collect();
-            let tail = if replies.is_empty() {
+        let is_debt = |id| answer.is_some() && plan.debts.iter().any(|debt| debt.objection == id);
+        let before = blocks.len();
+        for entry in ids
+            .filter(|&id| !is_debt(id))
+            .filter_map(|id| self.entry(id))
+            .filter(|entry| entry.kind() == kind)
+        {
+            let replies = self.replies(plan, def, entry)?;
+            let tail = if replies.is_empty() && self.shows_answers(def, kind) {
                 ", no answer"
             } else {
                 ""
             };
-            blocks.push(Block::entry(&format!("{head}{tail}\n"), entry)?);
-            for reply in replies {
-                blocks.push(Block::entry(
-                    &format!("ANSWER {} to {}{}\n", reply.id(), entry.id(), cited(reply)),
-                    reply,
-                )?);
-            }
+            let title = format!("{}{}{tail}\n", title(plan, entry), cited(entry));
+            blocks.push(Block::entry(&title, entry)?);
+            blocks.extend(replies);
         }
         if blocks.len() > before {
             blocks.push(Block::text("\n"));
@@ -933,10 +971,40 @@ impl View<'_> {
         Ok(())
     }
 
-    fn facts(&self, blocks: &mut Vec<Block>, card: &Card<'_>) -> Result<(), ViewError> {
+    /// Whether a step shows the answers to a kind.
+    fn shows_answers(&self, def: &Step, kind: &str) -> bool {
+        let is_shown = |rule: &Say| def.show.iter().flatten().any(|shown| *shown == rule.kind);
+        self.talk
+            .format()
+            .steps()
+            .iter()
+            .flat_map(|step| &step.say)
+            .any(|rule| rule.answers() == Some(kind) && is_shown(rule))
+    }
+
+    fn replies(&self, plan: &Start, def: &Step, to: Visible<'_>) -> Result<Vec<Block>, ViewError> {
+        if !self.shows_answers(def, to.kind()) {
+            return Ok(Vec::new());
+        }
+        plan.discussion
+            .iter()
+            .filter_map(|&id| self.entry(id))
+            .filter(|entry| {
+                entry.target() == Some(to.id())
+                    && self.talk.format().use_of(entry.kind()) == Some(Use::Answer)
+            })
+            .map(|entry| {
+                let title = format!("{}{}\n", numbered(plan, entry), cited(entry));
+                Block::entry(&title, entry)
+            })
+            .collect()
+    }
+
+    /// The material that the deal gives to this seat.
+    fn facts(&self, blocks: &mut Vec<Block>, card: &Card<'_>, kind: &str) -> Result<(), ViewError> {
         let roster = self.talk.roster().ok_or(ViewError::Row)?;
         let exclude_author = match self.viewer {
-            Viewer::Seat(seat) if roster.seats.len() > 12 => Some(seat),
+            Viewer::Seat(seat) if roster.seats.len() > ALL_FACTS_UP_TO => Some(seat),
             _ => None,
         };
         let priority: BTreeSet<_> = card
@@ -957,8 +1025,9 @@ impl View<'_> {
             .flat_map(|close| &close.joined)
             .collect();
         let mut shown = BTreeSet::new();
-        for (first, title) in [(true, "FACTS, read first\n"), (false, "FACTS\n")] {
-            let mut title = title;
+        let name = kind.to_uppercase();
+        for (first, tail) in [(true, ", read first"), (false, "")] {
+            let mut heading = format!("{name}S{tail}\n");
             for &id in card
                 .facts
                 .iter()
@@ -967,22 +1036,25 @@ impl View<'_> {
                 if shown.contains(&id) {
                     continue;
                 }
-                let Some(entry) = self.entry(id) else {
+                let Some(entry) = self.entry(id).filter(|entry| entry.kind() == kind) else {
                     continue;
                 };
-                let mut block = Block::entry(title, entry)?;
+                if entry.target().is_some() {
+                    writeln!(heading, "{}", numbered(card.plan, entry))?;
+                }
+                let mut block = Block::entry(&heading, entry)?;
                 if let Some(group) = groups.iter().find(|group| group.contains(&id)) {
                     block.ids.extend(group.iter().copied().filter(|&other| {
                         other != id
                             && self.entry(other).is_some_and(|entry| {
-                                entry.kind() == "fact"
+                                entry.kind() == kind
                                     && exclude_author.is_none_or(|seat| entry.seat() != Some(seat))
                             })
                     }));
                     if block.ids.len() > 1 {
                         writeln!(
                             block.text,
-                            "{} equal facts: {}.",
+                            "{} equal {kind}s: {}.",
                             block.ids.len(),
                             list(&block.ids, ", ")
                         )?;
@@ -990,7 +1062,7 @@ impl View<'_> {
                 }
                 shown.extend(block.ids.iter().copied());
                 blocks.push(block);
-                title = "";
+                heading.clear();
             }
         }
         if !shown.is_empty() {
@@ -1022,6 +1094,19 @@ struct Example {
 }
 
 impl View<'_> {
+    /// A text on the card that an answer can name, and that this seat did not write.
+    fn target(&self, facts: &[EntryNo], kind: &str) -> Option<EntryNo> {
+        facts.iter().copied().find(|&id| {
+            self.entry(id).is_some_and(|entry| {
+                entry.kind() == kind && entry.seat().map(Viewer::Seat) != Some(self.viewer)
+            })
+        })
+    }
+
+    fn is_item(&self, kind: &str) -> bool {
+        self.talk.format().use_of(kind) == Some(Use::Item)
+    }
+
     /// An agent can copy this line, so it has no real number for a score.
     fn example(&self) -> Option<Example> {
         let Viewer::Seat(seat) = self.viewer else {
@@ -1037,11 +1122,17 @@ impl View<'_> {
             Form::Score { range, .. } => (format!("{kind} {}", numbers(plan)), Some(*range)),
             Form::Text { to, .. } => {
                 let line = match to.as_deref() {
-                    Some("objection") => {
+                    Some(_) if rule.answers().is_some() => {
                         let debt = plan.debts.iter().find(|debt| debt.seat == seat)?;
                         format!("{kind} --to {}", debt.objection)
                     }
-                    Some(_) => format!("{kind} --to {}", plan.options.first()?.label),
+                    Some(to) if self.is_item(to) => {
+                        format!("{kind} --to {}", plan.options.first()?.label)
+                    }
+                    Some(to) => {
+                        let facts = plan.facts.by_seat.get(&seat)?;
+                        format!("{kind} --to {}", self.target(facts, to)?)
+                    }
                     None => kind.clone(),
                 };
                 (line, None)
@@ -1098,6 +1189,14 @@ struct Template {
     hint: String,
 }
 
+fn article(kind: &str) -> &'static str {
+    if kind.starts_with(['a', 'e', 'i', 'o', 'u']) {
+        "an"
+    } else {
+        "a"
+    }
+}
+
 fn template(view: &View<'_>, card: &Card<'_>, def: &Step) -> Result<Template, ViewError> {
     let rule = say_rule(def, card.place.lap).ok_or(ViewError::Row)?;
     let cite = if rule.because.is_some() {
@@ -1105,19 +1204,29 @@ fn template(view: &View<'_>, card: &Card<'_>, def: &Step) -> Result<Template, Vi
     } else {
         ""
     };
-    let example = card
-        .facts
-        .iter()
-        .find(|&&id| view.entry(id).is_some_and(|entry| entry.kind() == "fact"))
-        .map(|id| format!(", for example {id}"))
-        .unwrap_or_default();
-    let hint = match rule.because.as_ref().map(|b| b.max) {
-        Some(1) => format!("ID is one fact{example}. If no fact fits, leave out --because.\n"),
-        Some(max) => format!(
-            "ID is a fact that moved you{example}. You can name up to {max}, with a comma between them.\nIf no fact moved you, leave out --because.\n"
-        ),
-        None => String::new(),
+    let example = |id: Option<EntryNo>| {
+        id.map(|id| format!(", for example {id}"))
+            .unwrap_or_default()
     };
+    let mut hint = String::new();
+    if let Some(because) = &rule.because {
+        let kind = &because.kind;
+        let is_named = |id: &EntryNo| view.entry(*id).is_some_and(|entry| entry.kind() == kind);
+        let example = example(card.facts.iter().copied().find(is_named));
+        if because.max == 1 {
+            writeln!(
+                hint,
+                "ID is one {kind}{example}. If no {kind} fits, leave out --because."
+            )?;
+        } else {
+            writeln!(
+                hint,
+                "ID is {} {kind} that moved you{example}. You can name up to {}, with a comma between them.\nIf no {kind} moved you, leave out --because.",
+                article(kind),
+                because.max
+            )?;
+        }
+    }
     let (head, body) = match &rule.form {
         Form::Score { reason, .. } => (
             format!("{} {}{cite}", rule.kind, numbers(card.plan)),
@@ -1125,13 +1234,21 @@ fn template(view: &View<'_>, card: &Card<'_>, def: &Step) -> Result<Template, Vi
         ),
         Form::Text { chars, to, .. } => {
             let placeholder = format!("your text, at most {chars} characters\n");
-            if to.as_deref() == Some("objection") {
-                let parts = card.debts.iter().map(|debt| {
+            if rule.answers().is_some() {
+                let parts = view.own_debts(card).map(|(debt, _)| {
                     format!("{} --to {}{cite}\n{placeholder}", rule.kind, debt.objection)
                 });
                 (rule.kind.clone(), list(parts, "---\n"))
             } else {
-                let target = if to.is_some() { " --to OPTION" } else { "" };
+                let target = match to.as_deref() {
+                    Some(to) if view.is_item(to) => format!(" --to {}", to.to_uppercase()),
+                    Some(to) => {
+                        let example = example(view.target(card.facts, to));
+                        hint.insert_str(0, &format!("The ID after --to is one {to}{example}.\n"));
+                        " --to ID".into()
+                    }
+                    None => String::new(),
+                };
                 (format!("{}{target}{cite}", rule.kind), placeholder)
             }
         }
@@ -1649,7 +1766,7 @@ impl View<'_> {
             .map(|entry| {
                 Ok(ObjectionText {
                     entry: entry.id(),
-                    option: option_label(plan, entry.target().ok_or(ViewError::Row)?)?,
+                    option: entry.target().and_then(|id| label(plan, id)),
                     text: entry.printed().ok_or(ViewError::Row)?,
                 })
             })
@@ -1659,9 +1776,17 @@ impl View<'_> {
     /// What the group agrees on and what is open, in words. Each line comes from saved entries.
     fn summary(&self, last: Option<&Tally>, data: &ResultData) -> Result<String, ViewError> {
         let mut text = String::from("\nSUMMARY\n");
-        if let Some(last) = last {
+        let format = self.talk.format();
+        let lists = |list| format.result().lists.contains(&list);
+        if let Some(item) = format.item()
+            && data.outcome == Some(Outcome::Answered)
+            && data.options.is_empty()
+        {
+            writeln!(text, "0 {item}s.")?;
+        }
+        if let (Some(last), Some(item)) = (last, format.item()) {
             if last.top.is_empty() {
-                writeln!(text, "The last vote has no option at the top.")?;
+                writeln!(text, "The last vote has no {item} at the top.")?;
             } else {
                 write!(text, "Top of the last vote: {}.", list(&last.top, ", "))?;
                 if let Some(best) = winner(&last.top) {
@@ -1670,81 +1795,106 @@ impl View<'_> {
                         .values()
                         .filter(|vote| vote.top().is_some_and(|top| top.contains(&best)))
                         .count();
-                    writeln!(
+                    write!(
                         text,
-                        " {agree} of {} ballots give no option more points than {best}.",
+                        " {agree} of {} ballots give no {item} more points than {best}.",
                         votes.len()
                     )?;
-                    if let Some(against) = &last.against {
-                        let group = against.ballots.len();
-                        write!(text, "View against: {group} prefer {}.", against.option)?;
-                        match votes.len().saturating_sub(agree + group) {
-                            0 => (),
-                            1 => write!(
-                                text,
-                                " 1 more ballot gives another option more points than {best}."
-                            )?,
-                            n => write!(
-                                text,
-                                " {n} more ballots give other options more points than {best}."
-                            )?,
+                    match &last.against {
+                        _ if !lists(ResultList::Against) => (),
+                        None => write!(text, "\nNo last ballot prefers another {item}.")?,
+                        Some(against) => {
+                            let group = against.ballots.len();
+                            write!(text, "\nView against: {group} prefer {}.", against.option)?;
+                            match votes.len().saturating_sub(agree + group) {
+                                0 => (),
+                                1 => write!(
+                                    text,
+                                    " 1 more ballot gives another {item} more points than {best}."
+                                )?,
+                                n => write!(
+                                    text,
+                                    " {n} more ballots give other {item}s more points than {best}."
+                                )?,
+                            }
                         }
-                    } else {
-                        text.push_str("No last ballot prefers another option.");
                     }
                 }
                 text.push('\n');
             }
         }
         text.push_str(&no_answer_lines(&data.no_answer));
-        let open = if data.open_objections.is_empty() {
-            "none".into()
-        } else {
-            list(&data.open_objections, ", ")
-        };
-        writeln!(
-            text,
-            "Open objections: {open}.\nFacts the hall showed to no member of the group: {}.",
-            data.facts_not_shown
-        )?;
+        if let Some(kind) = format.answered().next()
+            && lists(ResultList::OpenObjections)
+        {
+            let open = if data.open_objections.is_empty() {
+                "none".into()
+            } else {
+                list(&data.open_objections, ", ")
+            };
+            writeln!(text, "Open {kind}s: {open}.")?;
+        }
+        if let Some(kind) = format.kinds(Use::Material).next()
+            && lists(ResultList::FactsNotShown)
+        {
+            writeln!(
+                text,
+                "{}s the hall showed to no member of the group: {}.",
+                capital(kind),
+                data.facts_not_shown
+            )?;
+        }
         Ok(text)
     }
 
     /// The texts of others that explain the count.
     fn result_texts(&self, last: Option<&Tally>, data: &ResultData) -> Result<String, ViewError> {
         let mut text = String::new();
-        if !data.options.is_empty() {
+        let format = self.talk.format();
+        if let Some(item) = format.item()
+            && !data.options.is_empty()
+        {
+            let item = item.to_uppercase();
             let best = best_first(newest([data.first.as_ref(), data.last.as_ref()]));
-            writeln!(text, "\nOPTIONS{best}")?;
+            writeln!(text, "\n{item}S{best}")?;
             for line in &data.options {
-                writeln!(text, "OPTION {}\n{}", line.option, line.text)?;
+                writeln!(text, "{item} {}\n{}", line.option, line.text)?;
             }
         }
-        if let Some(against) = last.and_then(|last| last.against.as_ref()) {
-            let why = match (against.fact, &data.against_text) {
-                (Some(_), Some(body)) => {
-                    format!("The ballots that prefer it name this fact most often:\n{body}")
+        if format.result().lists.contains(&ResultList::Against)
+            && let Some(against) = last.and_then(|last| last.against.as_ref())
+        {
+            let named = format
+                .counted_rule()
+                .and_then(|rule| rule.because.as_ref())
+                .map(|because| &because.kind);
+            let why = match (against.fact.zip(named), &data.against_text) {
+                (Some((_, kind)), Some(body)) => {
+                    format!("The ballots that prefer it name this {kind} most often:\n{body}")
                 }
-                (Some(fact), None) => {
-                    format!("The ballots that prefer it name {fact} most often.")
+                (Some((id, _)), None) => {
+                    format!("The ballots that prefer it name {id} most often.")
                 }
                 (None, Some(body)) => {
                     format!("One ballot that prefers it gives this reason:\n{body}")
                 }
                 (None, None) => {
-                    "The ballots that prefer it name no fact and give no reason.".into()
+                    let no_name =
+                        named.map_or_else(String::new, |kind| format!("name no {kind} and "));
+                    format!("The ballots that prefer it {no_name}give no reason.")
                 }
             };
             writeln!(text, "\nVIEW AGAINST, for {}\n{why}", against.option)?;
         }
-        if !data.open_objection_texts.is_empty() {
-            text.push_str("\nOPEN OBJECTIONS, no answer\n");
+        if let Some(kind) = format.answered().next()
+            && format.result().lists.contains(&ResultList::OpenObjections)
+            && !data.open_objection_texts.is_empty()
+        {
+            let (_, plan) = self.talk.current(self.track).ok_or(ViewError::Row)?;
+            writeln!(text, "\nOPEN {}S, no answer", kind.to_uppercase())?;
             for line in &data.open_objection_texts {
-                writeln!(
-                    text,
-                    "OBJECTION {} to {}\n{}",
-                    line.entry, line.option, line.text
-                )?;
+                let entry = self.entry(line.entry).ok_or(ViewError::Row)?;
+                writeln!(text, "{}\n{}", title(plan, entry), line.text)?;
             }
         }
         if !text.is_empty() {
@@ -1837,7 +1987,7 @@ impl View<'_> {
         text.push_str(&self.summary(last, &data)?);
         if first.is_some() || last.is_some() {
             text.push('\n');
-            print_votes(&mut text, [first, last])?;
+            print_votes(&mut text, self.talk.format().item(), [first, last])?;
         }
         if first.is_none() && saved.first.is_some() {
             writeln!(text, "The first vote does not count.")?;
@@ -1924,22 +2074,34 @@ fn ranked(tally: &Tally) -> Vec<OptionId> {
     points.into_iter().map(|points| points.option).collect()
 }
 
+const BALLOTS: &str = "Ballots";
+
 /// Print the votes that count as the columns of one table, and their top options below it.
-fn print_votes(text: &mut String, [first, last]: [Option<&Tally>; 2]) -> fmt::Result {
+fn print_votes(
+    text: &mut String,
+    item: Option<&str>,
+    [first, last]: [Option<&Tally>; 2],
+) -> fmt::Result {
     let votes: Vec<_> = [("First vote", first), ("Last vote", last)]
         .into_iter()
         .filter_map(|(title, tally)| Some((title, tally?)))
         .collect();
     let newest = newest([first, last]);
-    let Some(order) = newest.or(last).or(first) else {
+    let (Some(item), Some(order)) = (item, newest.or(last).or(first)) else {
         return Ok(());
     };
-    write!(text, "VOTES, average points{}\nOption ", best_first(newest))?;
+    let width = item.len().max(BALLOTS.len());
+    write!(
+        text,
+        "VOTES, average points{}\n{:<width$}",
+        best_first(newest),
+        capital(item)
+    )?;
     for (title, _) in &votes {
         write!(text, "  {title:>10}")?;
     }
     for option in ranked(order) {
-        write!(text, "\n{:<7}", option.to_string())?;
+        write!(text, "\n{:<width$}", option.to_string())?;
         for (_, tally) in &votes {
             let n = tally.counted.len();
             let points = tally.points.iter().find(|points| points.option == option);
@@ -1949,7 +2111,7 @@ fn print_votes(text: &mut String, [first, last]: [Option<&Tally>; 2]) -> fmt::Re
             }
         }
     }
-    write!(text, "\nBallots")?;
+    write!(text, "\n{BALLOTS:<width$}")?;
     for (_, tally) in &votes {
         write!(text, "  {:>10}", tally.counted.len())?;
     }
@@ -1960,7 +2122,7 @@ fn print_votes(text: &mut String, [first, last]: [Option<&Tally>; 2]) -> fmt::Re
         } else {
             list(&tally.top, ", ")
         };
-        writeln!(text, "{title}, top options: {top}.")?;
+        writeln!(text, "{title}, top {item}s: {top}.")?;
     }
     Ok(())
 }

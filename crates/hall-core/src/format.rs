@@ -112,6 +112,19 @@ impl Format {
             .map(|(kind, _)| kind.as_str())
     }
 
+    /// The kinds that need an answer.
+    pub(crate) fn answered(&self) -> impl Iterator<Item = &str> {
+        self.steps
+            .iter()
+            .flat_map(|step| &step.say)
+            .filter_map(Say::answers)
+    }
+
+    /// The rule of the counted vote.
+    pub(crate) fn counted_rule(&self) -> Option<&Say> {
+        self.steps.get(self.result.counted)?.say.first()
+    }
+
     pub(crate) fn rounds(&self, step: &Step) -> u16 {
         if step.again.is_some() { self.laps } else { 1 }
     }

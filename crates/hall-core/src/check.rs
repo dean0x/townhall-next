@@ -9,14 +9,17 @@ use crate::format::{
 };
 use crate::pick::{ALL_FACTS_UP_TO, FACTS_PER_CARD};
 use crate::talk::MOST_WIDTH;
+use crate::text::MOST_LINES;
 
 pub(crate) const MOST_ITEMS: usize = 40;
 const MOST_OPTIONS: usize = 12;
 pub(crate) const OPTION_CHARS: usize = 400;
 const MOST_IN_DISCUSSION: u16 = 14;
-const CARD_CHARS: usize = 40_000;
-/// The title and the mark of one text.
+/// The largest card of `review`, with 78 texts of eight lines.
+const CARD_CHARS: usize = 46_000;
 const TITLE_CHARS: usize = 50;
+/// The mark at the start of each line of a text, for example `e1234 s13 | `.
+const MARK_CHARS: usize = 12;
 /// The question, the brief, the first vote of the seat and the answer form. Orders come on top.
 const FRAME_CHARS: usize = 3_000;
 
@@ -245,7 +248,7 @@ fn has_wrong_counted_vote(format: &Format) -> bool {
     let differs = result.first.is_some_and(|first| {
         let first = format.steps().get(first).and_then(|step| step.say.first());
         first
-            .zip(counted_rule(format))
+            .zip(format.counted_rule())
             .is_none_or(|(first, last)| !is_same_vote(first, last))
     });
     is_followed || differs
@@ -265,7 +268,7 @@ fn has_wrong_count(format: &Format) -> bool {
     !matches!(
         (
             format.result().count,
-            counted_rule(format).map(|say| &say.form)
+            format.counted_rule().map(|say| &say.form)
         ),
         (Count::Points | Count::Each, Some(Form::Score { .. }))
             | (Count::Median, Some(Form::Number { .. }))
@@ -353,11 +356,7 @@ fn has_large_discussion(format: &Format) -> bool {
 fn has_empty_list(format: &Format) -> bool {
     format.result().lists.iter().any(|list| match list {
         ResultList::Against => format.result().count != Count::Points,
-        ResultList::OpenObjections => !format
-            .steps()
-            .iter()
-            .flat_map(|step| &step.say)
-            .any(|say| say.answers().is_some()),
+        ResultList::OpenObjections => format.answered().next().is_none(),
         ResultList::FactsNotShown => format.kinds(Use::Material).next().is_none(),
     })
 }
@@ -405,10 +404,6 @@ fn named(say: &Say) -> impl Iterator<Item = &str> {
     };
     let because = say.because.as_ref().map(|because| because.kind.as_str());
     to.into_iter().chain(say.form.on()).chain(because)
-}
-
-fn counted_rule(format: &Format) -> Option<&Say> {
-    format.steps().get(format.result().counted)?.say.first()
 }
 
 fn all_seats(format: &Format) -> impl Iterator<Item = u16> {
@@ -521,6 +516,8 @@ fn card_chars(format: &Format, step: &Step, seats: u16) -> Option<usize> {
         .flatten()
         .try_fold(FRAME_CHARS, |sum, kind| {
             let (count, chars) = shown(format, kind, seats)?;
-            Some(sum.saturating_add(count.saturating_mul(chars + TITLE_CHARS)))
+            Some(sum.saturating_add(
+                count.saturating_mul(chars + TITLE_CHARS + MOST_LINES * MARK_CHARS),
+            ))
         })
 }

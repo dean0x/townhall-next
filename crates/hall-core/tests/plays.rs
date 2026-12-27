@@ -901,7 +901,7 @@ fn the_minority_keeps_its_fact_and_the_unanswered_objection() {
     // Five facts; the group saw one of them.
     assert_eq!(data.facts_not_shown, 4);
     let objection = &data.open_objection_texts[0];
-    assert_eq!(objection.option, OptionId::parse("A").unwrap());
+    assert_eq!(objection.option, OptionId::parse("A"));
     assert_eq!(objection.text, format!("{debt} s1 | The gate has no ramp."));
     for part in [
         "Top of the last vote: A. 3 of 5 ballots give no option more points than A.\nView against: 2 prefer B.\n".into(),

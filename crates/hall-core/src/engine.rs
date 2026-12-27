@@ -1790,23 +1790,18 @@ fn make_deal(
             })
         })
         .collect();
-    let named_set: BTreeSet<_> = if place.step == last {
-        discussion
-            .iter()
-            .filter_map(|&id| talk.entry(id))
-            .filter_map(|row| {
-                if let Payload::Say(Act::Text { because, .. }) = &row.row.data.value {
-                    Some(because.as_slice())
-                } else {
-                    None
-                }
-            })
-            .flatten()
-            .copied()
-            .collect()
-    } else {
-        BTreeSet::new()
-    };
+    // Each reader of an objection needs its target. The last vote also gets the named texts.
+    let named_set: BTreeSet<_> = discussion
+        .iter()
+        .filter_map(|&id| talk.entry(id))
+        .flat_map(|row| {
+            let because = match &row.row.data.value {
+                Payload::Say(Act::Text { because, .. }) if place.step == last => because.as_slice(),
+                _ => &[],
+            };
+            row_target(row).into_iter().chain(because.iter().copied())
+        })
+        .collect();
     let unlisted: Vec<_> = named_set
         .iter()
         .filter(|id| facts.iter().all(|f| f.id != **id))
@@ -2159,7 +2154,6 @@ fn row_target(row: &Saved) -> Option<EntryNo> {
 
 /// Each text that needed an answer and has none.
 fn open_objections(talk: &Talk, track: TrackId) -> Vec<EntryNo> {
-    let rules = || talk.format().steps().iter().flat_map(|step| &step.say);
     let answers = texts(talk, track, |kind| {
         talk.format().use_of(kind) == Some(Use::Answer)
     });
@@ -2168,7 +2162,7 @@ fn open_objections(talk: &Talk, track: TrackId) -> Vec<EntryNo> {
         .filter_map(|id| row_target(talk.entry(id)?))
         .collect();
     let needed = texts(talk, track, |kind| {
-        rules().any(|rule| rule.answers() == Some(kind))
+        talk.format().answered().any(|answered| answered == kind)
     });
     needed
         .into_iter()

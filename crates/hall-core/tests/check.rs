@@ -10,11 +10,12 @@ use invented::{LENGTH, ROUTES, SURVEY};
 use support::{Play, replay};
 
 const DECISION: &str = include_str!("../formats/decision.toml");
+const REVIEW: &str = include_str!("../formats/review.toml");
 
 /// Each file with its name, its seats and its number of steps.
 const FILES: [(&str, &str, (u16, u16), usize); 7] = [
     ("decision", DECISION, (3, 50), 6),
-    ("review", include_str!("../formats/review.toml"), (3, 14), 3),
+    ("review", REVIEW, (3, 14), 3),
     ("devil", include_str!("../formats/devil.toml"), (3, 14), 3),
     (
         "forecast",
@@ -323,6 +324,12 @@ close = {{ when = "all", need = 1, limit = "5m", short = "stop" }}
             Problem::CardTooLong,
             SURVEY,
             &[("max = 2, chars = 200", "max = 6, chars = 1100")],
+        ),
+        // Each of the eight lines of a text has its mark, and 78 texts are on the last card.
+        (
+            Problem::CardTooLong,
+            REVIEW,
+            &[("chars = 400", "chars = 415")],
         ),
         // The seal: no card and no answer names a vote.
         (
