@@ -125,6 +125,8 @@ pub struct Step {
     pub brief: Brief,
     pub say: Vec<Say>,
     pub show: Option<Vec<String>>,
+    /// Each seat gets one item of this kind, and the items come from `open`.
+    pub deal: Option<String>,
     pub close: Close,
     pub again: Option<String>,
 }
@@ -196,6 +198,19 @@ pub enum Form {
         on: String,
         reason: u16,
     },
+    Number {
+        reason: u16,
+    },
+}
+
+impl Form {
+    /// The kind that a vote is about.
+    pub fn on(&self) -> Option<&str> {
+        match self {
+            Self::Score { on, .. } | Self::Pick { on, .. } => Some(on),
+            Self::Text { .. } | Self::Number { .. } => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -243,13 +258,18 @@ pub enum Short {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ResultRule {
     pub count: Count,
-    pub shift: [usize; 2],
+    /// The vote before the discussion, if the format has two votes.
+    pub first: Option<usize>,
+    pub counted: usize,
     pub lists: Vec<ResultList>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Count {
     Points,
+    /// Each item counts for itself, so no item wins.
+    Each,
+    Median,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -381,9 +401,9 @@ fn parse_step(
     let fields = Fields::check(
         table(value, "step")?,
         &[
-            "name", "kind", "who", "brief", "say", "show", "same", "close", "again",
+            "name", "kind", "who", "brief", "say", "show", "deal", "same", "close", "again",
         ],
-        &["see", "deal", "per", "enough", "on_limit"],
+        &["see", "per", "enough", "on_limit"],
     )?;
     let step_name = fields.read("name", name)?;
     if prior.iter().any(|step| step.name == step_name) {
@@ -419,6 +439,9 @@ fn parse_step(
                 .collect()
         })?
         .or_else(|| base.and_then(|step| step.show.clone()));
+    let deal = fields
+        .optional("deal", name)?
+        .or_else(|| base.and_then(|step| step.deal.clone()));
     let close = fields.inherit("close", base.map(|step| &step.close), parse_close)?;
     let again = fields
         .optional("again", parse_again)?
@@ -437,6 +460,7 @@ fn parse_step(
         brief,
         say,
         show,
+        deal,
         close,
         again,
     })
@@ -571,7 +595,7 @@ fn parse_say(value: &Value, laps: u16) -> Parsed<Say> {
 
 fn parse_form(fields: &Fields<'_>, effect: Effect) -> Parsed<Form> {
     let form = fields.optional("form", string)?;
-    if matches!(form, Some("rank" | "share" | "number" | "consent")) {
+    if matches!(form, Some("rank" | "share" | "consent")) {
         return Err(FormatError::NotYet("form"));
     }
     let reject = |keys: &[&'static str]| {
@@ -607,6 +631,12 @@ fn parse_form(fields: &Fields<'_>, effect: Effect) -> Parsed<Form> {
                 Ok(Form::Pick { on, reason })
             }
         }
+        Some("number") => {
+            reject(&["to", "effect", "chars", "on", "range"])?;
+            Ok(Form::Number {
+                reason: fields.read("reason", positive)?,
+            })
+        }
         _ => Err(FormatError::Invalid("form")),
     }
 }
@@ -621,11 +651,11 @@ fn parse_because(value: &Value, key: &'static str) -> Parsed<Because> {
 
 fn parse_result(value: &Value, steps: &[Step]) -> Parsed<ResultRule> {
     let fields = Fields::check(table(value, "result")?, &["count", "shift", "lists"], &[])?;
-    if fields.read("count", string)? != "points" {
-        return Err(FormatError::NotYet("count"));
-    }
-    let [first, last] = fields.read("shift", array)? else {
-        return Err(FormatError::Invalid("shift"));
+    let count = match fields.read("count", string)? {
+        "points" => Count::Points,
+        "each" => Count::Each,
+        "median" => Count::Median,
+        _ => return Err(FormatError::NotYet("count")),
     };
     let index = |value| -> Parsed<usize> {
         let name = string(value, "shift")?;
@@ -634,8 +664,12 @@ fn parse_result(value: &Value, steps: &[Step]) -> Parsed<ResultRule> {
             .position(|step| step.name == name && step.kind == StepKind::Vote)
             .ok_or(FormatError::Invalid("shift"))
     };
-    let shift = [index(first)?, index(last)?];
-    if shift[0] >= shift[1] {
+    let (first, counted) = match fields.read("shift", array)? {
+        [only] => (None, index(only)?),
+        [first, last] => (Some(index(first)?), index(last)?),
+        _ => return Err(FormatError::Invalid("shift")),
+    };
+    if first.is_some_and(|first| first >= counted) {
         return Err(FormatError::Invalid("shift"));
     }
     let lists = fields
@@ -649,18 +683,19 @@ fn parse_result(value: &Value, steps: &[Step]) -> Parsed<ResultRule> {
         })
         .collect::<Parsed<_>>()?;
     Ok(ResultRule {
-        count: Count::Points,
-        shift,
+        count,
+        first,
+        counted,
         lists,
     })
 }
 
 fn check_links(steps: &[Step]) -> Parsed<()> {
-    let kind_exists = |kind: &str| {
-        steps
-            .iter()
-            .any(|step| step.say.iter().any(|say| say.kind == kind))
-    };
+    let any_rule = |test: &dyn Fn(&Say) -> bool| steps.iter().any(|step| step.say.iter().any(test));
+    let is_made = |kind: &str| any_rule(&|say| say.kind == kind);
+    // A kind that a vote is about and no step makes comes from `open`.
+    let from_open = |kind: &str| !is_made(kind) && any_rule(&|say| say.form.on() == Some(kind));
+    let is_known = |kind: &str| is_made(kind) || from_open(kind);
     for (i, step) in steps.iter().enumerate() {
         if let Some(again) = &step.again
             && !steps[..=i].iter().any(|step| &step.name == again)
@@ -668,22 +703,23 @@ fn check_links(steps: &[Step]) -> Parsed<()> {
             return Err(FormatError::Invalid("again.to"));
         }
         if let Some(show) = &step.show
-            && !show.iter().all(|kind| kind_exists(kind))
+            && !show.iter().all(|kind| is_known(kind))
         {
             return Err(FormatError::Invalid("show"));
         }
+        if let Some(deal) = &step.deal
+            && !from_open(deal)
+        {
+            return Err(FormatError::Invalid("deal"));
+        }
         for say in &step.say {
-            let link = match &say.form {
-                Form::Text { to, .. } => to.as_ref().map(|to| ("to", to)),
-                Form::Score { on, .. } | Form::Pick { on, .. } => Some(("on", on)),
-            };
-            if let Some((key, kind)) = link
-                && !kind_exists(kind)
+            if let Form::Text { to: Some(to), .. } = &say.form
+                && !is_known(to)
             {
-                return Err(FormatError::Invalid(key));
+                return Err(FormatError::Invalid("to"));
             }
             if let Some(because) = &say.because
-                && !kind_exists(&because.kind)
+                && !is_made(&because.kind)
             {
                 return Err(FormatError::Invalid("because"));
             }

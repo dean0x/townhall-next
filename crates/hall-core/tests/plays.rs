@@ -9,8 +9,9 @@ use hall_core::engine::{Control, Input, Open, Planned, Refusal, Reply, Rule, Say
 use hall_core::entry::{
     Action, Arrival, Data as Saved, Door, Draft, Entry, EntryNo, PartKey, Place, SeatId, TrackId,
 };
+use hall_core::format::Format;
 use hall_core::talk::{Act, ApplyError, MAIN, Outcome, Payload, Talk, apply};
-use hall_core::text::{AnswerInput, OptionId};
+use hall_core::text::{AnswerError, AnswerInput, Fault, OptionId};
 use hall_core::view::{CliCard, Data, Output, ReadEntry, Request, SeatCard, Viewer, render};
 use support::{KEY, Play, replay, rid, seat};
 
@@ -918,4 +919,56 @@ fn the_minority_keeps_its_fact_and_the_unanswered_objection() {
     assert!(history.contains("The gate has no ramp."));
     assert!(history.contains("No seat changed its top options."));
     end(&play, Outcome::Answered);
+}
+
+fn vote_in(changes: &[(&str, &str)]) -> Play {
+    let mut source = Format::builtin("decision").unwrap().source().to_owned();
+    for (from, to) in changes {
+        assert!(source.contains(from), "{from}");
+        source = source.replace(from, to);
+    }
+    let format = Format::parse(&source).unwrap();
+    let mut play = Play::open_in(format, 3, false, 1, &["North", "South"]);
+    for n in 1..=3 {
+        play.cast(n, &format!("fact\nSource {n} has a map."));
+    }
+    play.pass_due();
+    play
+}
+
+#[test]
+fn a_talk_with_one_counted_vote_has_no_first_vote_to_compare() {
+    let mut play = vote_in(&[("shift = [\"first\", \"last\"]", "shift = [\"last\"]")]);
+    for n in 1..=3 {
+        play.cast(n, "score A=2 B=7\nSouth is dry.");
+    }
+    play.pass_due();
+    let card = play.talk.card(MAIN, seat(1), &KEY, false).unwrap();
+    assert_eq!(play.talk.current(MAIN).unwrap().0.step, 5);
+    assert_eq!((card.own_first, card.first_superseded), (None, false));
+    for n in 1..=3 {
+        play.cast(n, "score A=9 B=1\nNorth is near.");
+    }
+    let result = play.talk.result(MAIN).unwrap();
+    assert_eq!(result.outcome, Some(Outcome::Answered));
+    assert!(result.first.is_none());
+    assert!(result.last.is_some());
+    replay(&play.talk);
+}
+
+#[test]
+fn a_vote_for_a_number_is_refused_as_a_wrong_form() {
+    let mut play = vote_in(&[
+        (
+            "kind = \"score\", form = \"score\", on = \"option\", range = [0, 10]",
+            "kind = \"number\", form = \"number\"",
+        ),
+        ("count = \"points\"", "count = \"median\""),
+    ]);
+    for answer in ["number 14\nNorth is near.", "number\n14"] {
+        assert_eq!(
+            play.say(&play.code(1), answer),
+            Reply::Refused(Refusal::Answer(AnswerError::Form(Fault::Word)))
+        );
+    }
 }

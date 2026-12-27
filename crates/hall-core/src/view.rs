@@ -821,8 +821,7 @@ impl View<'_> {
                 _ => {}
             }
         }
-        let choices = self.talk.format().result().shift;
-        if usize::from(card.place.step) == choices[1] + 1 {
+        if usize::from(card.place.step) == self.talk.format().result().counted + 1 {
             if let Some(entry) = card.own_first.and_then(|id| self.entry(id)) {
                 let scores = score_line(entry).ok_or(ViewError::Row)?;
                 blocks.push(Block::entry(
@@ -1048,7 +1047,7 @@ impl View<'_> {
                 };
                 (line, None)
             }
-            Form::Pick { .. } => return None,
+            Form::Pick { .. } | Form::Number { .. } => return None,
         };
         Some(Example { line, range })
     }
@@ -1137,7 +1136,7 @@ fn template(view: &View<'_>, card: &Card<'_>, def: &Step) -> Result<Template, Vi
                 (format!("{}{target}{cite}", rule.kind), placeholder)
             }
         }
-        Form::Pick { .. } => return Err(ViewError::Row),
+        Form::Pick { .. } | Form::Number { .. } => return Err(ViewError::Row),
     };
     Ok(Template { head, body, hint })
 }

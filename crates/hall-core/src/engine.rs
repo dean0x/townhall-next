@@ -343,9 +343,10 @@ impl Talk {
         } else {
             None
         };
-        let first_step = vote_steps(self).ok()?[0];
-        let first = self.tracks.get(&track)?.laps.get(&(first_step, 1));
-        let prior = first
+        let first_step = vote_steps(self).ok()?.0;
+        let laps = &self.tracks.get(&track)?.laps;
+        let prior = first_step
+            .and_then(|step| laps.get(&(step, 1)))
             .and_then(|l| l.latest.get(&(seat, SLOT.into())))
             .and_then(|act| self.entry(act.first));
         let own_first = prior
@@ -354,7 +355,7 @@ impl Talk {
         let first_superseded = own_first.is_none()
             && log.receipts.iter().any(|((place, _, _), &id)| {
                 place.track == track
-                    && place.step == first_step
+                    && Some(place.step) == first_step
                     && place.run != lap.place.run
                     && self.entry(id).is_some_and(Saved::is_ballot)
             });
@@ -479,7 +480,7 @@ impl Talk {
     pub(crate) fn reopen_step(&self, track: TrackId) -> Option<&Step> {
         let number = match ended(self, track)? {
             Outcome::TooFew => self.lap(track)?.place.step,
-            Outcome::NoRuling => vote_steps(self).ok()?[1],
+            Outcome::NoRuling => vote_steps(self).ok()?.1,
             _ => return None,
         };
         step(self, number)
@@ -868,14 +869,15 @@ fn step(talk: &Talk, number: u16) -> Option<&Step> {
         .get(usize::from(number.checked_sub(1)?))
 }
 
-fn vote_steps(talk: &Talk) -> Result<[u16; 2], ApplyError> {
-    let [a, b] = talk.format().result().shift;
+/// The first vote, if the format has two votes, and the counted one.
+fn vote_steps(talk: &Talk) -> Result<(Option<u16>, u16), ApplyError> {
+    let result = talk.format().result();
     let n = |i: usize| {
         i.checked_add(1)
             .and_then(|i| u16::try_from(i).ok())
             .ok_or(ApplyError::Rules)
     };
-    Ok([n(a)?, n(b)?])
+    Ok((result.first.map(n).transpose()?, n(result.counted)?))
 }
 
 fn ended(talk: &Talk, track: TrackId) -> Option<Outcome> {
@@ -1045,7 +1047,7 @@ impl Tx<'_> {
         let Some(track) = self.talk.tracks.get(&input.track) else {
             return Ok(Refusal::NoTalk.into());
         };
-        let last = vote_steps(&self.talk)?[1];
+        let last = vote_steps(&self.talk)?.1;
         let started = |s| track.laps.contains_key(&(s, 1));
         let restart = if let Some(name) = input.from {
             let Some(s) = (1..=last)
@@ -1361,7 +1363,7 @@ fn checked_act<'a>(
             return Err(Fault::SameLine.into());
         }
         (Form::Score { .. }, _) => return Err(Fault::Numbers.into()),
-        (Form::Pick { .. }, _) => return Err(Fault::Word.into()),
+        (Form::Pick { .. } | Form::Number { .. }, _) => return Err(Fault::Word.into()),
     }
     match (&rule.form, input.parse()?) {
         (
@@ -1528,7 +1530,7 @@ impl Tx<'_> {
             }
             // Nobody is left who can answer, so also a step that needs no answer can not go on.
             let all_silent = !timed_out && !plan.eligible.is_empty() && has_no_answer(lap);
-            let last = vote_steps(&self.talk)?[1];
+            let last = vote_steps(&self.talk)?.1;
             let short = def.close.short;
             let again = def.again.as_ref().is_some_and(|name| *name == def.name)
                 && place.lap < self.talk.format().laps();
@@ -1595,11 +1597,13 @@ impl Tx<'_> {
         outcome: Option<Outcome>,
         ruling: Option<(EntryNo, Option<OptionId>)>,
     ) -> Result<(), ApplyError> {
-        let [first, last] = vote_steps(&self.talk)?;
+        let (first, last) = vote_steps(&self.talk)?;
         let open_objections = open_objections(&self.talk, place.track);
         let facts_not_shown = facts_not_shown(&self.talk, place.track);
         let result = ResultData {
-            first: tally_for(&self.talk, place.track, first).cloned(),
+            first: first
+                .and_then(|step| tally_for(&self.talk, place.track, step))
+                .cloned(),
             last: tally_for(&self.talk, place.track, last).cloned(),
             outcome,
             ruling,
@@ -1750,7 +1754,7 @@ fn make_deal(
     }
     let track = talk.tracks.get(&place.track).ok_or(ApplyError::Row)?;
     let n = talk.roster().ok_or(ApplyError::Row)?.seats.len();
-    let last = vote_steps(talk)?[1];
+    let last = vote_steps(talk)?.1;
     let mut facts: Vec<_> = track
         .laps
         .values()
