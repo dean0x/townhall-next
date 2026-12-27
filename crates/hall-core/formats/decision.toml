@@ -66,7 +66,7 @@ name  = "ruling"
 kind  = "vote"
 who   = "decider"
 brief = "Read the count and the view against it. Choose one option, or none. Give your reason."
-say   = [{ kind = "pick", form = "pick", on = "option", reason = 300 }]
+say   = [{ kind = "ruling", form = "pick", on = "option", reason = 300 }]
 close = { when = "all", need = 1, limit = "72h", short = "go_on" }
 
 [result]

@@ -570,7 +570,7 @@ fn build(
                 .split_once("-o")
                 .and_then(|(name, run)| Some((name, digits(run)?)))
                 .ok_or("Give the talk and run in one argument.")?;
-            let choice = match args.position(1, "option")? {
+            let choice = match args.position(1, "option letter or none")? {
                 "none" => None,
                 value => Some(OptionId::parse(value).ok_or("Give an option letter or none.")?),
             };
