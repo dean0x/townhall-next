@@ -140,6 +140,24 @@ fn a_runner_has_at_most_five_agents_at_a_time_by_default() {
 }
 
 #[test]
+fn a_result_is_short_until_the_line_asks_for_the_details() {
+    let details = |line: &str| {
+        let args: Vec<_> = line.split(' ').map(OsString::from).collect();
+        match parse(&args, &mut io::empty(), false).0 {
+            Ok(Action::Send(Command::Result { details, json, .. })) => (details, json),
+            _ => panic!("This is not a result."),
+        }
+    };
+    assert_eq!(details("result tabcd"), (false, false));
+    assert_eq!(details("result tabcd --details"), (true, false));
+    assert_eq!(details("result --details tabcd --json"), (true, true));
+    // The same word means less in another command.
+    let help = help();
+    assert!(help.contains("\nhall result shows the result for one minute. Add --details for each number and each text.\n"));
+    assert!(help.contains("\nWith hall run, --details only adds a line for each try.\n"));
+}
+
+#[test]
 fn the_help_names_each_flag_that_the_parser_takes() {
     for spec in SPECS {
         let shown: BTreeSet<_> = spec

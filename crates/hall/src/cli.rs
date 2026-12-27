@@ -173,7 +173,12 @@ const SPECS: &[Spec] = &[
         "[<talk>] [--follow]",
         &[("--follow", Switch)],
     ),
-    Spec::new(Name::Result, "result", "<talk>", &[]),
+    Spec::new(
+        Name::Result,
+        "result",
+        "<talk> [--details]",
+        &[("--details", Switch)],
+    ),
     Spec::new(Name::Why, "why", "<talk> [<entry>]", &[]),
     Spec::new(Name::Serve, "serve", "[--stop]", &[("--stop", Switch)]),
     Spec::new(Name::Verify, "verify", "[<talk>]", &[]),
@@ -193,6 +198,11 @@ fn help() -> String {
         );
     }
     lines.push("A pass takes no reason.".into());
+    lines.push(
+        "hall result shows the result for one minute. Add --details for each number and each text."
+            .into(),
+    );
+    lines.push("With hall run, --details only adds a line for each try.".into());
     lines.push("Add --json for one JSON answer.".into());
     lines.join("\n")
 }
@@ -619,6 +629,7 @@ fn build(
         Name::Result => Command::Result {
             talk: args.talk(0)?,
             json,
+            details: args.has("--details"),
         },
         Name::Why => Command::Why {
             talk: args.talk(0)?,

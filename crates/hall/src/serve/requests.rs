@@ -383,17 +383,19 @@ impl Dispatch {
                 let talk = talk_id(&talk)?;
                 return self.due(talk, source, need, json, lead).await;
             }
-            Command::Result { talk, json } => {
-                return self
-                    .view(
-                        talk_id(&talk)?,
-                        if json {
-                            view::Request::ResultJson(())
-                        } else {
-                            view::Request::Result(())
-                        },
-                    )
-                    .await;
+            Command::Result {
+                talk,
+                json,
+                details,
+            } => {
+                let request = if json {
+                    view::Request::ResultJson(())
+                } else if details {
+                    view::Request::ResultDetails(())
+                } else {
+                    view::Request::Result(())
+                };
+                return self.view(talk_id(&talk)?, request).await;
             }
             Command::Why { talk, entry } => {
                 return self.view(talk_id(&talk)?, view::Request::Why(entry)).await;

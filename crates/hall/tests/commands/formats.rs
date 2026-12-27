@@ -13,6 +13,7 @@ fn string(value: &Value) -> &str {
 struct Table<'a> {
     home: &'a Home,
     talk: String,
+    lead: String,
     words: Vec<String>,
     opened: String,
 }
@@ -25,6 +26,7 @@ impl<'a> Table<'a> {
         Self {
             home,
             talk: string(&data["talk"]).to_owned(),
+            lead: string(&data["lead"]).to_owned(),
             words: seats.map(|seat| string(&seat["word"]).to_owned()).collect(),
             opened: string(&answer["text"]).to_owned(),
         }
@@ -105,11 +107,37 @@ impl<'a> Table<'a> {
         self.has(command, &run(self.home, &[command, &self.talk], 0), parts);
     }
 
-    /// The long result. The JSON has it as its text.
+    /// The long result. The JSON always has it as its text.
     fn details(&self, parts: &[&str]) -> Value {
+        let text = run(self.home, &["result", &self.talk, "--details"], 0);
+        self.has("result", &text, parts);
         let result = json(&self.home.run(&["result", &self.talk, "--json"]), 0);
-        self.has("result", result["text"].as_str().unwrap_or_default(), parts);
+        assert!(result["text"] == text, "The JSON has another text.");
         result["data"].clone()
+    }
+
+    /// The commands that a result prints, in their order.
+    fn commands(&self, text: &str) -> Vec<String> {
+        let starts = ["Run hall ", "All texts: hall "];
+        let commands = text.lines().flat_map(|line| {
+            let rests = starts.iter().filter_map(|start| line.split_once(start));
+            rests.map(|(_, rest)| rest.split_once(". ").map_or(rest, |(command, _)| command))
+        });
+        let name = |command: &str| command.trim_end_matches('.').replace(&self.talk, "TALK");
+        commands.map(name).collect()
+    }
+
+    /// Run a command as the hall printed it. The lead word stands in for a terminal.
+    fn obey(&self, command: &str) -> String {
+        let command = command.replace("TALK", &self.talk);
+        let mut args: Vec<_> = command
+            .split(' ')
+            .map(|word| word.trim_matches('"'))
+            .collect();
+        if matches!(args[0], "rule" | "order") {
+            args.extend(["--lead", &self.lead]);
+        }
+        run(self.home, &args, 0)
     }
 
     fn has(&self, command: &str, text: &str, parts: &[&str]) {
@@ -312,6 +340,55 @@ fn a_debate_runs_from_open_to_the_result() {
             "score: A=4 B=9\n",
         ],
     );
+}
+
+#[test]
+fn each_command_that_a_result_prints_works() {
+    let home = Home::new();
+    let _stop = home.stop_on_drop();
+    let details = "result TALK --details";
+
+    let review = Table::open(&home, &["review", "Is the door safe?", "--seats", "3"]);
+    review.pass(&[1, 2]);
+    assert_eq!(review.commands(&review.obey("result TALK")), [details]);
+    assert_eq!(review.commands(&review.obey(details)), ["why TALK"]);
+    assert!(review.obey("why TALK").starts_with("0 findings.\n"));
+
+    let forecast = Table::open(
+        &home,
+        &["forecast", "How long is the wall?", "--seats", "3"],
+    );
+    forecast.pass(&[1, 2, 3, 1, 2, 3]);
+    let order = "order \"TEXT\" --talk TALK --from first_vote";
+    let short = forecast.obey("result TALK");
+    assert!(short.contains(": TOO_FEW.\n"), "{short}");
+    assert_eq!(forecast.commands(&short), [details, order]);
+    assert_eq!(forecast.commands(&forecast.obey(details)), [order]);
+    forecast.obey(order);
+    assert_eq!(forecast.due(), (2, 1, vec![1, 2, 3]));
+
+    let question = "Which way does the path go?";
+    let options = ["--option", "North", "--option", "South", "--ruling"];
+    let args = [&["decision", question, "--seats", "3"][..], &options].concat();
+    let decision = Table::open(&home, &args);
+    decision.fill(1, &[], &["The south way has a bridge."]);
+    decision.pass(&[2, 3, 1, 2, 3]);
+    for _ in 0..2 {
+        for seat in 1..=3 {
+            decision.fill(seat, &["2", "7"], &["It is short."]);
+        }
+        if decision.due().0 == 4 {
+            decision.pass(&[1, 2, 3]);
+        }
+    }
+    let short = decision.obey("result TALK");
+    assert_eq!(decision.commands(&short), [details, "rule TALK-o0 B"]);
+    let long = decision.obey(details);
+    assert_eq!(decision.commands(&long), ["rule TALK-o0 B"]);
+    decision.obey("rule TALK-o0 B");
+    let short = decision.obey("result TALK");
+    assert!(short.contains(": RULED B. "), "{short}");
+    assert_eq!(decision.commands(&short), [details]);
 }
 
 #[test]

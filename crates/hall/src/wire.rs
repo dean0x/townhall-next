@@ -157,6 +157,8 @@ pub enum Command {
         talk: String,
         #[serde(default)]
         json: bool,
+        #[serde(default)]
+        details: bool,
     },
     Why {
         talk: String,
