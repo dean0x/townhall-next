@@ -49,7 +49,8 @@ pub struct Ballot<'a> {
     pub because: &'a [EntryNo],
 }
 
-pub fn tally(options: &[OptionId], ballots: &[Ballot<'_>], enough: bool) -> Tally {
+/// Add the points of each option. With `has_top`, the options with the most points lead.
+pub fn tally(options: &[OptionId], ballots: &[Ballot<'_>], has_top: bool) -> Tally {
     let points = options
         .iter()
         .map(|&option| Points {
@@ -61,7 +62,7 @@ pub fn tally(options: &[OptionId], ballots: &[Ballot<'_>], enough: bool) -> Tall
                 .sum(),
         })
         .collect::<Vec<_>>();
-    let top: Vec<_> = if enough && !ballots.is_empty() {
+    let top: Vec<_> = if has_top && !ballots.is_empty() {
         points
             .iter()
             .map(|p| p.sum)

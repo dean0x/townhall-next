@@ -28,13 +28,6 @@ fn play(source: &str, seats: u16, options: &[&str]) -> Play {
     Play::open_in(format, seats, false, 1, options)
 }
 
-/// The engine takes no number yet, so the votes of this forecast can stay empty.
-fn forecast() -> String {
-    let vote = "need = 2, limit = \"10m\", short = \"stop\"";
-    assert_eq!(FORECAST.matches(vote).count(), 1);
-    FORECAST.replace(vote, "need = 2, limit = \"10m\", short = \"go_on\"")
-}
-
 fn at(play: &Play) -> (u16, u16) {
     let (place, _) = play.talk.current(MAIN).unwrap();
     (place.step, place.lap)
@@ -84,7 +77,7 @@ fn example<'a>(hint: &'a str, words: &str) -> Option<&'a str> {
 fn filled(card: &str, text: &str) -> String {
     let (_, form) = card.split_once("Write only these lines:\n").unwrap();
     let is_hint = |line: &&str| {
-        ["ID is", "The ID", "If "]
+        ["ID is", "The ID", "If ", "NUMBER is"]
             .iter()
             .any(|start| line.starts_with(start))
     };
@@ -132,7 +125,6 @@ type Titles<'a> = ((u16, u16), &'a [&'a str]);
 #[test]
 fn each_card_has_the_kinds_of_its_step_and_a_form_that_the_hall_takes() {
     let options: &[&str] = &["North", "South"];
-    let forecast = forecast();
     let cases: &[(&str, u16, &[&str], &[Titles<'_>])] = &[
         (
             DECISION,
@@ -256,11 +248,12 @@ fn each_card_has_the_kinds_of_its_step_and_a_form_that_the_hall_takes() {
             ],
         ),
         (
-            &forecast,
+            FORECAST,
             5,
             &[],
             &[
                 ((1, 1), &[]),
+                ((2, 1), &["\nFACTS\ne"]),
                 ((3, 1), &["\nFACTS\ne"]),
                 (
                     (3, 2),
@@ -269,6 +262,18 @@ fn each_card_has_the_kinds_of_its_step_and_a_form_that_the_hall_takes() {
                         "\nOBJECTION e",
                         " to e",
                         "\nFACTS, read first\ne",
+                    ],
+                ),
+                (
+                    (4, 1),
+                    &[
+                        "\nOBJECTION e",
+                        " to e",
+                        "\nANSWER e",
+                        " to e",
+                        "\nFACTS, read first\ne",
+                        "\nYOUR FIRST VOTE e",
+                        ": 7, because e",
                     ],
                 ),
             ],
@@ -329,9 +334,6 @@ fn each_card_has_the_kinds_of_its_step_and_a_form_that_the_hall_takes() {
         let mut play = play(source, seats, options);
         let name = play.talk.format().name().to_owned();
         for &(place, titles) in cards {
-            if at(&play) == (2, 1) && place == (3, 1) && name == "forecast" {
-                play.pass_due();
-            }
             assert_eq!(at(&play), place, "{name}");
             for n in due(&play) {
                 let card = read(&mut play, n);
@@ -355,9 +357,11 @@ fn each_card_has_the_kinds_of_its_step_and_a_form_that_the_hall_takes() {
                 play.cast(n, &filled(&card, &format!("Seat {n} says it.")));
             }
         }
-        if name != "forecast" {
-            assert!(play.talk.result(MAIN).unwrap().outcome.is_some(), "{name}");
-        }
+        let ended = play.talk.result(MAIN).unwrap().outcome;
+        assert!(
+            matches!(ended, Some(Outcome::Answered | Outcome::Tied)),
+            "{name}: {ended:?}"
+        );
         result(&play);
         replay(&play.talk);
     }
@@ -395,10 +399,8 @@ fn a_review_with_an_open_finding_has_a_result() {
         text.contains("\nFINDINGS, best first\nFINDING A\n"),
         "{text}"
     );
-    assert!(
-        text.contains(" 4 of 4 ballots give no finding more points than A.\n"),
-        "{text}"
-    );
+    // Each finding counts for itself, so the text names no best one.
+    assert!(!text.contains(" top") && !text.contains("Top "), "{text}");
     assert!(
         text.contains("\nFinding   Last vote\nA              8.00\nBallots"),
         "{text}"
@@ -587,11 +589,16 @@ fn equal_texts_and_the_hints_have_the_words_of_the_format() {
     assert!(hints.iter().any(|hint| card.contains(hint)), "{card}");
     assert!(card.contains("\nscore A=NUMBER --because ID\n"), "{card}");
 
-    let mut forecast = play(&forecast(), 5, &[]);
+    let mut forecast = play(FORECAST, 5, &[]);
     let own = forecast.cast(1, "fact\nOne file took a day.");
     let other = forecast.cast(2, "fact\nThere are ten files.");
     forecast.pass_due();
-    forecast.pass_due();
+    let card = read(&mut forecast, 3);
+    let form = "\nnumber NUMBER --because ID\nyour reason, at most 300 characters\nNUMBER is a whole number from 0 to 1000000000000. Write only digits, with no comma, point or unit.\nID is a fact that moved you, for example e";
+    assert!(card.contains(form), "{card}");
+    for n in 1..=5 {
+        forecast.cast(n, "number 10");
+    }
     for (n, id) in [(1, other), (2, own)] {
         let card = read(&mut forecast, n);
         let form = format!(
@@ -603,14 +610,16 @@ fn equal_texts_and_the_hints_have_the_words_of_the_format() {
 
 #[test]
 fn each_seat_that_reads_an_objection_reads_the_fact_too() {
-    let mut play = play(&forecast(), 30, &[]);
+    let mut play = play(FORECAST, 30, &[]);
     for n in 1..=30 {
         let texts: Vec<_> = (1..=3)
             .map(|i| format!("Case {i} of seat {n} took a day."))
             .collect();
         play.cast(n, &format!("fact\n{}", texts.join("\n---\n")));
     }
-    play.pass_due();
+    for n in 1..=30 {
+        play.cast(n, "number 10");
+    }
     assert_eq!((at(&play), due(&play).len()), ((3, 1), 5));
     let mut facts = Vec::new();
     for n in due(&play) {

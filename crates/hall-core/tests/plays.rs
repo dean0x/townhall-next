@@ -11,7 +11,7 @@ use hall_core::entry::{
 };
 use hall_core::format::Format;
 use hall_core::talk::{Act, ApplyError, MAIN, Outcome, Payload, Talk, apply};
-use hall_core::text::{AnswerError, AnswerInput, Fault, OptionId};
+use hall_core::text::{AnswerInput, OptionId};
 use hall_core::view::{CliCard, Data, Output, ReadEntry, Request, SeatCard, Viewer, render};
 use support::{KEY, Play, replay, rid, seat};
 
@@ -957,19 +957,4 @@ fn a_talk_with_one_counted_vote_has_no_first_vote_to_compare() {
     assert!(result.first.is_none());
     assert!(result.last.is_some());
     replay(&play.talk);
-}
-
-#[test]
-fn a_vote_for_a_number_is_refused_as_a_wrong_form() {
-    let format = Format::parse(include_str!("../formats/forecast.toml")).unwrap();
-    let mut play = Play::open_in(format, 3, false, 1, &[]);
-    for n in 1..=3 {
-        play.cast(n, &format!("fact\nPath {n} has 14 km."));
-    }
-    for answer in ["number 14\nNorth is near.", "number\n14"] {
-        assert_eq!(
-            play.say(&play.code(1), answer),
-            Reply::Refused(Refusal::Answer(AnswerError::Form(Fault::Word)))
-        );
-    }
 }

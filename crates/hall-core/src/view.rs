@@ -9,10 +9,10 @@ use serde::Serialize;
 use crate::count::Tally;
 use crate::engine::{Card, NoAnswer, Refusal, Reply};
 use crate::entry::{Action, Arrival, Author, EntryNo, Place, SeatId, TrackId};
-use crate::format::{Form, ResultList, Role, Say, Scope, Step, StepKind, Use};
+use crate::format::{Count, Form, Format, ResultList, Role, Say, Scope, Step, StepKind, Use};
 use crate::pick::ALL_FACTS_UP_TO;
 use crate::talk::{Debt, Order, Outcome, Payload, SLOT, Saved, Shown, Start, Talk};
-use crate::text::{AnswerError, OptionId};
+use crate::text::{AnswerError, MOST_NUMBER, OptionId};
 
 const PAGE_LIMIT: usize = 6_000;
 const TOKEN_LIMIT: usize = 96;
@@ -314,6 +314,12 @@ mod seal {
                 _ => None,
             }
         }
+        pub(super) fn number(self) -> Option<(u64, &'a [EntryNo])> {
+            match &self.0.row.data.value {
+                Payload::Say(Act::Number { value, because }) => Some((*value, because)),
+                _ => None,
+            }
+        }
         pub(super) fn is_ballot(self) -> bool {
             self.0.is_ballot()
         }
@@ -413,12 +419,15 @@ fn list(items: impl IntoIterator<Item = impl fmt::Display>, sep: &str) -> String
         .join(sep)
 }
 
-fn score_line(entry: Visible<'_>) -> Option<String> {
-    let (scores, because) = entry.score()?;
-    let mut line = list(
-        scores.iter().map(|(id, value)| format!("{id}={value}")),
-        " ",
-    );
+/// The values of a ballot and the texts that it names.
+fn vote_line(entry: Visible<'_>) -> Option<String> {
+    let (mut line, because) = if let Some((value, because)) = entry.number() {
+        (value.to_string(), because)
+    } else {
+        let (scores, because) = entry.score()?;
+        let scores = scores.iter().map(|(id, value)| format!("{id}={value}"));
+        (list(scores, " "), because)
+    };
     if !because.is_empty() {
         line.push_str(", because ");
         line.push_str(&list(because, ", "));
@@ -514,7 +523,7 @@ impl<'a> View<'a> {
             " (does not count)"
         };
         let mut text = format!("{id} {}{state}", crate::text::escape(entry.kind()));
-        if let Some(line) = score_line(entry) {
+        if let Some(line) = vote_line(entry) {
             write!(text, ": {line}")?;
         }
         if let Some(target) = entry.target() {
@@ -557,10 +566,9 @@ impl<'a> View<'a> {
         } else {
             if let Some(result) = self.saved_result() {
                 let [first, last] = self.counts(result);
-                let item = self.talk.format().item();
-                print_votes(&mut text, item, [first, last])?;
-                if let (Some(item), Some(first), Some(last)) = (item, first, last) {
-                    self.print_changes(&mut text, item, first, last)?;
+                print_votes(&mut text, self.talk.format(), [first, last])?;
+                if let (Some(first), Some(last)) = (first, last) {
+                    self.print_changes(&mut text, first, last)?;
                 }
             }
             for entry in self
@@ -582,23 +590,28 @@ impl<'a> View<'a> {
     fn print_changes(
         &self,
         text: &mut String,
-        item: &str,
         first: &Tally,
         last: &Tally,
     ) -> Result<(), ViewError> {
+        let (its, part) = match self.talk.format().item() {
+            Some(item) => ("", format!("top {item}s")),
+            None => ("its ", "number".into()),
+        };
+        let choice = |vote: Visible<'_>| match vote.number() {
+            Some((value, _)) => Some(value.to_string()),
+            None => Some(list(vote.top()?, ", ")),
+        };
         let first = self.counted_votes(first)?;
         let mut changed = false;
         for (seat, vote) in self.counted_votes(last)? {
             if let Some(old) = first.get(&seat) {
-                let before = old.top().ok_or(ViewError::Row)?;
-                let after = vote.top().ok_or(ViewError::Row)?;
+                let before = choice(*old).ok_or(ViewError::Row)?;
+                let after = choice(vote).ok_or(ViewError::Row)?;
                 if before != after {
                     writeln!(
                         text,
-                        "{seat} changed top {item}s: {} ({}) to {} ({}).",
-                        list(before, ", "),
+                        "{seat} changed {its}{part}: {before} ({}) to {after} ({}).",
                         old.id(),
-                        list(after, ", "),
                         vote.id(),
                     )?;
                     changed = true;
@@ -606,7 +619,7 @@ impl<'a> View<'a> {
             }
         }
         if !changed {
-            writeln!(text, "No seat changed its top {item}s.")?;
+            writeln!(text, "No seat changed its {part}.")?;
         }
         Ok(())
     }
@@ -865,9 +878,9 @@ impl View<'_> {
         }
         if usize::from(card.place.step) == self.talk.format().result().counted + 1 {
             if let Some(entry) = card.own_first.and_then(|id| self.entry(id)) {
-                let scores = score_line(entry).ok_or(ViewError::Row)?;
+                let values = vote_line(entry).ok_or(ViewError::Row)?;
                 blocks.push(Block::entry(
-                    &format!("YOUR FIRST VOTE {}: {scores}\n", entry.id()),
+                    &format!("YOUR FIRST VOTE {}: {values}\n", entry.id()),
                     entry,
                 )?);
                 blocks.push(Block::text("\n"));
@@ -1090,7 +1103,8 @@ fn numbers(plan: &Start) -> String {
 /// One right first line for the present step.
 struct Example {
     line: String,
-    range: Option<(i16, i16)>,
+    /// What NUMBER means in the line of a vote.
+    number: Option<String>,
 }
 
 impl View<'_> {
@@ -1107,7 +1121,7 @@ impl View<'_> {
         self.talk.format().use_of(kind) == Some(Use::Item)
     }
 
-    /// An agent can copy this line, so it has no real number for a score.
+    /// An agent can copy this line, so it has no real number for a vote.
     fn example(&self) -> Option<Example> {
         let Viewer::Seat(seat) = self.viewer else {
             return None;
@@ -1118,8 +1132,16 @@ impl View<'_> {
         }
         let rule = say_rule(step(self.talk, place.step)?, place.lap)?;
         let kind = &rule.kind;
-        let (line, range) = match &rule.form {
-            Form::Score { range, .. } => (format!("{kind} {}", numbers(plan)), Some(*range)),
+        let (line, number) = match &rule.form {
+            Form::Score {
+                range: (low, high), ..
+            } => (
+                format!("{kind} {}", numbers(plan)),
+                Some(format!(
+                    "Each NUMBER is a whole number from {low} to {high}."
+                )),
+            ),
+            Form::Number { .. } => (format!("{kind} NUMBER"), Some(number_range())),
             Form::Text { to, .. } => {
                 let line = match to.as_deref() {
                     Some(_) if rule.answers().is_some() => {
@@ -1137,9 +1159,9 @@ impl View<'_> {
                 };
                 (line, None)
             }
-            Form::Pick { .. } | Form::Number { .. } => return None,
+            Form::Pick { .. } => return None,
         };
-        Some(Example { line, range })
+        Some(Example { line, number })
     }
 
     /// Say what is wrong with an answer, and show one right line if the form is wrong.
@@ -1149,8 +1171,8 @@ impl View<'_> {
             AnswerError::Form(_) | AnswerError::Template => self.example(),
             _ => None,
         };
-        if let Some(Example { line, range }) = example {
-            let how = match (relay, range.is_some()) {
+        if let Some(Example { line, number }) = example {
+            let how = match (relay, number.is_some()) {
                 (true, true) => "Use this first line:",
                 (true, false) => "Use this first line, and write your text on the next line:",
                 (false, true) => "Write this after the act code:",
@@ -1159,10 +1181,8 @@ impl View<'_> {
                 }
             };
             text.push('\n');
-            if let Some((low, high)) = range {
-                text.push_str(&format!(
-                    "Each NUMBER is a whole number from {low} to {high}. "
-                ));
+            if let Some(number) = number {
+                text.push_str(&format!("{number} "));
             }
             text.push_str(&format!("{how}\n{line}"));
         }
@@ -1181,6 +1201,10 @@ impl View<'_> {
         };
         output(reply.exit(), text)
     }
+}
+
+fn number_range() -> String {
+    format!("NUMBER is a whole number from 0 to {MOST_NUMBER}.")
 }
 
 struct Template {
@@ -1232,6 +1256,14 @@ fn template(view: &View<'_>, card: &Card<'_>, def: &Step) -> Result<Template, Vi
             format!("{} {}{cite}", rule.kind, numbers(card.plan)),
             format!("your reason, at most {reason} characters\n"),
         ),
+        Form::Number { reason } => {
+            let digits = "Write only digits, with no comma, point or unit.";
+            hint.insert_str(0, &format!("{} {digits}\n", number_range()));
+            (
+                format!("{} NUMBER{cite}", rule.kind),
+                format!("your reason, at most {reason} characters\n"),
+            )
+        }
         Form::Text { chars, to, .. } => {
             let placeholder = format!("your text, at most {chars} characters\n");
             if rule.answers().is_some() {
@@ -1252,7 +1284,7 @@ fn template(view: &View<'_>, card: &Card<'_>, def: &Step) -> Result<Template, Vi
                 (format!("{}{target}{cite}", rule.kind), placeholder)
             }
         }
-        Form::Pick { .. } | Form::Number { .. } => return Err(ViewError::Row),
+        Form::Pick { .. } => return Err(ViewError::Row),
     };
     Ok(Template { head, body, hint })
 }
@@ -1579,13 +1611,13 @@ impl View<'_> {
                                 "Vote receipt: {id}. That vote does not count. The pass was not saved."
                             )
                         }
-                    } else if let Some(score) = score_line(entry) {
+                    } else if let Some(values) = vote_line(entry) {
                         let state = if self.in_force(id) {
                             ""
                         } else {
                             " This vote does not count."
                         };
-                        format!("Saved {id}: {score}.{state}")
+                        format!("Saved {id}: {values}.{state}")
                     } else if entry.is_text() && !self.in_force(id) {
                         format!("Saved as {id}. It does not count.")
                     } else if request.submitted_pass && entry.kind() != "pass" {
@@ -1784,7 +1816,21 @@ impl View<'_> {
         {
             writeln!(text, "0 {item}s.")?;
         }
-        if let (Some(last), Some(item)) = (last, format.item()) {
+        if let Some(last) = last
+            && format.result().count == Count::Median
+        {
+            match last.spread {
+                Some(spread) => writeln!(
+                    text,
+                    "Middle number of the last vote: {}.",
+                    middle(spread.middle)
+                )?,
+                None => writeln!(text, "The last vote has no middle number.")?,
+            }
+        }
+        if let (Some(last), Some(item)) = (last, format.item())
+            && format.result().count == Count::Points
+        {
             if last.top.is_empty() {
                 writeln!(text, "The last vote has no {item} at the top.")?;
             } else {
@@ -1885,6 +1931,21 @@ impl View<'_> {
                 }
             };
             writeln!(text, "\nVIEW AGAINST, for {}\n{why}", against.option)?;
+        }
+        if let Some(last) = last
+            && let Some(spread) = last.spread
+            && spread.lowest < spread.highest
+        {
+            let votes = self.counted_votes(last)?;
+            for (end, value) in [("LOWEST", spread.lowest), ("HIGHEST", spread.highest)] {
+                let reason = votes
+                    .values()
+                    .filter(|vote| vote.number().is_some_and(|(number, _)| number == value))
+                    .find(|vote| vote.has_text())
+                    .and_then(|vote| vote.printed())
+                    .unwrap_or_else(|| "No ballot with this number gives a reason.".into());
+                writeln!(text, "\n{end} NUMBER, {value}\n{reason}")?;
+            }
         }
         if let Some(kind) = format.answered().next()
             && format.result().lists.contains(&ResultList::OpenObjections)
@@ -1987,7 +2048,7 @@ impl View<'_> {
         text.push_str(&self.summary(last, &data)?);
         if first.is_some() || last.is_some() {
             text.push('\n');
-            print_votes(&mut text, self.talk.format().item(), [first, last])?;
+            print_votes(&mut text, self.talk.format(), [first, last])?;
         }
         if first.is_none() && saved.first.is_some() {
             writeln!(text, "The first vote does not count.")?;
@@ -2076,18 +2137,52 @@ fn ranked(tally: &Tally) -> Vec<OptionId> {
 
 const BALLOTS: &str = "Ballots";
 
-/// Print the votes that count as the columns of one table, and their top options below it.
+/// The point between the two numbers in the middle.
+fn middle((low, high): (u64, u64)) -> String {
+    let rest = if low % 2 == high % 2 { "" } else { ".5" };
+    format!("{}{rest}", low.midpoint(high))
+}
+
+/// Print one line for each vote that counts.
+fn print_numbers(text: &mut String, votes: &[(&str, &Tally)]) -> fmt::Result {
+    if !votes.is_empty() {
+        text.push_str("NUMBERS\n");
+    }
+    for (title, tally) in votes {
+        write!(text, "{title}: ")?;
+        match tally.spread {
+            Some(spread) => write!(
+                text,
+                "middle number {}. At least half of the numbers are from {} to {}. All are from {} to {}.",
+                middle(spread.middle),
+                spread.half.0,
+                spread.half.1,
+                spread.lowest,
+                spread.highest
+            )?,
+            None => text.push_str("no middle number."),
+        }
+        writeln!(text, " {BALLOTS}: {}.", tally.counted.len())?;
+    }
+    Ok(())
+}
+
+/// Print the votes that count. Points are the columns of one table, with the top options below it.
 fn print_votes(
     text: &mut String,
-    item: Option<&str>,
+    format: &Format,
     [first, last]: [Option<&Tally>; 2],
 ) -> fmt::Result {
     let votes: Vec<_> = [("First vote", first), ("Last vote", last)]
         .into_iter()
         .filter_map(|(title, tally)| Some((title, tally?)))
         .collect();
+    let rule = format.result().count;
+    if rule == Count::Median {
+        return print_numbers(text, &votes);
+    }
     let newest = newest([first, last]);
-    let (Some(item), Some(order)) = (item, newest.or(last).or(first)) else {
+    let (Some(item), Some(order)) = (format.item(), newest.or(last).or(first)) else {
         return Ok(());
     };
     let width = item.len().max(BALLOTS.len());
@@ -2116,6 +2211,10 @@ fn print_votes(
         write!(text, "  {:>10}", tally.counted.len())?;
     }
     text.push('\n');
+    // Each item counts for itself, so none leads.
+    if rule == Count::Each {
+        return Ok(());
+    }
     for (title, tally) in &votes {
         let top = if tally.top.is_empty() {
             "none".into()

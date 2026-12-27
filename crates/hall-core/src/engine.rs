@@ -11,7 +11,9 @@ use crate::entry::{
     Action, Arrival, Author, Data, Door, Draft, EntryNo, PartKey, Place, RequestId, Row, SeatId,
     TrackId,
 };
-use crate::format::{Effect, Form, Maximum, Role, Say as SayRule, Short, Step, StepKind, Use};
+use crate::format::{
+    Count, Effect, Form, Maximum, Role, Say as SayRule, Short, Step, StepKind, Use,
+};
 use crate::pick::{self, Fact};
 use crate::talk::{
     self, Act, ApplyError, Close, Deal, Debt, Lap, MAIN, OptionLine, Order, Outcome, Payload,
@@ -1351,12 +1353,15 @@ fn checked_act<'a>(
         .find(|rule| rule.kind == word)
         .ok_or(Fault::Word)?;
     match (&rule.form, rest) {
-        (Form::Text { .. }, Rest::Nothing) | (Form::Score { .. }, Rest::Scores) => (),
+        (Form::Text { .. }, Rest::Nothing)
+        | (Form::Score { .. }, Rest::Scores)
+        | (Form::Number { .. }, Rest::Words) => (),
         (Form::Text { .. }, _) | (Form::Score { .. }, Rest::ScoresAndWords) => {
             return Err(Fault::SameLine.into());
         }
         (Form::Score { .. }, _) => return Err(Fault::Numbers.into()),
-        (Form::Pick { .. } | Form::Number { .. }, _) => return Err(Fault::Word.into()),
+        (Form::Number { .. }, _) => return Err(Fault::Number.into()),
+        (Form::Pick { .. }, _) => return Err(Fault::Word.into()),
     }
     match (&rule.form, input.parse()?) {
         (
@@ -1385,6 +1390,24 @@ fn checked_act<'a>(
                 body: Some(body.as_str()),
             }])
         }
+        (
+            Form::Number { reason },
+            Answer::Number {
+                kind,
+                value,
+                because,
+                reason: body,
+            },
+        ) => {
+            body.check_limit(usize::from(*reason))?;
+            citations(talk, code, plan, rule, &because)?;
+            Ok(vec![Part {
+                kind,
+                act: Act::Number { value, because },
+                body: Some(body.as_str()),
+            }])
+        }
+        (Form::Number { .. }, _) => Err(Fault::Number.into()),
         (Form::Text { chars, to, effect }, Answer::Texts { kind, parts }) => {
             let max = match rule.max {
                 Maximum::Fixed(n) => usize::from(n),
@@ -1562,9 +1585,13 @@ impl Tx<'_> {
                     self.save_result(place, None, None)?;
                 } else {
                     let tally = tally_for(&self.talk, track, last).ok_or(ApplyError::Row)?;
-                    let outcome = match tally.top.as_slice() {
-                        [] => Outcome::TooFew,
-                        [_] => Outcome::Answered,
+                    let outcome = match (self.talk.format().result().count, &tally.top[..]) {
+                        // Nothing wins here, so each counted ballot is a part of the answer.
+                        (Count::Each | Count::Median, _) if enough && !tally.counted.is_empty() => {
+                            Outcome::Answered
+                        }
+                        (_, []) => Outcome::TooFew,
+                        (_, [_]) => Outcome::Answered,
                         _ => Outcome::Tied,
                     };
                     return self.save_result(place, Some(outcome), None);
@@ -1865,18 +1892,20 @@ fn make_close(
         });
     }
     if def.kind == StepKind::Vote {
-        let mut ballots = lap
-            .latest
-            .values()
-            .filter_map(|a| ballot(talk, a.first))
-            .collect::<Vec<_>>();
-        ballots.sort_by_key(|b| b.id);
-        let enough = ballots.len() >= required;
-        let tally = count::tally(
-            &plan.options.iter().map(|o| o.label).collect::<Vec<_>>(),
-            &ballots,
-            enough,
-        );
+        let mut ids: Vec<_> = lap.latest.values().map(|act| act.first).collect();
+        ids.sort_unstable();
+        let rule = talk.format().result().count;
+        let (tally, enough) = if rule == Count::Median {
+            let ballots: Vec<_> = ids.iter().filter_map(|&id| number(talk, id)).collect();
+            let enough = ballots.len() >= required;
+            (count::median(&ballots, enough), enough)
+        } else {
+            let ballots: Vec<_> = ids.iter().filter_map(|&id| ballot(talk, id)).collect();
+            let enough = ballots.len() >= required;
+            let options: Vec<_> = plan.options.iter().map(|o| o.label).collect();
+            let has_top = enough && rule == Count::Points;
+            (count::tally(&options, &ballots, has_top), enough)
+        };
         return Ok(Close {
             enough,
             timed_out,
@@ -2057,6 +2086,14 @@ fn ballot(talk: &Talk, id: EntryNo) -> Option<Ballot<'_>> {
         scores,
         because,
     })
+}
+
+/// A ballot with a number.
+fn number(talk: &Talk, id: EntryNo) -> Option<(EntryNo, u64)> {
+    let Payload::Say(Act::Number { value, .. }) = &talk.entry(id)?.row.data.value else {
+        return None;
+    };
+    Some((id, *value))
 }
 
 fn tally_for(talk: &Talk, track: TrackId, step: u16) -> Option<&Tally> {

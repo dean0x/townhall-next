@@ -18,6 +18,7 @@ use support::{KEY, Play, replay, rid, seat};
 const DECISION: &str = include_str!("../formats/decision.toml");
 const REVIEW: &str = include_str!("../formats/review.toml");
 const DEBATE: &str = include_str!("../formats/debate.toml");
+const FORECAST: &str = include_str!("../formats/forecast.toml");
 const RETRO: &str = include_str!("../formats/retro.toml");
 
 fn format(source: &str) -> Format {
@@ -577,5 +578,140 @@ fn an_objection_that_no_seat_can_answer_stays_open() {
         play.cast(n, "score A=8 B=3\nNorth is level.");
     }
     assert_eq!(open_texts(&play), [objection]);
+    replay(&play.talk);
+}
+
+#[test]
+fn equal_findings_at_the_top_are_no_tie() {
+    let mut play = play(REVIEW, 4, 1, &[]);
+    play.cast(1, "finding\nPage 2 has no source.");
+    play.cast(2, "finding\nPage 5 is old.");
+    play.pass_due();
+    play.pass_due();
+    assert_eq!(at(&play), (3, 1));
+    for n in 1..=3 {
+        play.cast(n, "score A=8 B=8\nBoth are heavy.");
+    }
+    assert_eq!(outcome(&play), Some(Outcome::Answered));
+    let last = play.talk.result(MAIN).unwrap().last.as_ref().unwrap();
+    // Each finding counts for itself, so none is at the top.
+    assert_eq!((last.top.len(), last.against.is_none()), (0, true));
+    let output = render(&play.talk, MAIN, Viewer::Person, Request::Result(())).unwrap();
+    let votes = "\nVOTES, average points, best first\nFinding   Last vote\nA              8.00\nB              8.00\nBallots           3\n\n";
+    assert!(output.text.contains(votes), "{}", output.text);
+    let text = output.text.to_lowercase();
+    assert!(!text.contains(" top"), "{text}");
+    replay(&play.talk);
+}
+
+/// A forecast after its first vote. Each seat gives a number, and the reason is the name of the seat.
+fn forecast(first: &[u64]) -> (Play, Vec<EntryNo>) {
+    let seats = u16::try_from(first.len()).unwrap();
+    let mut play = play(FORECAST, seats, 1, &[]);
+    play.cast(1, "fact\nOne file took a day.");
+    play.pass_due();
+    let ids = numbers(&mut play, first);
+    (play, ids)
+}
+
+fn numbers(play: &mut Play, values: &[u64]) -> Vec<EntryNo> {
+    (1..)
+        .zip(values)
+        .map(|(n, value)| play.cast(n, &format!("number {value}\nSeat {n} says why.")))
+        .collect()
+}
+
+fn text(play: &Play, request: Request<'_>) -> String {
+    render(&play.talk, MAIN, Viewer::Person, request)
+        .unwrap()
+        .text
+}
+
+#[test]
+fn a_forecast_shows_the_middle_the_half_and_the_reasons_for_both_ends() {
+    let (mut play, first) = forecast(&[14, 3, 40, 8, 5]);
+    play.pass_due();
+    assert_eq!(at(&play), (4, 1));
+    let last = numbers(&mut play, &[15, 3, 21, 9, 12]);
+    assert_eq!(outcome(&play), Some(Outcome::Answered));
+    // First: 3, 5, 8, 14, 40. Last: 3, 9, 12, 15, 21.
+    let lines = "\nNUMBERS\nFirst vote: middle number 8. At least half of the numbers are from 5 to 14. All are from 3 to 40. Ballots: 5.\nLast vote: middle number 12. At least half of the numbers are from 9 to 15. All are from 3 to 21. Ballots: 5.\n";
+    let result = text(&play, Request::Result(()));
+    assert!(
+        result.contains("\nSUMMARY\nMiddle number of the last vote: 12.\n"),
+        "{result}"
+    );
+    assert!(result.contains(lines), "{result}");
+    let ends = format!(
+        "\nLOWEST NUMBER, 3\n{} s2 | Seat 2 says why.\n\nHIGHEST NUMBER, 21\n{} s3 | Seat 3 says why.\n",
+        last[1], last[2]
+    );
+    assert!(result.contains(&ends), "{result}");
+    let why = text(&play, Request::Why(None));
+    assert!(why.contains(lines.trim_start()), "{why}");
+    for (n, before, after) in [(1, 14, 15), (3, 40, 21), (4, 8, 9), (5, 5, 12)] {
+        let line = format!(
+            "\ns{n} changed its number: {before} ({}) to {after} ({}).\n",
+            first[n - 1],
+            last[n - 1]
+        );
+        assert!(why.contains(&line), "{line}{why}");
+    }
+    assert_eq!(why.matches(" changed its number: ").count(), 4);
+    replay(&play.talk);
+}
+
+#[test]
+fn an_even_forecast_shows_the_point_between_the_two_middle_numbers() {
+    let (mut play, _) = forecast(&[6; 6]);
+    play.pass_due();
+    let mut same = play.clone();
+    // 3, 9, 12, 15, 21, 30
+    numbers(&mut play, &[15, 3, 21, 9, 12, 30]);
+    let last = play.talk.result(MAIN).unwrap().last.as_ref().unwrap();
+    assert_eq!(last.spread.unwrap().middle, (12, 15));
+    let result = text(&play, Request::Result(()));
+    let line = "\nLast vote: middle number 13.5. At least half of the numbers are from 9 to 21. All are from 3 to 30. Ballots: 6.\n";
+    assert!(result.contains(line), "{result}");
+
+    // Equal numbers have no two ends to explain.
+    numbers(&mut same, &[6; 6]);
+    let result = text(&same, Request::Result(()));
+    assert!(
+        result.contains("\nMiddle number of the last vote: 6.\n"),
+        "{result}"
+    );
+    assert!(!result.contains("EST NUMBER"), "{result}");
+    let why = text(&same, Request::Why(None));
+    assert!(why.contains("\nNo seat changed its number.\n"), "{why}");
+}
+
+#[test]
+fn a_forecast_with_too_few_last_votes_has_no_middle_number() {
+    let (mut play, _) = forecast(&[14, 3, 40, 8, 5]);
+    play.pass_due();
+    numbers(&mut play, &[15, 3]);
+    // Also a vote that goes on with too few ballots names no outcome from them.
+    let stop = "need = \"half\", limit = \"10m\", short = \"stop\"";
+    let go_on = stop.replace("stop", "go_on");
+    assert_eq!(FORECAST.matches(stop).count(), 1);
+    let mut other = play.clone();
+    other.talk = load(&play.talk, format(&FORECAST.replace(stop, &go_on)), 5).unwrap();
+    for play in [&mut play, &mut other] {
+        for n in 3..=5 {
+            silent(play, n);
+        }
+        assert_eq!(outcome(play), Some(Outcome::TooFew));
+    }
+    let result = text(&play, Request::Result(()));
+    assert!(
+        result.contains("\nThe last vote has no middle number.\n"),
+        "{result}"
+    );
+    assert!(
+        result.contains("\nLast vote: no middle number. Ballots: 2.\n"),
+        "{result}"
+    );
+    assert!(!result.contains("EST NUMBER"), "{result}");
     replay(&play.talk);
 }

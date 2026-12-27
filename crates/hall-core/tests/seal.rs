@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use hall_core::engine::{Control, Input, Planned, Refusal, Reply, Rule, Silent, Stop};
 use hall_core::entry::{Draft, EntryNo, SeatId};
+use hall_core::format::Format;
 use hall_core::talk::{MAIN, Outcome, Talk};
 use hall_core::text::{AnswerError, Fault, OptionId};
 use hall_core::view::{
@@ -743,4 +744,153 @@ fn a_silent_act_shows_no_sealed_text() {
     check(&play.talk, Stage::First, &samples, reply);
     vote(&mut play, &mut samples, 2, 1, First);
     check(&play.talk, Stage::Object, &samples, reply);
+}
+
+/// Each text and each value that a viewer can get, in each view.
+fn each_view(talk: &Talk, viewer: Viewer, refusals: &[Reply]) -> Vec<(ViewKind, String)> {
+    let ids = || talk.entries().map(|row| row.n);
+    let mut found = Vec::new();
+    for &kind in ViewKind::ALL {
+        let of = match viewer {
+            Viewer::Seat(seat) => seat,
+            Viewer::Person | Viewer::Lead => seat(1),
+        };
+        let card = || SeatCard {
+            seat: of,
+            key: &KEY,
+            wait: false,
+            elapsed: Duration::ZERO,
+        };
+        let cli = |page| CliCard {
+            seat: card(),
+            word: WORD,
+            end: "endword",
+            page,
+        };
+        let replies = || ids().map(Reply::Saved).chain(refusals.iter().copied());
+        let receipt = |reply| {
+            Request::Receipt(Receipt {
+                reply,
+                submitted_pass: false,
+                word: Some(WORD),
+            })
+        };
+        let requests: Vec<_> = match kind {
+            ViewKind::CliCard => vec![Request::CliCard(cli(1))],
+            ViewKind::RelayCard => vec![Request::RelayCard(card())],
+            ViewKind::ReadPage => vec![Request::ReadPage(cli(1)), Request::ReadPage(cli(2))],
+            ViewKind::ReadEntry => ids()
+                .map(|id| Request::ReadEntry(ReadEntry { id, word: WORD }))
+                .collect(),
+            ViewKind::Receipt => replies().map(receipt).collect(),
+            ViewKind::RelayReceipt => replies().map(Request::RelayReceipt).collect(),
+            ViewKind::Due => vec![Request::Due(())],
+            ViewKind::DueJson => vec![Request::DueJson(())],
+            ViewKind::Watch => vec![Request::Watch(Duration::ZERO)],
+            ViewKind::Result => vec![Request::Result(())],
+            ViewKind::ResultJson => vec![Request::ResultJson(())],
+            ViewKind::Why => std::iter::once(None)
+                .chain(ids().map(Some))
+                .map(Request::Why)
+                .collect(),
+        };
+        for request in requests {
+            let is_card = matches!(
+                kind,
+                ViewKind::CliCard | ViewKind::RelayCard | ViewKind::ReadPage
+            );
+            let out = match render(talk, MAIN, viewer, request) {
+                Err(ViewError::Row) if is_card && !matches!(viewer, Viewer::Seat(_)) => continue,
+                out => out.unwrap(),
+            };
+            found.push((kind, out.text));
+            match out.data {
+                Some(Data::Result(data)) => {
+                    let counts = format!("{:?} {:?} {:?}", data.first, data.last, data.ruling);
+                    let texts = [data.against_text, data.ruling_reason]
+                        .into_iter()
+                        .flatten();
+                    let lines = data.options.into_iter().map(|line| line.text);
+                    let open = data.open_objection_texts.into_iter().map(|line| line.text);
+                    found.extend(texts.chain(lines).chain(open).map(|text| (kind, text)));
+                    found.push((kind, counts));
+                }
+                Some(Data::Due(data)) => {
+                    found.push((kind, format!("{} {:?}", data.name, data.no_answer)));
+                }
+                None => (),
+            }
+        }
+    }
+    found
+}
+
+/// No viewer finds the number of another seat, or a number that the hall made of all of them.
+fn numbers_are_sealed(play: &Play, votes: &[(u16, u64)], refusals: &[Reply]) {
+    let seats = (1..=6).map(|n| Viewer::Seat(seat(n)));
+    for viewer in seats.chain([Viewer::Person, Viewer::Lead]) {
+        for (kind, text) in each_view(&play.talk, viewer, refusals) {
+            for &(n, value) in votes {
+                let is_own = viewer == Viewer::Seat(seat(n));
+                assert!(
+                    is_own || !text.contains(&value.to_string()),
+                    "s{n}: {value} in {kind:?}\n{text}"
+                );
+            }
+            for made in ["7394", "8367", "spread", "iddle number", "EST NUMBER"] {
+                assert!(!text.contains(made), "{made} in {kind:?}\n{text}");
+            }
+        }
+    }
+}
+
+#[test]
+fn no_number_leaves_the_seal_before_the_release() {
+    // The points between the two middle numbers are 7394 and 8367.
+    let first = [7103, 7219, 7331, 7457, 7561, 7687];
+    let last = [8101, 8209, 8311, 8423, 8537, 8641];
+    let format = Format::parse(include_str!("../formats/forecast.toml")).unwrap();
+    let mut play = Play::open_in(format, 6, false, 27, &[]);
+    let fact = play.cast(1, "fact\nOne file took a day.");
+    play.pass_due();
+    let mut votes = Vec::new();
+    let vote = |play: &mut Play, votes: &mut Vec<_>, values: [u64; 6]| {
+        for (n, value) in (1..).zip(values) {
+            // A refusal comes after the votes of others.
+            let wrong = [format!("number 1,450\nFrom s{n}."), "number\n5".into()];
+            let refusals = wrong.map(|answer| play.say(&play.code(n), &answer));
+            assert!(refusals.iter().all(|reply| reply.exit() == 2));
+            numbers_are_sealed(play, votes, &refusals);
+            play.show(n, vec![fact]);
+            play.cast(
+                n,
+                &format!("number {value} --because {fact}\nI say {value}."),
+            );
+            votes.push((n, value));
+            if play.talk.result(MAIN).is_none() {
+                numbers_are_sealed(play, votes, &[]);
+            }
+        }
+    };
+    vote(&mut play, &mut votes, first);
+    let of = play.talk.due(MAIN).unwrap().seats[0].get();
+    play.show(of, vec![fact]);
+    play.cast(of, &format!("objection --to {fact}\nIt was a small file."));
+    for _ in 0..2 {
+        numbers_are_sealed(&play, &votes, &[]);
+        play.pass_due();
+    }
+    vote(&mut play, &mut votes, last);
+
+    for viewer in [Viewer::Seat(seat(6)), Viewer::Person, Viewer::Lead] {
+        let result = render(&play.talk, MAIN, viewer, Request::ResultJson(())).unwrap();
+        for made in ["7394", "8367", "from 7219 to 7561", "from 8101 to 8641"] {
+            assert!(result.text.contains(made), "{made}\n{}", result.text);
+        }
+        let Some(Data::Result(data)) = result.data else {
+            panic!("No data");
+        };
+        let middles = [data.first, data.last].map(|tally| tally.unwrap().spread.unwrap().middle);
+        assert_eq!(middles, [(7331, 7457), (8311, 8423)]);
+    }
 }

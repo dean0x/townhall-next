@@ -6,7 +6,8 @@ pub mod support;
 use std::time::Duration;
 
 use hall_core::engine::{Input, Refusal, Reply, Say};
-use hall_core::entry::Door;
+use hall_core::entry::{Door, EntryNo};
+use hall_core::format::Format;
 use hall_core::talk::MAIN;
 use hall_core::text::{Answer, AnswerError, AnswerInput, Fault};
 use hall_core::view::{Receipt, Request, SeatCard, Viewer, render};
@@ -30,6 +31,10 @@ const SEPARATOR: &str = "A line --- is not valid here.";
 const NO_TEXT: &str = "There is no text.";
 const HEAD: &str = "Each text after a line --- needs its own first line.";
 const TEMPLATE: &str = "Replace the template words. Send the answer again.";
+
+const NUMBER: &str =
+    "\nNUMBER is a whole number from 0 to 1000000000000. Use this first line:\nnumber NUMBER";
+const DIGITS: &str = "The number is not valid. Write one whole number with only digits, with no comma, point or unit.";
 
 fn relay(play: &mut Play, n: u16, answer: &str) -> String {
     let before = play.talk.entries().count();
@@ -363,4 +368,66 @@ fn a_number_has_only_digits_and_the_hall_does_not_guess() {
         read("number NUMBER\nIt is near."),
         Err(AnswerError::Template)
     );
+}
+
+/// A forecast of 3 seats at its first vote, with one fact.
+fn at_number() -> (Play, EntryNo) {
+    let format = Format::parse(include_str!("../formats/forecast.toml")).unwrap();
+    let mut play = Play::open_in(format, 3, false, 1, &[]);
+    let fact = play.cast(1, "fact\nOne file took a day.");
+    play.pass_due();
+    (play, fact)
+}
+
+#[test]
+fn a_refused_number_gets_one_line_to_copy() {
+    let (mut play, fact) = at_number();
+    check(
+        &mut play,
+        NUMBER,
+        &[
+            ("number 1,450\nIt is far.", DIGITS),
+            ("number 1.5\nIt is far.", DIGITS),
+            ("number 12%\nIt is far.", DIGITS),
+            ("number 1000000000001\nIt is far.", DIGITS),
+            ("number\n14", DIGITS),
+            ("number A=14\nIt is far.", DIGITS),
+            ("number days=many\nIt is far.", DIGITS),
+            ("number", DIGITS),
+            ("number none\nI do not know.", DIGITS),
+            ("number B\nI do not know.", DIGITS),
+            ("number NUMBER\nIt is far.", TEMPLATE),
+            ("number 14 days\nIt is far.", SAME_LINE),
+            ("number 14\nIt is far.\n---\nIt is wet.", SEPARATOR),
+            ("number 14 --because e99\nIt is far.", BECAUSE),
+            ("14\nIt is far.", WORD),
+            ("score A=14\nIt is far.", WORD),
+        ],
+    );
+    let long = format!("number 14\n{}", "n".repeat(301));
+    assert_eq!(
+        relay(&mut play, 1, &long),
+        "This text counts as 301 characters. The limit is 300. Shorten it and send it again."
+    );
+    let line = repair(&mut play, 1, "Hello.", "It is far.");
+    assert_eq!(line, "number NUMBER");
+    // A vote can name a fact from its card, and it needs no reason.
+    play.show(2, vec![fact]);
+    let vote = play.cast(2, &format!("number 0 --because {fact}"));
+    let saved = receipt_for(&play, 2, Reply::Saved(vote));
+    assert!(
+        saved.starts_with(&format!("Saved {vote}: 0, because {fact}.\n")),
+        "{saved}"
+    );
+}
+
+fn receipt_for(play: &Play, n: u16, reply: Reply) -> String {
+    let request = Request::Receipt(Receipt {
+        reply,
+        word: Some("t9m1-s1-word"),
+        submitted_pass: false,
+    });
+    render(&play.talk, MAIN, Viewer::Seat(seat(n)), request)
+        .unwrap()
+        .text
 }
