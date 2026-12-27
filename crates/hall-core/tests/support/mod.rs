@@ -46,10 +46,16 @@ impl Play {
     }
 
     pub fn open_with_options(seats: u16, ruling: bool, seed: u16, options: &[&str]) -> Self {
+        let format =
+            Format::builtin("decision").unwrap_or_else(|err| panic!("Invalid format: {err:?}"));
+        Self::open_in(format, seats, ruling, seed, options)
+    }
+
+    pub fn open_in(format: Format, seats: u16, ruling: bool, seed: u16, options: &[&str]) -> Self {
         let mut play = Self {
             talk: Talk::new(
                 TalkId::parse("t9m1").unwrap_or_else(|| panic!("Invalid talk ID")),
-                Format::builtin("decision").unwrap_or_else(|err| panic!("Invalid format: {err:?}")),
+                format,
             ),
             wall: 21,
             seed: [0; 32],

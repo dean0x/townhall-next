@@ -1383,7 +1383,7 @@ fn checked_act<'a>(
                 return Err(Fault::Numbers.into());
             }
             body.check_limit(usize::from(*reason))?;
-            citations(talk, code, rule, &because)?;
+            citations(talk, code, plan, rule, &because)?;
             Ok(vec![Part {
                 kind,
                 act: Act::Score { scores, because },
@@ -1403,24 +1403,19 @@ fn checked_act<'a>(
                 .into_iter()
                 .map(|p| {
                     p.text.check_limit(usize::from(*chars))?;
-                    citations(talk, code, rule, &p.because)?;
+                    citations(talk, code, plan, rule, &p.because)?;
+                    let owed = *effect == Effect::Answer;
                     let target = match (to.as_deref(), p.to) {
                         (None, None) => None,
-                        (Some("option"), Some(Target::Option(label))) => Some(
-                            plan.options
-                                .iter()
-                                .find(|o| o.label == label)
-                                .ok_or(Fault::To)?
-                                .entry,
-                        ),
-                        (Some("objection"), Some(Target::Entry(id)))
-                            if *effect == Effect::Answer
-                                && plan
-                                    .debts
-                                    .iter()
-                                    .any(|d| d.objection == id && d.seat == code.seat)
-                                && answered.insert(id) =>
+                        // An option has a letter, and each other entry has a number.
+                        (Some(kind), Some(target))
+                            if (kind == "option") == matches!(target, Target::Option(_)) =>
                         {
+                            let id =
+                                named(talk, code, plan, kind, owed, target).ok_or(Fault::To)?;
+                            if owed && !answered.insert(id) {
+                                return Err(Fault::To.into());
+                            }
                             Some(id)
                         }
                         _ => return Err(Fault::To.into()),
@@ -1440,21 +1435,67 @@ fn checked_act<'a>(
     }
 }
 
-fn citations(talk: &Talk, code: Code, rule: &SayRule, because: &[EntryNo]) -> Result<(), Refusal> {
+fn citations(
+    talk: &Talk,
+    code: Code,
+    plan: &Start,
+    rule: &SayRule,
+    because: &[EntryNo],
+) -> Result<(), Refusal> {
     if because.is_empty() {
         return Ok(());
     }
     let rule = rule.because.as_ref().ok_or(Fault::Because)?;
-    let log = talk.seats.get(&code.seat).ok_or(Refusal::NoSeat)?;
     if because.len() > usize::from(rule.max) {
         return Err(Fault::ManyFacts(rule.max).into());
     }
-    if because.iter().any(|&id| {
-        let Some(row) = talk.entry(id) else { return true; };
-        if !matches!(&row.row.action, Action::Say { kind, .. } if kind == &rule.kind) || !talk.in_force(row.row.place) { return true; }
-        !log.shown.iter().any(|&n| talk.entry(n).is_some_and(|row| matches!(&row.row.data.value, Payload::Shown(shown) if shown.ids.contains(&id))))
-    }) { return Err(Fault::Because.into()); }
+    if because
+        .iter()
+        .any(|&id| named(talk, code, plan, &rule.kind, false, Target::Entry(id)).is_none())
+    {
+        return Err(Fault::Because.into());
+    }
     Ok(())
+}
+
+/// The entry that a part names, if the hall gave it to this seat. A letter comes from the start
+/// row, an owed entry from the debts of the seat, and each other entry from a page that it got.
+/// The caller gets no reason, because a reason can show that a hidden entry exists.
+fn named(
+    talk: &Talk,
+    code: Code,
+    plan: &Start,
+    kind: &str,
+    owed: bool,
+    target: Target,
+) -> Option<EntryNo> {
+    let id = match target {
+        Target::Option(label) => {
+            let line = plan.options.iter().find(|line| line.label == label)?;
+            return Some(line.entry);
+        }
+        Target::Entry(id) => id,
+    };
+    let row = &talk.entry(id)?.row;
+    let fits =
+        matches!(&row.action, Action::Say { kind: k, .. } if k == kind) && talk.in_force(row.place);
+    let given = if owed {
+        plan.debts
+            .iter()
+            .any(|debt| debt.seat == code.seat && debt.objection == id)
+    } else {
+        was_shown(talk, code.seat, id)
+    };
+    (fits && given).then_some(id)
+}
+
+fn was_shown(talk: &Talk, seat: SeatId, id: EntryNo) -> bool {
+    talk.seats
+        .get(&seat)
+        .into_iter()
+        .flat_map(|log| &log.shown)
+        .filter_map(|&n| talk.entry(n))
+        .any(|row| matches!(&row.row.data.value, Payload::Shown(shown) if shown.ids.contains(&id)))
 }
 
 impl Tx<'_> {
