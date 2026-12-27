@@ -75,7 +75,7 @@ pub fn tally(options: &[OptionId], ballots: &[Ballot<'_>], enough: bool) -> Tall
     }
 }
 
-pub fn preference(ballot: Ballot<'_>) -> Option<OptionId> {
+fn preference(ballot: Ballot<'_>) -> Option<OptionId> {
     ballot
         .scores
         .iter()

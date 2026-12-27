@@ -1709,7 +1709,7 @@ fn make_deal(
     }
     let track = talk.tracks.get(&place.track).ok_or(ApplyError::Row)?;
     let n = talk.roster().ok_or(ApplyError::Row)?.seats.len();
-    let [first, last] = vote_steps(talk)?;
+    let last = vote_steps(talk)?[1];
     let mut facts: Vec<_> = track
         .laps
         .values()
@@ -1726,8 +1726,6 @@ fn make_deal(
                 id,
                 author: key.seat,
                 joined: head,
-                marks: 0,
-                by_top: [0; 3],
             })
         })
         .collect();
@@ -1759,41 +1757,10 @@ fn make_deal(
                 id,
                 author: key.seat,
                 joined: id,
-                marks: 0,
-                by_top: [0; 3],
             })
         })
         .collect();
     facts.extend(unlisted);
-    if def.kind == StepKind::Discuss
-        && let Some(first_count) = tally_for(talk, place.track, first)
-    {
-        let mut top: Vec<_> = first_count.points.iter().collect();
-        top.sort_by_key(|p| (std::cmp::Reverse(p.sum), p.option));
-        let top = top
-            .into_iter()
-            .take(3)
-            .map(|p| p.option)
-            .collect::<Vec<_>>();
-        for ballot in first_count
-            .counted
-            .iter()
-            .filter_map(|&id| ballot(talk, id))
-        {
-            let position = count::preference(ballot).and_then(|o| top.iter().position(|&v| v == o));
-            let heads: BTreeSet<_> = facts
-                .iter()
-                .filter(|fact| ballot.because.contains(&fact.id))
-                .map(|fact| fact.joined)
-                .collect();
-            for fact in facts.iter_mut().filter(|fact| heads.contains(&fact.joined)) {
-                fact.marks += 1;
-                if let Some(i) = position {
-                    fact.by_top[i] += 1;
-                }
-            }
-        }
-    }
     let lot = pick::lot(
         seed,
         &domain("facts", place, None),

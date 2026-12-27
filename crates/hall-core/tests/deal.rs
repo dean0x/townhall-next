@@ -166,66 +166,79 @@ fn cards_do_not_add_the_readers_own_id_to_an_equal_fact() -> TestResult {
     Ok(())
 }
 
-fn marked_deal(double: bool) -> TestResult {
-    let (mut play, ids) = facts(13);
-    let [a, b, c] = [ids[7], ids[8], ids[9]];
-    for n in 1..=13 {
-        let mut marks = match n {
-            3 | 4 => vec![a, b],
-            5 | 6 => vec![a, c],
-            7 => vec![b, c],
-            _ => vec![],
-        };
-        match n {
-            3 | 4 if !double => marks.push(ids[0]),
-            5 | 6 if !double => marks.push(ids[1]),
-            11 | 12 if double => marks.extend(&ids[..2]),
-            _ => {}
-        }
-        if marks.is_empty() {
-            play.cast(n, NORTH);
-            continue;
-        }
-        let reader = seat(n);
-        for &id in &marks {
-            let request = Request::ReadEntry(ReadEntry { id, word: "seat" });
-            let entry = render(&play.talk, MAIN, Viewer::Seat(reader), request)?;
-            record(&mut play, reader, entry)?;
-        }
-        let because = marks
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join(",");
+/// Each seat gives the same scores and names the facts of these three seats.
+fn name_facts(play: &mut Play, seats: u16, scores: &str, named: &[EntryNo]) {
+    let because = named
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    for n in 1..=seats {
+        play.show(n, named.to_vec());
         play.cast(
             n,
-            &format!("score A=8 B=2 --because {because}\nNorth is level."),
+            &format!("score {scores} --because {because}\nNorth is level."),
         );
     }
-    let (_, plan) = play.talk.current(MAIN).ok_or("No discussion")?;
-    let common = &plan.facts.common;
-    assert_eq!(common.len(), 7);
-    assert!(common.contains(&a));
-    assert_eq!(
-        common.iter().filter(|id| ids[..2].contains(id)).count(),
-        usize::from(!double)
-    );
-    assert_eq!(
-        [b, c].iter().filter(|id| common.contains(id)).count(),
-        if double { 2 } else { 1 }
-    );
-    replay(&play.talk);
+}
+
+/// The open step of both talks has one deal, and each card has the same facts.
+fn check_same_facts(a: &Talk, b: &Talk) -> TestResult {
+    let (place, first) = a.current(MAIN).ok_or("No step")?;
+    let (other, second) = b.current(MAIN).ok_or("No step")?;
+    assert_eq!(place, other);
+    assert!(first.facts == second.facts, "The deals differ");
+    for &reader in &first.eligible {
+        let [a, b] = [relay(a, reader)?, relay(b, reader)?];
+        let ids = a.page.ok_or("No card")?.shown.ids;
+        assert!(ids.len() > 7);
+        assert!(
+            ids == b.page.ok_or("No card")?.shown.ids,
+            "The facts on the card of {reader} differ"
+        );
+    }
+    Ok(())
+}
+
+fn check_sealed_choice(seats: u16) -> TestResult {
+    let (mut a, ids) = facts(seats);
+    let mut b = a.clone();
+    name_facts(&mut a, seats, "A=8 B=2", &ids[2..5]);
+    name_facts(&mut b, seats, "A=2 B=8", &ids[9..12]);
+    check_same_facts(&a.talk, &b.talk)?;
+    let (_, plan) = a.talk.current(MAIN).ok_or("No discussion")?;
+    assert_eq!(plan.facts.common.len(), 7);
+
+    // A fact that an objection names is still the first one on each card of the last vote.
+    let writer = plan.eligible[0];
+    let fact = plan.facts.by_seat[&writer][0];
+    for play in [&mut a, &mut b] {
+        let card = relay(&play.talk, writer)?;
+        record(play, writer, card)?;
+        play.cast(
+            writer.get(),
+            &format!("objection --to A --because {fact}\nThe slope is steep."),
+        );
+        play.pass_due();
+        play.pass_due();
+    }
+    check_same_facts(&a.talk, &b.talk)?;
+    let (_, plan) = a.talk.current(MAIN).ok_or("No last vote")?;
+    assert_eq!(plan.facts.by_seat.len(), usize::from(seats));
+    assert!(plan.facts.by_seat.values().all(|card| card[0] == fact));
+    replay(&a.talk);
+    replay(&b.talk);
     Ok(())
 }
 
 #[test]
-fn discussion_combines_marks_from_ballots_that_name_different_ids_of_a_fact() -> TestResult {
-    marked_deal(false)
+fn first_votes_do_not_choose_the_facts_of_a_card_for_thirteen_seats() -> TestResult {
+    check_sealed_choice(13)
 }
 
 #[test]
-fn discussion_counts_each_ballot_once_for_a_fact_with_two_ids() -> TestResult {
-    marked_deal(true)
+fn first_votes_do_not_choose_the_facts_of_a_card_for_fifty_seats() -> TestResult {
+    check_sealed_choice(50)
 }
 
 #[test]
