@@ -10,7 +10,7 @@ use hall_core::entry::{Place, RequestId, SeatId, TalkId};
 use hall_core::integrity::word;
 use hall_core::talk::MAIN;
 use hall_core::text::{Field, escape};
-use hall_core::view::{self, Receipt, Viewer};
+use hall_core::view::{self, Receipt, ResultForm, Same, Viewer};
 use serde_json::json;
 use tokio::sync::Semaphore;
 
@@ -387,13 +387,20 @@ impl Dispatch {
                 talk,
                 json,
                 details,
+                same,
             } => {
-                let request = if json {
-                    view::Request::ResultJson(())
+                let form = if json {
+                    ResultForm::Json
                 } else if details {
-                    view::Request::ResultDetails(())
+                    ResultForm::Details
                 } else {
-                    view::Request::Result(())
+                    ResultForm::Short
+                };
+                let request = match form {
+                    _ if !same.is_empty() => view::Request::ResultSame(Same { joins: &same, form }),
+                    ResultForm::Short => view::Request::Result(()),
+                    ResultForm::Details => view::Request::ResultDetails(()),
+                    ResultForm::Json => view::Request::ResultJson(()),
                 };
                 return self.view(talk_id(&talk)?, request).await;
             }

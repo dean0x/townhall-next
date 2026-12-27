@@ -3,7 +3,7 @@
 use std::io;
 
 use hall_core::entry::{Door, EntryNo, SeatId};
-use hall_core::text::OptionId;
+use hall_core::text::{Join, OptionId};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use thiserror::Error;
@@ -159,6 +159,9 @@ pub enum Command {
         json: bool,
         #[serde(default)]
         details: bool,
+        /// The options that the reader takes as one, only as letters.
+        #[serde(default)]
+        same: Vec<Join>,
     },
     Why {
         talk: String,

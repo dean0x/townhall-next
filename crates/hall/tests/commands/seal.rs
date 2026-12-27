@@ -157,12 +157,13 @@ impl<'a> Talk<'a> {
         }
     }
 
-    fn open_views<'b>(&'b self, entry: &'b str) -> [(Vec<&'b str>, i32); 6] {
+    fn open_views<'b>(&'b self, entry: &'b str) -> [(Vec<&'b str>, i32); 7] {
         [
             (vec!["due", self.talk], 0),
             (vec!["watch", self.talk], 0),
             (vec!["result", self.talk], 3),
             (vec!["result", self.talk, "--details"], 3),
+            (vec!["result", self.talk, "--same", "A=B"], 3),
             (vec!["why", self.talk], 0),
             (vec!["why", self.talk, entry], 0),
         ]

@@ -114,7 +114,7 @@ table! {
     Command::Due { words: true, .. } => Lead, r#"{"op":"due","talk":"tabcd","words":true}"#, LEAD;
     Command::Due { words: false, .. } => Any, r#"{"op":"due","talk":"tabcd"}"#, ALL;
     Command::Watch { .. } => Any, r#"{"op":"watch"}"#, ALL;
-    Command::Result { .. } => Any, r#"{"op":"result","talk":"tabcd"}"#, ALL;
+    Command::Result { .. } => Any, r#"{"op":"result","talk":"tabcd","same":["C=D"]}"#, ALL;
     Command::Why { .. } => Any, r#"{"op":"why","talk":"tabcd"}"#, ALL;
     Command::Verify { .. } => Any, r#"{"op":"verify"}"#, ALL;
 }

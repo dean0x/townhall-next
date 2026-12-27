@@ -8,7 +8,7 @@ use std::process::ExitCode;
 use hall_core::entry::{EntryNo, SeatId, TalkId};
 use hall_core::format::Format;
 use hall_core::integrity::forms;
-use hall_core::text::{self, Field, OptionId};
+use hall_core::text::{self, Field, Join, OptionId};
 
 use crate::host::{Error, Home};
 use crate::run::{self, Options};
@@ -176,8 +176,8 @@ const SPECS: &[Spec] = &[
     Spec::new(
         Name::Result,
         "result",
-        "<talk> [--details]",
-        &[("--details", Switch)],
+        "<talk> [--details] [--same <C=D>]",
+        &[("--details", Switch), ("--same", Repeat)],
     ),
     Spec::new(Name::Why, "why", "<talk> [<entry>]", &[]),
     Spec::new(Name::Serve, "serve", "[--stop]", &[("--stop", Switch)]),
@@ -201,6 +201,9 @@ fn help() -> String {
     lines.push(
         "hall result shows the result for one minute. Add --details for each number and each text."
             .into(),
+    );
+    lines.push(
+        "Add --same C=D to read two options as one. No vote changes, and nothing is saved.".into(),
     );
     lines.push("With hall run, --details only adds a line for each try.".into());
     lines.push("Add --json for one JSON answer.".into());
@@ -630,6 +633,13 @@ fn build(
             talk: args.talk(0)?,
             json,
             details: args.has("--details"),
+            same: args
+                .values("--same")
+                .map(Join::parse)
+                .collect::<Option<_>>()
+                .ok_or(
+                    "Give two or more letters for --same, with = between them, for example C=D.",
+                )?,
         },
         Name::Why => Command::Why {
             talk: args.talk(0)?,

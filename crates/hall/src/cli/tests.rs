@@ -158,6 +158,33 @@ fn a_result_is_short_until_the_line_asks_for_the_details() {
 }
 
 #[test]
+fn a_join_has_two_or_more_letters_in_the_line_and_on_the_wire() {
+    let joins = |line: &str| {
+        let args: Vec<_> = line.split(' ').map(OsString::from).collect();
+        match parse(&args, &mut io::empty(), false).0 {
+            Ok(Action::Send(Command::Result { same, .. })) => {
+                Ok(same.iter().map(ToString::to_string).collect::<Vec<_>>())
+            }
+            Err(error) => Err(error.text),
+            Ok(_) => panic!("This is not a result."),
+        }
+    };
+    let right = joins("result tabcd --same D=C --details --same A=B=AA");
+    assert_eq!(right, Ok(vec!["C=D".into(), "A=B=AA".into()]));
+    assert_eq!(joins("result tabcd"), Ok(Vec::new()));
+    let refusal = "Give two or more letters for --same, with = between them, for example C=D.\nUse: hall result <talk> [--details] [--same <C=D>]";
+    for wrong in ["C", "C=", "c=d", "C,D", "C=D;", "C=e4"] {
+        let line = format!("result tabcd --same {wrong}");
+        assert_eq!(joins(&line), Err(refusal.into()), "{wrong}");
+        let call = serde_json::json!({"op":"result", "talk":"tabcd", "same":[wrong]});
+        assert!(serde_json::from_value::<Command>(call).is_err(), "{wrong}");
+    }
+    // The runner shows no joined view.
+    let error = joins("run tabcd --claude opus=1 --same C=D");
+    assert!(error.is_err_and(|text| text.starts_with("Unknown flag '--same'.")));
+}
+
+#[test]
 fn the_help_names_each_flag_that_the_parser_takes() {
     for spec in SPECS {
         let shown: BTreeSet<_> = spec

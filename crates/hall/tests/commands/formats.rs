@@ -1,5 +1,7 @@
 //! Talks of the formats through the real commands. Each answer has the form that its card prints.
 
+use std::hash::{DefaultHasher, Hash, Hasher};
+
 use crate::support::make_dir;
 use crate::{Home, Value, code, json, output, run, say};
 
@@ -342,6 +344,98 @@ fn a_debate_runs_from_open_to_the_result() {
     );
 }
 
+/// A decision that waits for a ruling. In its last vote A has 15, B has 21 and C has 18 of 3 ballots.
+fn due_decision(home: &Home) -> Table<'_> {
+    let question = "Which way does the path go?";
+    let options = [
+        "--option", "North", "--option", "South", "--option", "East", "--ruling",
+    ];
+    let args = [&["decision", question, "--seats", "3"][..], &options].concat();
+    let decision = Table::open(home, &args);
+    decision.fill(1, &[], &["The south way has a bridge."]);
+    decision.pass(&[2, 3, 1, 2, 3]);
+    let ballots = [["9", "7", "2"], ["2", "8", "7"], ["4", "6", "9"]];
+    for _ in 0..2 {
+        for (seat, points) in (1..).zip(&ballots) {
+            decision.fill(seat, points, &["It is short."]);
+        }
+        if decision.due().0 == 4 {
+            decision.pass(&[1, 2, 3]);
+        }
+    }
+    decision
+}
+
+/// The number of values in the store, and a hash of all of them.
+fn rows(home: &Home) -> rusqlite::Result<(usize, u64)> {
+    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY;
+    let db = rusqlite::Connection::open_with_flags(home.path.join("hall.db"), flags)?;
+    let (mut count, mut hash) = (0, DefaultHasher::new());
+    for table in ["talk", "entry", "body"] {
+        let mut query = db.prepare(&format!("SELECT * FROM {table}"))?;
+        let columns = query.column_count();
+        let mut rows = query.query([])?;
+        while let Some(row) = rows.next()? {
+            for column in 0..columns {
+                format!("{:?}", row.get_ref(column)?).hash(&mut hash);
+                count += 1;
+            }
+        }
+    }
+    Ok((count, hash.finish()))
+}
+
+#[test]
+fn a_join_shows_one_more_count_and_saves_nothing() {
+    let home = Home::new();
+    let _stop = home.stop_on_drop();
+    let decision = due_decision(&home);
+    let before = rows(&home);
+    assert!(before.as_ref().is_ok_and(|(count, _)| *count > 100));
+    // A=C: 9 7 9.
+    let above = "\
+Joined for this view only. No vote changes. The saved result is below.
+A=C: 8.3 together. Alone: C 6.0, A 5.0. 3 of 3 ballots give A and C numbers that differ by 3 or more. Perhaps they are not the same.
+Count with the join: A=C 8.3, B 7.0.
+At the top with the join: A=C. You can name A or C in the ruling. Then give the join as the reason. The command below uses the saved count.
+
+";
+    let details = "result TALK --details";
+    for (command, next) in [
+        ("result TALK", &[details, "rule TALK-o0 B"][..]),
+        (details, &["rule TALK-o0 B"]),
+    ] {
+        let joined = decision.obey(&format!("{command} --same A=C"));
+        assert_eq!(joined.strip_prefix(above), Some(&*decision.obey(command)));
+        assert_eq!(decision.commands(&joined), next);
+    }
+    let answer = |more: &[&str]| {
+        let args = [&["result", &decision.talk, "--json"], more].concat();
+        json(&home.run(&args), 0)["data"].clone()
+    };
+    let (saved, mut joined) = (answer(&[]), answer(&["--same", "A=C"]));
+    let lines = joined
+        .as_object_mut()
+        .and_then(|data| data.remove("joined"));
+    let expected = serde_json::json!([
+        {"options":["A", "C"], "sum":25, "apart":3},
+        {"options":["B"], "sum":21, "apart":0},
+    ]);
+    assert_eq!(lines, Some(expected));
+    assert!(saved == joined, "A saved field changed.");
+
+    let refused = run(&home, &["result", &decision.talk, "--same", "A=D"], 2);
+    let start = "This talk has no option D. Run hall ";
+    let next = refused
+        .strip_prefix(start)
+        .and_then(|rest| rest.split_once(" to see each letter.\n"));
+    assert_eq!(
+        next.map(|(next, _)| next.replace(&decision.talk, "TALK")),
+        Some(details.into())
+    );
+    assert!(before == rows(&home), "A row changed.");
+}
+
 #[test]
 fn each_command_that_a_result_prints_works() {
     let home = Home::new();
@@ -367,20 +461,7 @@ fn each_command_that_a_result_prints_works() {
     forecast.obey(order);
     assert_eq!(forecast.due(), (2, 1, vec![1, 2, 3]));
 
-    let question = "Which way does the path go?";
-    let options = ["--option", "North", "--option", "South", "--ruling"];
-    let args = [&["decision", question, "--seats", "3"][..], &options].concat();
-    let decision = Table::open(&home, &args);
-    decision.fill(1, &[], &["The south way has a bridge."]);
-    decision.pass(&[2, 3, 1, 2, 3]);
-    for _ in 0..2 {
-        for seat in 1..=3 {
-            decision.fill(seat, &["2", "7"], &["It is short."]);
-        }
-        if decision.due().0 == 4 {
-            decision.pass(&[1, 2, 3]);
-        }
-    }
+    let decision = due_decision(&home);
     let short = decision.obey("result TALK");
     assert_eq!(decision.commands(&short), [details, "rule TALK-o0 B"]);
     let long = decision.obey(details);
