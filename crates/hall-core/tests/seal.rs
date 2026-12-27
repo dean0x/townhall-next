@@ -11,10 +11,10 @@ use hall_core::engine::{Control, Input, Planned, Refusal, Reply, Rule, Silent, S
 use hall_core::entry::{Draft, EntryNo, SeatId};
 use hall_core::format::{Format, StepKind};
 use hall_core::talk::{MAIN, Outcome, Talk};
-use hall_core::text::{AnswerError, Fault, OptionId};
+use hall_core::text::{AnswerError, Fault, Join, OptionId};
 use hall_core::view::{
-    CliCard, Data, Output, ReadEntry, Receipt, Request, SeatCard, ViewError, ViewKind, Viewer,
-    render,
+    CliCard, Data, Output, ReadEntry, Receipt, Request, ResultForm, Same, SeatCard, ViewError,
+    ViewKind, Viewer, render,
 };
 use support::{KEY, Play, replay, rid, seat};
 
@@ -127,6 +127,14 @@ impl Stage {
     }
 }
 
+fn join() -> [Join; 1] {
+    [Join::parse("A=B").unwrap()]
+}
+
+fn same(joins: &[Join], form: ResultForm) -> Request<'_> {
+    Request::ResultSame(Same { joins, form })
+}
+
 fn has_citations(text: &str, citations: &str) -> bool {
     let phrase = format!(", because {citations}");
     text.match_indices(&phrase).any(|(i, _)| {
@@ -176,12 +184,20 @@ fn examine_counts(out: &Output, stage: Stage, kind: ViewKind, samples: &[Sample]
         kind,
         ViewKind::ResultDetails | ViewKind::ResultJson | ViewKind::Why
     );
-    // The short result has the points in one line.
+    // The short result has the points in one line, and a join has its own lines.
+    let has_points = matches!(stage, Stage::Ruling | Stage::Ruled);
     assert_eq!(
         out.text.contains("Best: "),
-        kind == ViewKind::Result && matches!(stage, Stage::Ruling | Stage::Ruled),
+        matches!(kind, ViewKind::Result | ViewKind::ResultSame) && has_points,
         "Points: {stage:?} {kind:?}"
     );
+    for part in ["A=B: ", "Count with the join: ", "op with the join: "] {
+        assert_eq!(
+            out.text.contains(part),
+            kind == ViewKind::ResultSame && has_points,
+            "Join: {stage:?} {kind:?}"
+        );
+    }
     for (title, tally) in ["First vote", "Last vote"].into_iter().zip(expected) {
         assert_eq!(
             out.text.contains(title),
@@ -341,6 +357,7 @@ fn check(talk: &Talk, stage: Stage, samples: &[Sample], refusal: Reply) {
                 word: Some(WORD),
             })
         };
+        let joins = join();
         for &kind in ViewKind::ALL {
             let reqs: Vec<_> = match kind {
                 ViewKind::CliCard => vec![(Request::CliCard(cli(1)), None)],
@@ -383,6 +400,7 @@ fn check(talk: &Talk, stage: Stage, samples: &[Sample], refusal: Reply) {
                 ViewKind::Result => vec![(Request::Result(()), None)],
                 ViewKind::ResultDetails => vec![(Request::ResultDetails(()), None)],
                 ViewKind::ResultJson => vec![(Request::ResultJson(()), None)],
+                ViewKind::ResultSame => vec![(same(&joins, ResultForm::Short), None)],
                 ViewKind::Why => std::iter::once((Request::Why(None), None))
                     .chain(
                         samples
@@ -427,13 +445,16 @@ fn check(talk: &Talk, stage: Stage, samples: &[Sample], refusal: Reply) {
                         {
                             stage.on_card(sample, viewer)
                         }
-                        ViewKind::Result | ViewKind::ResultDetails | ViewKind::ResultJson
+                        ViewKind::Result
+                        | ViewKind::ResultDetails
+                        | ViewKind::ResultJson
+                        | ViewKind::ResultSame
                             if i == 1 && matches!(stage, Stage::Ruling) =>
                         {
                             Seen::Body
                         }
                         // The short result shows the option at the top.
-                        ViewKind::Result
+                        ViewKind::Result | ViewKind::ResultSame
                             if sample.batch == Options && matches!(stage, Stage::Ruling) =>
                         {
                             Seen::Body
@@ -668,6 +689,7 @@ fn views_without_the_second_seat(talk: &Talk) -> Vec<(ViewKind, String)> {
         look(ViewKind::Watch, Request::Watch(Duration::ZERO));
         look(ViewKind::Result, Request::Result(()));
         look(ViewKind::ResultDetails, Request::ResultDetails(()));
+        look(ViewKind::ResultSame, same(&join(), ResultForm::Details));
         look(ViewKind::Why, Request::Why(None));
         for id in ids() {
             look(ViewKind::Why, Request::Why(Some(id)));
@@ -768,6 +790,7 @@ fn a_silent_act_shows_no_sealed_text() {
 fn each_view(talk: &Talk, viewer: Viewer, refusals: &[Reply]) -> Vec<(ViewKind, String)> {
     let ids = || talk.entries().map(|row| row.n);
     let mut found = Vec::new();
+    let joins = join();
     for &kind in ViewKind::ALL {
         let of = match viewer {
             Viewer::Seat(seat) => seat,
@@ -808,6 +831,9 @@ fn each_view(talk: &Talk, viewer: Viewer, refusals: &[Reply]) -> Vec<(ViewKind, 
             ViewKind::Result => vec![Request::Result(())],
             ViewKind::ResultDetails => vec![Request::ResultDetails(())],
             ViewKind::ResultJson => vec![Request::ResultJson(())],
+            ViewKind::ResultSame => [ResultForm::Short, ResultForm::Details, ResultForm::Json]
+                .map(|form| same(&joins, form))
+                .into(),
             ViewKind::Why => std::iter::once(None)
                 .chain(ids().map(Some))
                 .map(Request::Why)

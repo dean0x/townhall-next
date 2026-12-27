@@ -9,8 +9,8 @@ use hall_core::engine::{Control, Input, Open, Reply, Rule, Silent, Stop};
 use hall_core::entry::{Door, TalkId};
 use hall_core::format::Format;
 use hall_core::talk::{MAIN, Outcome, Talk};
-use hall_core::text::OptionId;
-use hall_core::view::{Data, Request, ResultData, SeatCard, Viewer, render};
+use hall_core::text::{Join, OptionId};
+use hall_core::view::{Data, Request, ResultData, ResultForm, Same, SeatCard, Viewer, render};
 use support::{KEY, Play, replay, rid, seat};
 
 /// Compare a result with its saved screen. A difference names its first line.
@@ -609,10 +609,13 @@ fn check_views(name: &str, play: &Play) -> bool {
         wait: false,
         elapsed: std::time::Duration::ZERO,
     };
+    let joins = &[Join::parse("A=B").unwrap()];
+    let form = ResultForm::Details;
     for request in [
         Request::Result(()),
         Request::ResultDetails(()),
         Request::ResultJson(()),
+        Request::ResultSame(Same { joins, form }),
         Request::Why(None),
         Request::RelayCard(card()),
     ] {

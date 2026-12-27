@@ -358,6 +358,47 @@ impl OptionId {
     }
 }
 
+/// Two or more options that a reader takes as one, for example `C=D`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Join(Vec<OptionId>);
+
+impl Join {
+    /// The order of the letters plays no role.
+    pub fn parse(text: &str) -> Option<Self> {
+        let mut options: Vec<_> = text
+            .split('=')
+            .map(OptionId::parse)
+            .collect::<Option<_>>()?;
+        options.sort_unstable();
+        (options.len() > 1).then_some(Self(options))
+    }
+
+    pub fn options(&self) -> &[OptionId] {
+        &self.0
+    }
+}
+
+impl fmt::Display for Join {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let letters: Vec<_> = self.0.iter().map(ToString::to_string).collect();
+        f.write_str(&letters.join("="))
+    }
+}
+
+impl serde::Serialize for Join {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for Join {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = <String as serde::Deserialize>::deserialize(deserializer)?;
+        Self::parse(&value)
+            .ok_or_else(|| serde::de::Error::custom("A join is two or more letters, such as C=D."))
+    }
+}
+
 impl fmt::Display for OptionId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if let Some(first) = self.first {

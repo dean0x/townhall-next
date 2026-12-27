@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::entry::EntryNo;
-use crate::text::OptionId;
+use crate::text::{Join, OptionId};
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Points {
@@ -117,6 +117,54 @@ fn spread(sorted: &[u64]) -> Option<Spread> {
         middle: pair((sorted.len() - 1) / 2)?,
         highest,
     })
+}
+
+/// Points of one ballot that differ by this much speak against a join.
+const APART: i16 = 3;
+
+/// One line of a count that takes some options as one.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct JoinedLine {
+    pub options: Vec<OptionId>,
+    /// Each ballot counts with the most points that it gives to one of the options.
+    pub sum: i64,
+    /// The ballots that give the options points that differ by 3 or more.
+    pub apart: usize,
+}
+
+/// Count again with the joins of a reader, best first. The caller gives each option one time.
+pub fn join(
+    options: impl Iterator<Item = OptionId>,
+    ballots: &[&BTreeMap<OptionId, i16>],
+    joins: &[Join],
+) -> Vec<JoinedLine> {
+    let is_joined = |option: &OptionId| joins.iter().any(|join| join.options().contains(option));
+    let alone = options
+        .filter(|option| !is_joined(option))
+        .map(|option| vec![option]);
+    let groups = joins
+        .iter()
+        .map(|join| join.options().to_vec())
+        .chain(alone);
+    let mut lines: Vec<_> = groups
+        .map(|options| {
+            let mut line = JoinedLine {
+                options,
+                sum: 0,
+                apart: 0,
+            };
+            for ballot in ballots {
+                let points = || line.options.iter().filter_map(|option| ballot.get(option));
+                if let (Some(&low), Some(&high)) = (points().min(), points().max()) {
+                    line.sum += i64::from(high);
+                    line.apart += usize::from(high - low >= APART);
+                }
+            }
+            line
+        })
+        .collect();
+    lines.sort_by(|a, b| b.sum.cmp(&a.sum).then_with(|| a.options.cmp(&b.options)));
+    lines
 }
 
 fn preference(ballot: Ballot<'_>) -> Option<OptionId> {

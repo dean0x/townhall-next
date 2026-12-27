@@ -6,13 +6,13 @@ use std::time::Duration;
 
 use serde::Serialize;
 
-use crate::count::{Spread, Tally};
+use crate::count::{self, JoinedLine, Spread, Tally};
 use crate::engine::{Card, NoAnswer, Refusal, Reply};
 use crate::entry::{Action, Arrival, Author, EntryNo, Place, SeatId, TrackId};
 use crate::format::{Count, Form, Format, ResultList, Role, Say, Scope, Step, StepKind, Use};
 use crate::pick::ALL_FACTS_UP_TO;
 use crate::talk::{Debt, Order, Outcome, Payload, SLOT, Saved, Shown, Start, Talk};
-use crate::text::{AnswerError, MOST_NUMBER, OptionId};
+use crate::text::{AnswerError, Join, MOST_NUMBER, OptionId};
 
 const PAGE_LIMIT: usize = 6_000;
 const TOKEN_LIMIT: usize = 96;
@@ -59,6 +59,19 @@ pub struct ReadEntry<'a> {
     pub word: &'a str,
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub enum ResultForm {
+    Short,
+    Details,
+    Json,
+}
+
+/// A result that a reader sees with some options as one. The joins change no saved count.
+pub struct Same<'a> {
+    pub joins: &'a [Join],
+    pub form: ResultForm,
+}
+
 // Keep the request and the test inventory in one list.
 macro_rules! views {
     ($($name:ident($input:ty)),+ $(,)?) => {
@@ -74,7 +87,7 @@ macro_rules! views {
 views! {
     CliCard(CliCard<'a>), RelayCard(SeatCard<'a>), ReadPage(CliCard<'a>), ReadEntry(ReadEntry<'a>),
     Receipt(Receipt<'a>), RelayReceipt(Reply), Due(()), DueJson(()), Watch(Duration), Result(()), ResultDetails(()),
-    ResultJson(()), Why(Option<EntryNo>),
+    ResultJson(()), ResultSame(Same<'a>), Why(Option<EntryNo>),
 }
 
 pub struct Output {
@@ -162,6 +175,9 @@ pub struct ResultData {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub facts_not_shown: Option<usize>,
     pub no_answer: Vec<NoAnswer>,
+    /// The count of a view with joins. Each other field has the saved count.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub joined: Option<Vec<JoinedLine>>,
     pub next: String,
 }
 
@@ -222,9 +238,10 @@ pub fn render(
             view.due(matches!(request, Request::DueJson(())))
         }
         Request::Watch(elapsed) => view.watch(elapsed),
-        Request::Result(()) => view.result(ViewKind::Result),
-        Request::ResultDetails(()) => view.result(ViewKind::ResultDetails),
-        Request::ResultJson(()) => view.result(ViewKind::ResultJson),
+        Request::Result(()) => view.result(ResultForm::Short),
+        Request::ResultDetails(()) => view.result(ResultForm::Details),
+        Request::ResultJson(()) => view.result(ResultForm::Json),
+        Request::ResultSame(same) => view.same(&same),
         Request::Why(id) => view.why(id),
     }
 }
@@ -2059,11 +2076,11 @@ impl View<'_> {
         Ok([printed(spread.lowest)?, printed(spread.highest)?])
     }
 
-    fn result(&self, kind: ViewKind) -> Result<Output, ViewError> {
+    fn result(&self, form: ResultForm) -> Result<Output, ViewError> {
         let Some(saved) = self.saved_result() else {
             let next = format!("hall watch {}", self.name());
             let mut out = output(3, format!("No result yet. Run {next}.\n"));
-            if kind == ViewKind::ResultJson {
+            if form == ResultForm::Json {
                 out.data = Some(Data::Result(Box::new(ResultData {
                     talk: self.name().into(),
                     run: self.run()?,
@@ -2081,22 +2098,182 @@ impl View<'_> {
                     open_objection_texts: Vec::new(),
                     facts_not_shown: self.facts_not_shown(0),
                     no_answer: self.talk.no_answers(self.track),
+                    joined: None,
                     next,
                 })));
             }
             return Ok(out);
         };
         let data = self.result_data(saved)?;
-        let text = if kind == ViewKind::Result {
+        let text = if form == ResultForm::Short {
             self.short(&data)?
         } else {
             self.details(saved, &data)?
         };
         let mut out = output(0, text);
-        if kind == ViewKind::ResultJson {
+        if form == ResultForm::Json {
             out.data = Some(Data::Result(Box::new(data)));
         }
         Ok(out)
+    }
+
+    /// The saved result, with the joined count above it. The two never mix, so no command, no line
+    /// and no field of the saved result can follow the joined count.
+    fn same(&self, same: &Same<'_>) -> Result<Output, ViewError> {
+        let mut out = self.result(same.form)?;
+        // Before the release the answer is the same for each letter.
+        let Some(saved) = self.saved_result() else {
+            return Ok(out);
+        };
+        let last = match self.joinable(saved, same.joins) {
+            Ok(last) => last,
+            Err(refusal) => return Ok(output(2, refusal)),
+        };
+        let votes = self.counted_votes(last)?;
+        let ballots: Vec<_> = votes
+            .values()
+            .filter_map(|vote| Some(vote.score()?.0))
+            .collect();
+        let options = last.points.iter().map(|points| points.option);
+        let lines = count::join(options, &ballots, same.joins);
+        let text = self.joined(saved, last, same.joins, &lines)?;
+        out.text.insert_str(0, &text);
+        if let Some(Data::Result(data)) = &mut out.data {
+            data.joined = Some(lines);
+        }
+        Ok(out)
+    }
+
+    /// The count that can take these joins, or the reason why there is none.
+    fn joinable<'t>(
+        &self,
+        saved: &'t crate::talk::ResultData,
+        joins: &[Join],
+    ) -> Result<&'t Tally, String> {
+        let format = self.talk.format();
+        let name = self.name();
+        let Some(item) = format.item() else {
+            return Err(format!(
+                "This result is a number, so it has nothing to join. Run hall result {name}.\n"
+            ));
+        };
+        let [_, last] = self.counts(saved);
+        let has_result = !matches!(saved.outcome, Some(Outcome::TooFew | Outcome::Stopped));
+        let Some(last) = last.filter(|last| has_result && !last.counted.is_empty()) else {
+            return Err(format!(
+                "This talk has no count, so it has nothing to join. Run hall result {name}.\n"
+            ));
+        };
+        let mut used = BTreeSet::new();
+        for &letter in joins.iter().flat_map(Join::options) {
+            let fault = if !last.points.iter().any(|points| points.option == letter) {
+                format!("This talk has no {item} {letter}.")
+            } else if !used.insert(letter) {
+                format!(
+                    "The letter {letter} stands two times. Give it one time. Three letters are one join, for example --same C=D=E."
+                )
+            } else {
+                continue;
+            };
+            return Err(format!(
+                "{fault} Run hall result {name} --details to see each letter.\n"
+            ));
+        }
+        Ok(last)
+    }
+
+    /// The joined count beside the saved points of each letter. It has only letters and numbers.
+    fn joined(
+        &self,
+        saved: &crate::talk::ResultData,
+        last: &Tally,
+        joins: &[Join],
+        lines: &[JoinedLine],
+    ) -> Result<String, ViewError> {
+        let n = last.counted.len();
+        let named: Vec<_> = lines
+            .iter()
+            .map(|line| (list(&line.options, "="), line.sum as f64 / n as f64))
+            .collect();
+        let mut text = String::from(
+            "Joined for this view only. No vote changes. The saved result is below.\n",
+        );
+        for join in joins {
+            let mut found = lines.iter().zip(&named);
+            let is_join = |(line, _): &(&JoinedLine, _)| line.options == join.options();
+            let (line, (_, points)) = found.find(is_join).ok_or(ViewError::Row)?;
+            let mut alone = averages(last);
+            alone.retain(|(option, _)| join.options().contains(option));
+            write!(
+                text,
+                "{join}: {points:.1} together. Alone: {}. ",
+                leaders(&alone)
+            )?;
+            let letters = in_words(join.options(), "and");
+            let rule = format!("{letters} numbers that differ by 3 or more.");
+            match line.apart {
+                0 => writeln!(text, "No ballot gives {rule}")?,
+                apart => writeln!(
+                    text,
+                    "{apart} of {n} ballots {} {rule} Perhaps they are not the same.",
+                    by_count(apart, "gives", "give")
+                )?,
+            }
+        }
+        let (first, rest) = named.split_at(named.len().min(3));
+        writeln!(
+            text,
+            "Count with the join: {}.{}",
+            leaders(first),
+            rest_line(rest)
+        )?;
+        // Each item counts for itself, so none leads.
+        if self.talk.format().result().count == Count::Points {
+            text.push_str(&self.joined_top(saved, lines));
+        }
+        text.push('\n');
+        Ok(text)
+    }
+
+    /// Which line leads with the joins, and that the talk keeps its saved end.
+    fn joined_top(&self, saved: &crate::talk::ResultData, lines: &[JoinedLine]) -> String {
+        let best = lines.first().map(|line| line.sum);
+        let top: Vec<_> = lines.iter().filter(|line| Some(line.sum) == best).collect();
+        let names: Vec<_> = top.iter().map(|line| list(&line.options, "=")).collect();
+        let start = if top.len() == 1 {
+            "At the top with the join"
+        } else {
+            "Equal at the top with the join"
+        };
+        let mut text = format!("{start}: {}.", few(&names));
+        match (saved.outcome, saved.ruling) {
+            (None, _) => {
+                let joined = top.iter().filter(|line| line.options.len() > 1);
+                let letters: Vec<_> = joined.flat_map(|line| &line.options).copied().collect();
+                if !letters.is_empty() {
+                    let letters = in_words(&letters, "or");
+                    text.push_str(&format!(
+                        " You can name {letters} in the ruling. Then give the join as the reason."
+                    ));
+                }
+                text.push_str(" The command below uses the saved count.");
+            }
+            (Some(_), Some((_, choice))) => {
+                text.push_str(&format!(" The ruling stays {}.", ruled(choice)));
+                let has_choice = |line: &&JoinedLine| {
+                    line.options.len() > 1 && choice.is_some_and(|c| line.options.contains(&c))
+                };
+                if let Some(line) = lines.iter().find(has_choice) {
+                    let letters = in_words(&line.options, "and");
+                    text.push_str(&format!(" You read {letters} as one."));
+                }
+            }
+            (Some(outcome), None) => {
+                text.push_str(&format!(" The outcome stays {}.", outcome.name()));
+            }
+        }
+        text.push('\n');
+        text
     }
 
     fn facts_not_shown(&self, count: usize) -> Option<usize> {
@@ -2135,6 +2312,7 @@ impl View<'_> {
             open_objection_texts,
             facts_not_shown: self.facts_not_shown(saved.facts_not_shown),
             no_answer: self.talk.no_answers(self.track),
+            joined: None,
             next: if saved.outcome.is_none() {
                 format!("hall rule {}-o{} {choice}", self.name(), self.run()?)
             } else {
@@ -2522,7 +2700,15 @@ fn averages(tally: &Tally) -> Vec<(OptionId, f64)> {
         .collect()
 }
 
-fn leaders(averages: &[(OptionId, f64)]) -> String {
+/// Letters in a sentence, with `and` or `or` before the last one.
+fn in_words(letters: &[OptionId], word: &str) -> String {
+    match letters {
+        [start @ .., last] if !start.is_empty() => format!("{} {word} {last}", list(start, ", ")),
+        _ => list(letters, ", "),
+    }
+}
+
+fn leaders(averages: &[(impl fmt::Display, f64)]) -> String {
     let lines = averages.iter();
     list(
         lines.map(|(option, points)| format!("{option} {points:.1}")),
@@ -2531,7 +2717,7 @@ fn leaders(averages: &[(OptionId, f64)]) -> String {
 }
 
 /// The items that a line does not name. The first one has the most points.
-fn rest_line(rest: &[(OptionId, f64)]) -> String {
+fn rest_line(rest: &[(impl fmt::Display, f64)]) -> String {
     match rest {
         [] => String::new(),
         [(_, points)] => format!(" The other one has {points:.1}."),
