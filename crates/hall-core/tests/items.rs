@@ -146,6 +146,38 @@ fn open_refuses_numbers_that_do_not_fit_the_format_with_one_reason() {
 }
 
 #[test]
+fn a_talk_knows_its_largest_number_of_starts_and_its_longest_time() {
+    let minutes = |n: u64| Duration::from_secs(n * 60);
+    // Each round of a step asks its seats one time. A step with many seats has 3 minutes for each
+    // group of 5, if this is longer than the time in the file.
+    for (source, seats, ruling, options, starts, time, last) in [
+        (REVIEW, 5, false, &[][..], 4 + 1 + 4, 30 + 30 + 15, 0),
+        (REVIEW, 14, false, &[], 13 + 1 + 13, 30 + 30 + 15, 0),
+        (DEBATE, 4, false, &["North", "South"], 4 * 5, 10 * 5, 0),
+        (DECISION, 3, false, &[], 3 * 6, 15 + 15 + 10 * 4, 0),
+        (
+            DECISION,
+            50,
+            true,
+            &["North", "South"],
+            50 + 10 + 50 + 5 * 2 + 50,
+            30 + 15 + 30 + 10 * 2 + 30,
+            72 * 60,
+        ),
+    ] {
+        let play = Play::open_in(format(source), seats, ruling, 1, options);
+        let extent = play.talk.extent().unwrap();
+        assert_eq!(extent.starts, starts, "{seats}");
+        assert_eq!(extent.time, minutes(time), "{seats}");
+        assert_eq!(extent.ruling, minutes(last), "{seats}");
+    }
+    let review = Play::open_in(format(REVIEW), 5, false, 1, &[]);
+    assert_eq!(review.talk.single(), Some(("author", seat(5))));
+    let debate = Play::open_in(format(DEBATE), 4, false, 1, &["North", "South"]);
+    assert_eq!(debate.talk.single(), None);
+}
+
+#[test]
 fn a_given_item_has_the_kind_of_the_format_and_takes_a_letter() {
     let mut play = play(DEBATE, 4, 1, &["North", "South"]);
     let kinds: Vec<_> = play

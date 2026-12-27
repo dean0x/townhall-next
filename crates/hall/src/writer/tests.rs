@@ -50,6 +50,7 @@ fn rid(value: &str) -> RequestId {
 fn opening(request: &str, question: &str) -> Request {
     Request::Open(NewTalk {
         id: rid(request),
+        format: "decision".into(),
         question: question.into(),
         options: vec!["One road".into(), "Another road".into()],
         seats: 3,
@@ -1017,11 +1018,10 @@ async fn a_step_limit_commits_without_a_request() {
 
 #[test]
 fn request_size_checks_each_limit() {
-    let open = |options: usize, families: usize| {
+    let open = |families: usize| {
         let Request::Open(mut request) = opening("open", "Which road?") else {
             panic!()
         };
-        request.options = vec!["A road".into(); options];
         request.families = vec![("oak".into(), 1); families];
         Request::Open(request)
     };
@@ -1041,8 +1041,7 @@ fn request_size_checks_each_limit() {
     };
     let mut missed = Vec::new();
     for (name, accepted, refused) in [
-        ("options", open(12, 0), open(13, 0)),
-        ("families", open(2, 50), open(2, 51)),
+        ("families", open(50), open(51)),
         ("head", say(5, 128, 0), say(5, 129, 0)),
         ("id", say(160, 0, 0), say(161, 0, 0)),
         ("bytes", say(5, 0, 1_049_276), say(5, 0, 1_049_277)),
@@ -1355,7 +1354,12 @@ fn words_in_text_are_refused_before_other_checks_and_not_echoed() {
         panic!()
     };
     family.families = vec![(first.lead.clone(), 1)];
+    let Request::Open(mut format) = opening("f", "Which trail?") else {
+        panic!()
+    };
+    format.format.clone_from(&text);
     for (request, field) in [
+        (Request::Open(format), Field::Format),
         (opening("e", &text), Field::Question),
         (Request::Open(option), Field::Option(3)),
         (Request::Open(family), Field::Family),

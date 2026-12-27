@@ -10,10 +10,10 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hall_core::engine::{
-    self, Control, Env, GiveOrder, Input, Open, Planned, Reply, Rule, Say, Silent, Stop,
+    self, Control, Env, Extent, GiveOrder, Input, Open, Planned, Reply, Rule, Say, Silent, Stop,
 };
 use hall_core::entry::{Action, Arrival, Door, EntryNo, Place, RequestId, SeatId, TalkId};
-use hall_core::format::Format;
+use hall_core::format::{Format, FormatError};
 use hall_core::integrity::{Form, TAG_ALPHABET, forms, tag, word};
 use hall_core::talk::{MAIN, Saved, Talk};
 use hall_core::text::{self, AnswerInput, Field, OptionId};
@@ -41,6 +41,7 @@ const CLEANUP_LIMIT: usize = 4096;
 
 pub struct NewTalk {
     pub id: RequestId,
+    pub format: String,
     pub question: String,
     pub options: Vec<String>,
     pub seats: u16,
@@ -118,6 +119,9 @@ pub struct Opened {
     pub entry: EntryNo,
     pub lead: String,
     pub seats: Vec<(SeatId, String, Option<String>)>,
+    pub extent: Extent,
+    /// The role with one seat, and this seat.
+    pub single: Option<(String, SeatId)>,
     pub words_saved: bool,
 }
 
@@ -155,6 +159,8 @@ pub enum Error {
     Frozen,
     #[error("This question is already open as {}. Run hall watch {} or use --again.", .0.as_str(), .0.as_str())]
     Duplicate(TalkId),
+    #[error(transparent)]
+    Format(#[from] FormatError),
     #[error("The hall already has 200 open talks. Run hall watch.")]
     Full,
     #[error("The request is not valid. Run hall watch.")]
@@ -166,7 +172,12 @@ pub enum Error {
 impl Error {
     pub fn exit(&self) -> u8 {
         match self {
-            Self::Input | Self::NoTalk | Self::Word(_) | Self::ActCode(_) | Self::Secret(_) => 2,
+            Self::Input
+            | Self::NoTalk
+            | Self::Word(_)
+            | Self::ActCode(_)
+            | Self::Secret(_)
+            | Self::Format(_) => 2,
             Self::Duplicate(_) | Self::Full => 3,
             _ => 5,
         }
@@ -650,7 +661,6 @@ struct Session {
     disk: FreeSpace,
     #[cfg(debug_assertions)]
     hooks: Hooks,
-    format: Format,
     #[cfg(test)]
     replays: std::cell::Cell<usize>,
 }
@@ -720,7 +730,6 @@ impl Session {
                 }
             }
         }
-        let format = Format::builtin("decision").map_err(|_| store::Error::Damage)?;
         Ok(Self {
             home,
             owner,
@@ -731,7 +740,6 @@ impl Session {
             disk,
             #[cfg(debug_assertions)]
             hooks,
-            format,
             #[cfg(test)]
             replays: std::cell::Cell::new(0),
         })
@@ -1035,6 +1043,7 @@ impl Session {
         let active = if let Some(id) = found {
             self.lookup(db, state, ended, &id)?
         } else {
+            let format = Format::builtin(&open.format)?;
             if !open.again
                 && let Some(id) = state.duplicate(&open.question)
             {
@@ -1047,7 +1056,7 @@ impl Session {
             let key = store::entropy().map_err(|_| Error::NotSaved)?;
             Active {
                 saved: Arc::new(Loaded {
-                    talk: Talk::new(id, self.format.clone()),
+                    talk: Talk::new(id, format),
                     key,
                     ended: false,
                 }),
@@ -1331,12 +1340,17 @@ fn deliver(home: &Path, owner: u32, active: Active, reply: Candidate) -> Respons
                 .map(|&s| (s, word(&id, Some(s), &saved.key), names.next().flatten()))
                 .collect();
             let lead = word(&id, None, &saved.key);
+            let extent = saved.talk.extent().ok_or(Error::Damaged)?;
+            let single = saved.talk.single();
+            let single = single.map(|(role, seat)| (role.to_owned(), seat));
             let words_saved = write_words(home, owner, &saved).is_ok();
             Ok(Answered::Opened(Opened {
                 id,
                 entry,
                 lead,
                 seats,
+                extent,
+                single,
                 words_saved,
             }))
         }
@@ -1435,12 +1449,17 @@ fn valid_families(families: &[(String, u16)], seats: usize) -> bool {
 
 pub fn open_fields<'a>(
     id: &'a str,
+    format: &'a str,
     question: &'a str,
     options: &'a [String],
     families: &'a [(String, u16)],
 ) -> Vec<(Field, &'a str)> {
-    [(Field::Question, question), (Field::AnswerHead, id)]
-        .into_iter()
+    let line = [
+        (Field::Format, format),
+        (Field::Question, question),
+        (Field::AnswerHead, id),
+    ];
+    line.into_iter()
         .chain(
             options
                 .iter()
@@ -1460,6 +1479,7 @@ impl Request {
         match self {
             Self::Open(open) => open_fields(
                 open.id.as_str(),
+                &open.format,
                 &open.question,
                 &open.options,
                 &open.families,
@@ -1500,7 +1520,7 @@ impl Request {
 
     fn size(&self) -> Result<usize, Error> {
         match self {
-            Self::Open(open) if open.options.len() > 12 || open.families.len() > 50 => {
+            Self::Open(open) if open.families.len() > 50 => {
                 return Err(Error::Input);
             }
             Self::Talk { id, call }

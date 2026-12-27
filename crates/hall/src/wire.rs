@@ -9,7 +9,7 @@ use serde_json::Value;
 use thiserror::Error;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 
-pub const PROTOCOL: u32 = 1;
+pub const PROTOCOL: u32 = 2;
 pub const LINE_CAP: usize = 1024 * 1024;
 pub const INCOMPATIBLE: &str =
     "The hall uses a different protocol. Run hall serve --stop. Then run the same command again.";
@@ -72,6 +72,8 @@ pub enum Command {
     ServeStop {},
     Open {
         id: String,
+        /// The name of a built-in format, never its text or a path.
+        format: String,
         question: String,
         #[serde(default)]
         options: Vec<String>,

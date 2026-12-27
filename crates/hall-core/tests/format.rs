@@ -46,11 +46,21 @@ fn changes_to_the_file_change_the_rules() {
 }
 
 #[test]
-fn a_format_name_is_not_a_file_path() {
-    assert!(matches!(
-        Format::builtin("formats/decision.toml"),
-        Err(FormatError::UnknownFormat)
-    ));
+fn only_the_exact_name_of_a_built_in_format_finds_it() {
+    let names = [
+        "decision", "review", "devil", "forecast", "cause", "debate", "retro",
+    ];
+    assert!(Format::names().eq(names));
+    for name in names {
+        assert_eq!(Format::builtin(name).unwrap().name(), name);
+    }
+    for wrong in ["", "Review", "review ", "formats/review.toml", "vote"] {
+        assert_eq!(
+            Format::builtin(wrong),
+            Err(FormatError::UnknownFormat),
+            "{wrong}"
+        );
+    }
 }
 
 #[test]

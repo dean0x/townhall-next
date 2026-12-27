@@ -859,6 +859,7 @@ impl std::error::Error for AnswerError {}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Field {
+    Format,
     Question,
     Option(usize),
     Order,
@@ -871,6 +872,7 @@ pub enum Field {
 impl fmt::Display for Field {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Format => f.write_str("format name"),
             Self::Question => f.write_str("question"),
             Self::Option(n) => write!(f, "option {n}"),
             Self::Order => f.write_str("order"),

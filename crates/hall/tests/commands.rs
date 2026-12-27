@@ -1,5 +1,7 @@
 #[path = "commands/doors.rs"]
 mod doors;
+#[path = "commands/formats.rs"]
+mod formats;
 #[path = "commands/seal.rs"]
 mod seal;
 mod support;
@@ -147,10 +149,7 @@ fn wrong_arguments_name_the_place_without_repeating_values() {
             ][..],
             "--seats",
         ),
-        (
-            &["open", "private-value", "private-value", "--seats", "3"][..],
-            "format",
-        ),
+        (&["open", "--seats", "3"][..], "format"),
         (&["read", "seat", "private-value"][..], "page or entry"),
         (&["why", "tabcd", "private-value"][..], "entry"),
         (&["order", "private-value"][..], "--talk"),
@@ -488,7 +487,7 @@ async fn watch_exits_quietly_if_its_output_pipe_closes() {
             .unwrap_or_else(|error| panic!("{error}"));
         let mut peer = BufReader::new(socket);
         peer.get_mut()
-            .write_all(b"{\"protocol\":1,\"version\":\"test\"}\n")
+            .write_all(b"{\"protocol\":2,\"version\":\"test\"}\n")
             .await
             .unwrap_or_else(|error| panic!("{error}"));
         let mut line = String::new();

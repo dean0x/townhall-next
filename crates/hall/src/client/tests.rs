@@ -2,7 +2,7 @@ use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
 use rustix::process::geteuid;
-use tokio::io::AsyncBufReadExt;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt};
 use tokio::net::UnixListener;
 
 use super::*;
@@ -118,7 +118,7 @@ async fn read_call(peer: UnixStream) -> (BufReader<UnixStream>, Vec<u8>) {
         wire::write(
             lines.get_mut(),
             &Greeting {
-                protocol: 1,
+                protocol: 2,
                 version: "test".into(),
             },
         )
@@ -126,7 +126,7 @@ async fn read_call(peer: UnixStream) -> (BufReader<UnixStream>, Vec<u8>) {
     );
     let mut hello = Vec::new();
     assert!(checked(lines.read_until(b'\n', &mut hello).await) > 0);
-    assert_eq!(checked(serde_json::from_slice::<Hello>(&hello)).protocol, 1);
+    assert_eq!(checked(serde_json::from_slice::<Hello>(&hello)).protocol, 2);
     let mut command = Vec::new();
     assert!(checked(lines.read_until(b'\n', &mut command).await) > 0);
     (lines, command)
@@ -195,6 +195,7 @@ fn an_open_keeps_its_id_until_an_answer_confirms_the_save() {
                         door: Source::Agent,
                         call: Command::Open {
                             id: String::new(),
+                            format: "decision".into(),
                             question: question.into(),
                             options: Vec::new(),
                             seats: 3,
@@ -236,6 +237,42 @@ fn an_open_keeps_its_id_until_an_answer_confirms_the_save() {
                 assert!(!files[0].exists());
             })
             .await,
+        );
+    });
+}
+
+#[test]
+fn an_older_process_gets_no_request() {
+    let (_dir, home) = home();
+    checked(runtime()).block_on(async {
+        let listener = checked(UnixListener::bind(home.dir().join("hall.sock")));
+        let client = tokio::task::spawn_blocking(move || {
+            let call_to_make = Command::Stop {
+                talk: "tabcd".into(),
+                id: String::new(),
+                reason: None,
+                lead: None,
+            };
+            let request = Request {
+                door: Source::Terminal,
+                call: call_to_make,
+            };
+            call(&home, request, |_| Ok(()))
+        });
+        let work = async {
+            let (mut peer, _) = checked(listener.accept().await);
+            let greeting = serde_json::json!({"protocol":1,"version":"0.1.0"});
+            checked(wire::write(&mut peer, &greeting).await);
+            let mut sent = Vec::new();
+            checked(peer.read_to_end(&mut sent).await);
+            assert!(sent.is_empty());
+            checked(client.await)
+        };
+        let answer = checked(timeout(Duration::from_secs(4), work).await);
+        assert_eq!(answer.exit, 5);
+        assert_eq!(
+            answer.text,
+            "The hall uses a different protocol. Run hall serve --stop. Then run the same command again."
         );
     });
 }
@@ -344,7 +381,7 @@ fn a_stop_with_lost_contact_reports_that_the_hall_is_not_open() {
                     wire::write(
                         lines.get_mut(),
                         &Greeting {
-                            protocol: 1,
+                            protocol: 2,
                             version: "test".into(),
                         },
                     )
@@ -396,6 +433,7 @@ fn again_names_another_pending_file() {
     let args = |again| {
         checked(wire::encode(&Command::Open {
             id: String::new(),
+            format: "decision".into(),
             question: "Which room?".into(),
             options: Vec::new(),
             seats: 3,
@@ -420,6 +458,7 @@ fn an_open_keeps_its_request_file_when_the_words_file_is_missing() {
         let listener = checked(UnixListener::bind(path.join("hall.sock")));
         let call = Command::Open {
             id: String::new(),
+            format: "decision".into(),
             question: "Which room?".into(),
             options: Vec::new(),
             seats: 3,

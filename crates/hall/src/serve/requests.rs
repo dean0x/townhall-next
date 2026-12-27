@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use hall_core::engine::{Control, Refusal, Reply};
+use hall_core::engine::{Control, Extent, Refusal, Reply};
 use hall_core::entry::{Place, RequestId, SeatId, TalkId};
 use hall_core::integrity::word;
 use hall_core::talk::MAIN;
@@ -220,6 +220,7 @@ impl Dispatch {
             }
             Command::Open {
                 id,
+                format,
                 question,
                 options,
                 seats,
@@ -233,6 +234,7 @@ impl Dispatch {
                     .submit(
                         Request::Open(NewTalk {
                             id: request_id(id)?,
+                            format,
                             question,
                             options,
                             seats,
@@ -694,6 +696,10 @@ fn opened(open: writer::Opened) -> Response {
         text.push('\n');
         seats.push(json!({"seat":seat,"word":word,"family":family}));
     }
+    if let Some((role, seat)) = open.single {
+        text.push_str(&format!("{seat} is the {role}.\n"));
+    }
+    text.push_str(&extent(open.extent));
     text.push_str(&format!("Run hall watch {talk}.\n"));
     if !open.words_saved {
         text.push_str("The talk was saved, but the words file was not. Run the same hall open command again.\n");
@@ -703,6 +709,30 @@ fn opened(open: writer::Opened) -> Response {
         json!({"talk":talk,"entry":open.entry,"lead":open.lead,"seats":seats,"words_saved":open.words_saved}),
     );
     answer
+}
+
+fn extent(extent: Extent) -> String {
+    let mut text = format!(
+        "At most {} starts of agents and {}. A retry adds starts, and an order can add both.\n",
+        extent.starts,
+        hours(extent.time)
+    );
+    if !extent.ruling.is_zero() {
+        text.push_str(&format!(
+            "The ruling can take {} more.\n",
+            hours(extent.ruling)
+        ));
+    }
+    text
+}
+
+fn hours(time: Duration) -> String {
+    let minutes = time.as_secs().div_ceil(60);
+    match (minutes / 60, minutes % 60) {
+        (0, minutes) => format!("{minutes} min"),
+        (hours, 0) => format!("{hours} h"),
+        (hours, minutes) => format!("{hours} h {minutes} min"),
+    }
 }
 
 fn watch_line(active: &Active) -> Result<Response> {
@@ -780,11 +810,12 @@ fn before_access(call: &Command) -> Vec<(Field, &str)> {
             .collect(),
         Command::Open {
             id,
+            format,
             question,
             options,
             families,
             ..
-        } => writer::open_fields(id, question, options, families),
+        } => writer::open_fields(id, format, question, options, families),
         Command::Say { head, body, .. } => head
             .iter()
             .map(|value| (Field::AnswerHead, value.as_str()))

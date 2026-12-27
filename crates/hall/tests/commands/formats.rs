@@ -1,0 +1,348 @@
+//! Talks of the formats through the real commands. Each answer has the form that its card prints.
+
+use crate::{Home, Value, code, json, run, say};
+
+const UNKNOWN: &str = "Unknown format. Run hall open again with one of these names: decision, review, devil, forecast, cause, debate, retro.\n";
+
+fn string(value: &Value) -> &str {
+    value.as_str().unwrap_or_else(|| panic!("Expected text."))
+}
+
+/// An open talk and the words of its seats.
+struct Table<'a> {
+    home: &'a Home,
+    talk: String,
+    words: Vec<String>,
+    opened: String,
+}
+
+impl<'a> Table<'a> {
+    fn open(home: &'a Home, args: &[&str]) -> Self {
+        let answer = json(&home.run(&[&["open", "--json"], args].concat()), 0);
+        let data = &answer["data"];
+        let seats = data["seats"].as_array().into_iter().flatten();
+        Self {
+            home,
+            talk: string(&data["talk"]).to_owned(),
+            words: seats.map(|seat| string(&seat["word"]).to_owned()).collect(),
+            opened: string(&answer["text"]).to_owned(),
+        }
+    }
+
+    /// Send the form as it stands on the card, with a value for each NUMBER, the example for each
+    /// ID, and a text for each empty line.
+    fn fill(&self, seat: usize, values: &[&str], texts: &[&str]) {
+        let card = run(self.home, &["next", &self.words[seat - 1]], 0);
+        let missing = |what: &str| -> String { panic!("No {what} for s{seat}.\n{card}") };
+        let form = card
+            .split_once("\nRUN\nhall say ")
+            .and_then(|(_, form)| form.split_once(" <<'"))
+            .and_then(|(head, rest)| Some((head, rest.split_once("'\n")?)))
+            .and_then(|(head, (end, rest))| Some((head, rest.split_once(&format!("\n{end}\n"))?)));
+        let Some((head, (body, hint))) = form else {
+            panic!("No form for s{seat}.\n{card}");
+        };
+        let mut values = values.iter();
+        let mut texts = texts.iter();
+        let mut ids = hint
+            .split(", for example ")
+            .skip(1)
+            .filter_map(|rest| rest.split(['.', ' ']).next());
+        let mut words = |line: &str| -> Vec<String> {
+            line.split(' ')
+                .map(|word| match (word, word.strip_suffix("NUMBER")) {
+                    ("ID", _) => ids.next().map_or_else(|| missing("example"), str::to_owned),
+                    (_, Some(start)) => {
+                        let value = values.next();
+                        format!(
+                            "{start}{}",
+                            value.map_or_else(|| missing("value"), |v| (*v).to_owned())
+                        )
+                    }
+                    _ => word.to_owned(),
+                })
+                .collect()
+        };
+        let head = words(head);
+        let mut lines = Vec::new();
+        for line in body.lines() {
+            let is_empty = line.starts_with("your ") && line.contains(", at most ");
+            lines.push(if is_empty {
+                texts
+                    .next()
+                    .map_or_else(|| missing("text"), |text| (*text).to_owned())
+            } else {
+                words(line).join(" ")
+            });
+        }
+        assert!(values.next().is_none() && texts.next().is_none(), "{card}");
+        let head: Vec<_> = head.iter().map(String::as_str).collect();
+        let receipt = say(self.home, head[0], &head[1..], &lines.join("\n"), 0);
+        assert!(receipt.starts_with("Saved"), "{receipt}");
+    }
+
+    fn pass(&self, seats: &[usize]) {
+        for &seat in seats {
+            let code = code(self.home, &self.words[seat - 1]);
+            say(self.home, &code, &["pass"], "", 0);
+        }
+    }
+
+    /// The present step, its round and the seats that owe an answer.
+    fn due(&self) -> (u64, u64, Vec<u64>) {
+        let due = json(&self.home.run(&["due", &self.talk, "--json"]), 0);
+        let data = &due["data"];
+        let seats = data["seats"].as_array().into_iter().flatten();
+        let number = |value: &Value| value.as_u64().unwrap_or_default();
+        let mut seats: Vec<_> = seats.map(number).collect();
+        seats.sort_unstable();
+        (number(&data["step"]), number(&data["lap"]), seats)
+    }
+
+    /// The answer has each of these parts, in this order.
+    fn shows(&self, command: &str, parts: &[&str]) {
+        let text = run(self.home, &[command, &self.talk], 0);
+        let mut rest = text.as_str();
+        for part in parts {
+            let found = rest.split_once(part);
+            assert!(found.is_some(), "{command} does not show {part:?}.\n{text}");
+            rest = found.map_or("", |(_, rest)| rest);
+        }
+    }
+}
+
+#[test]
+fn a_review_runs_from_open_to_the_result() {
+    let home = Home::new();
+    let _stop = home.stop_on_drop();
+    let question = "Is the plan of the bridge ready?";
+    let table = Table::open(&home, &["review", question, "--seats", "4"]);
+    let end = format!(
+        "\ns4 is the author.\nAt most 7 starts of agents and 1 h 15 min. A retry adds starts, and an order can add both.\nRun hall watch {}.\n",
+        table.talk
+    );
+    assert!(table.opened.ends_with(&end), "{}", table.opened);
+    assert_eq!(table.due(), (1, 1, vec![1, 2, 3]));
+    table.fill(1, &[], &["Page 2 names no load."]);
+    table.fill(2, &[], &["Page 5 names no person for the bolts."]);
+    table.pass(&[3]);
+    assert_eq!(table.due(), (2, 1, vec![4]));
+    table.fill(4, &[], &["Right. I change it.", "Wrong. Page 6 has it."]);
+    assert_eq!(table.due(), (3, 1, vec![1, 2, 3]));
+    table.fill(1, &["9", "2"], &["It decides the beams."]);
+    table.fill(2, &["6", "5"], &["Page 6 has only a team."]);
+    table.fill(3, &["6", "2"], &["It is new to me."]);
+    // A: 21 of 3 ballots. B: 9 of 3 ballots.
+    table.shows(
+        "result",
+        &[
+            "ANSWERED\n",
+            "\nOpen findings: none.\n",
+            "\nA              7.00\nB              3.00\nBallots           3\n",
+            "\nFINDING A\ne",
+            "\nFINDING B\ne",
+            "\nRun hall why ",
+        ],
+    );
+    table.shows(
+        "why",
+        &[
+            question,
+            " s1 | Page 2 names no load.\n",
+            " s2 | Page 5 names no person for the bolts.\n",
+            " s4 | Right. I change it.\n",
+            " s4 | Wrong. Page 6 has it.\n",
+            "score: A=9 B=2\n",
+            " s2 | Page 6 has only a team.\n",
+        ],
+    );
+}
+
+#[test]
+fn a_forecast_runs_from_open_to_the_result() {
+    let home = Home::new();
+    let _stop = home.stop_on_drop();
+    let question = "How many days does the paint need?";
+    let table = Table::open(&home, &["forecast", question, "--seats", "3"]);
+    let line = "\nAt most 15 starts of agents and 55 min. A retry adds starts, and an order can add both.\nRun ";
+    assert!(table.opened.contains(line), "{}", table.opened);
+    assert!(!table.opened.contains(" is the "));
+    table.fill(1, &[], &["The last wall took 6 days."]);
+    table.pass(&[2]);
+    table.fill(3, &[], &["Rain stops the work."]);
+    table.fill(1, &["6"], &["It is the same wall."]);
+    table.fill(2, &["9"], &["More rain comes."]);
+    table.fill(3, &["21"], &["The wall is wet."]);
+    table.fill(1, &[], &["The rain ended last week."]);
+    table.pass(&[2]);
+    table.fill(3, &[], &["That wall was smaller."]);
+    assert_eq!(table.due(), (3, 2, vec![1, 3]));
+    table.fill(1, &[], &["Right. It had half the size."]);
+    table.fill(3, &[], &["The wall is still wet."]);
+    table.fill(1, &["8"], &["Half the size is a fact."]);
+    table.fill(2, &["9"], &["I see no change."]);
+    table.fill(3, &["14"], &["It dries now."]);
+    table.shows(
+        "result",
+        &[
+            "ANSWERED\n",
+            "\nMiddle number of the last vote: 9.\n",
+            "First vote: middle number 9. At least half of the numbers are from 6 to 21. All are from 6 to 21. Ballots: 3.\n",
+            "Last vote: middle number 9. At least half of the numbers are from 8 to 14. All are from 8 to 14. Ballots: 3.\n",
+            "\nLOWEST NUMBER, 8\n",
+            " s1 | Half the size is a fact.\n",
+            "\nHIGHEST NUMBER, 14\n",
+            " s3 | It dries now.\n",
+            "\nRun hall why ",
+        ],
+    );
+    table.shows(
+        "why",
+        &[
+            "s1 changed its number: 6 (e",
+            "s3 changed its number: 21 (e",
+            question,
+            " s3 | The wall is still wet.\n",
+            "number: 14, because e",
+        ],
+    );
+}
+
+#[test]
+fn a_debate_runs_from_open_to_the_result() {
+    let home = Home::new();
+    let _stop = home.stop_on_drop();
+    let question = "Where does the path go?";
+    let positions = [
+        "--option",
+        "North of the lake",
+        "--option",
+        "South of the lake",
+    ];
+    let table = Table::open(
+        &home,
+        &[&["debate", question, "--seats", "4"][..], &positions].concat(),
+    );
+    let line = "\nAt most 20 starts of agents and 50 min. A retry adds starts, and an order can add both.\nRun ";
+    assert!(table.opened.contains(line), "{}", table.opened);
+    // The lot of the positions stays on the card of each seat.
+    assert!(!table.opened.contains("position"));
+    let first = [["7", "4"], ["3", "8"], ["6", "6"], ["5", "2"]];
+    for (seat, values) in (1..).zip(&first) {
+        table.fill(seat, values, &["It is my own view."]);
+    }
+    for seat in 1..=4 {
+        table.fill(seat, &[], &["This bank has a road."]);
+    }
+    table.fill(1, &[], &["That bank floods."]);
+    table.pass(&[2, 3, 4]);
+    let (step, round, owes) = table.due();
+    assert_eq!((step, round, owes.len()), (3, 2, 1));
+    let author = usize::try_from(owes[0]).unwrap_or_default();
+    table.fill(author, &[], &["Only in spring."]);
+    let last = [["8", "5"], ["4", "9"], ["6", "8"], ["6", "8"]];
+    for (seat, values) in (1..).zip(&last) {
+        table.fill(seat, values, &["The road decides it."]);
+    }
+    // First: A 21 and B 20 of 4 ballots. Last: A 24 and B 30.
+    table.shows(
+        "result",
+        &[
+            "ANSWERED\n",
+            "\nTop of the last vote: B. 3 of 4 ballots give no position more points than B.\nView against: 1 prefer A.\nOpen objections: none.\n",
+            "\nB               5.00        7.50\nA               5.25        6.00\n",
+            "\nPOSITION B\ne3 lead | South of the lake\n",
+            "\nVIEW AGAINST, for A\n",
+            " s1 | The road decides it.\n",
+            "\nRun hall why ",
+        ],
+    );
+    table.shows(
+        "why",
+        &[
+            question,
+            " | This bank has a road.\n",
+            " s1 | That bank floods.\n",
+            " | Only in spring.\n",
+            "score: A=4 B=9\n",
+        ],
+    );
+}
+
+#[test]
+fn open_refuses_wrong_numbers_with_one_reason_and_saves_nothing() {
+    let home = Home::new();
+    let _stop = home.stop_on_drop();
+    let options = |count: usize| ["--option", "One more way."].repeat(count);
+    let two = ["--option", "North", "--option", "South"];
+    let three = [&two[..], &["--option", "East"]].concat();
+    for (format, seats, more, reason) in [
+        (
+            "review",
+            "2",
+            vec![],
+            "This format takes 3 to 14 seats. Run hall open again with a number from 3 to 14 after --seats.",
+        ),
+        (
+            "debate",
+            "13",
+            two.to_vec(),
+            "This format takes 4 to 12 seats. Run hall open again with a number from 4 to 12 after --seats.",
+        ),
+        (
+            "review",
+            "4",
+            two.to_vec(),
+            "This format takes no options. Run hall open again without --option.",
+        ),
+        (
+            "forecast",
+            "3",
+            vec!["--ruling"],
+            "This format has no ruling. Run hall open again without --ruling.",
+        ),
+        (
+            "debate",
+            "4",
+            vec!["--option", "North"],
+            "This format needs at least 2 different options. Run hall open again with one --option for each.",
+        ),
+        (
+            "debate",
+            "4",
+            three,
+            "With 4 seats, this format takes at most 2 options. Run hall open again with fewer.",
+        ),
+        (
+            "decision",
+            "3",
+            options(13),
+            "With 3 seats, this format takes at most 12 options. Run hall open again with fewer.",
+        ),
+        (
+            "cause",
+            "3",
+            vec!["--width", "51"],
+            "The width is a number from 1 to 50. Run hall open again with such a number after --width.",
+        ),
+    ] {
+        let args = [&["open", format, "Which way?", "--seats", seats], &more[..]].concat();
+        assert_eq!(run(&home, &args, 2), format!("{reason}\n"), "{format}");
+    }
+    assert!(run(&home, &["watch"], 0).starts_with("No open talks."));
+}
+
+#[test]
+fn open_takes_no_unknown_name_and_no_file() {
+    let home = Home::new();
+    let _stop = home.stop_on_drop();
+    let file = home.path.with_file_name("own.toml");
+    let source = include_str!("../../../hall-core/formats/review.toml");
+    std::fs::write(&file, source).unwrap_or_else(|error| panic!("{error}"));
+    let path = file.to_str().unwrap_or_default();
+    for name in ["plan", "Review", "review.toml", path, source, ""] {
+        let args = ["open", name, "Which way?", "--seats", "4"];
+        assert_eq!(run(&home, &args, 2), UNKNOWN);
+    }
+    assert!(run(&home, &["watch"], 0).starts_with("No open talks."));
+}

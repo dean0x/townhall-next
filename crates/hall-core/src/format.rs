@@ -6,9 +6,17 @@ use std::time::Duration;
 
 use toml::{Table, Value};
 
-const BUILTIN: &str = include_str!("../formats/decision.toml");
+const BUILTIN: [(&str, &str); 7] = [
+    ("decision", include_str!("../formats/decision.toml")),
+    ("review", include_str!("../formats/review.toml")),
+    ("devil", include_str!("../formats/devil.toml")),
+    ("forecast", include_str!("../formats/forecast.toml")),
+    ("cause", include_str!("../formats/cause.toml")),
+    ("debate", include_str!("../formats/debate.toml")),
+    ("retro", include_str!("../formats/retro.toml")),
+];
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum FormatError {
     UnknownFormat,
     Syntax,
@@ -21,7 +29,12 @@ impl fmt::Display for FormatError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::UnknownFormat => {
-                f.write_str("Unknown format. Run hall open with a built-in format name.")
+                let names: Vec<_> = Format::names().collect();
+                write!(
+                    f,
+                    "Unknown format. Run hall open again with one of these names: {}.",
+                    names.join(", ")
+                )
             }
             Self::Syntax => {
                 f.write_str("Invalid format text. Run hall open with a built-in format name.")
@@ -57,11 +70,15 @@ pub struct Format {
 
 impl Format {
     pub fn builtin(name: &str) -> Result<Self, FormatError> {
-        let format = Self::parse(BUILTIN)?;
-        if format.name != name {
-            return Err(FormatError::UnknownFormat);
-        }
-        Ok(format)
+        let (_, source) = BUILTIN
+            .iter()
+            .find(|(known, _)| *known == name)
+            .ok_or(FormatError::UnknownFormat)?;
+        Self::parse(source)
+    }
+
+    pub fn names() -> impl Iterator<Item = &'static str> {
+        BUILTIN.iter().map(|(name, _)| *name)
     }
 
     pub fn parse(source: &str) -> Result<Self, FormatError> {

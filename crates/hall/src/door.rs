@@ -101,7 +101,7 @@ macro_rules! table {
 table! {
     Command::Serve {} => Any, r#"{"op":"serve"}"#, ALL;
     Command::ServeStop {} => Terminal, r#"{"op":"serve_stop"}"#, TERMINAL;
-    Command::Open { .. } => Any, r#"{"op":"open","id":"req","question":"Where?","seats":3,"width":1}"#, ALL;
+    Command::Open { .. } => Any, r#"{"op":"open","id":"req","format":"decision","question":"Where?","seats":3,"width":1}"#, ALL;
     Command::Join { .. } => Any, r#"{"op":"join","word":"s"}"#, ALL;
     Command::Next { .. } => Any, r#"{"op":"next","word":"s"}"#, ALL;
     Command::Read { .. } => Any, r#"{"op":"read","word":"s","item":{"page":1}}"#, ALL;

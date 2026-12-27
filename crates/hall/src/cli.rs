@@ -102,7 +102,7 @@ const SPECS: &[Spec] = &[
     Spec::new(
         Name::Open,
         "open",
-        "decision <question> --seats <n> [--option <text>] [--width <n>] [--ruling] [--stay] [--family <name=n>] [--again]",
+        "<format> <question> --seats <n> [--option <text>] [--width <n>] [--ruling] [--stay] [--family <name=n>] [--again]",
         &[
             ("--seats", Value),
             ("--option", Repeat),
@@ -517,22 +517,18 @@ fn build(
             }
         }
         Name::Say => say(args, input, terminal)?,
-        Name::Open => {
-            if args.position(0, "format")? != "decision" {
-                return Err("Use the decision format.".into());
-            }
-            Command::Open {
-                id: id(),
-                question: args.position(1, "question")?.to_owned(),
-                options: args.values("--option").map(str::to_owned).collect(),
-                seats: args.number("--seats")?.ok_or("Give --seats.")?,
-                width: args.number("--width")?.unwrap_or(5),
-                ruling: args.has("--ruling"),
-                stay: args.has("--stay"),
-                again: args.has("--again"),
-                families: pairs(args.values("--family"), "--family")?,
-            }
-        }
+        Name::Open => Command::Open {
+            id: id(),
+            format: args.position(0, "format")?.to_owned(),
+            question: args.position(1, "question")?.to_owned(),
+            options: args.values("--option").map(str::to_owned).collect(),
+            seats: args.number("--seats")?.ok_or("Give --seats.")?,
+            width: args.number("--width")?.unwrap_or(5),
+            ruling: args.has("--ruling"),
+            stay: args.has("--stay"),
+            again: args.has("--again"),
+            families: pairs(args.values("--family"), "--family")?,
+        },
         Name::Order => Command::Order {
             talk: talk(args.value("--talk").ok_or("Give --talk.")?)?,
             id: id(),

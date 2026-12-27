@@ -12,7 +12,7 @@ use crate::entry::{
     TrackId,
 };
 use crate::format::{
-    Count, Effect, Form, Maximum, Role, Say as SayRule, Short, Step, StepKind, Use,
+    Count, Effect, Form, Format, Maximum, Role, Say as SayRule, Short, Step, StepKind, Use,
 };
 use crate::pick::{self, Fact};
 use crate::talk::{
@@ -716,20 +716,12 @@ impl Tx<'_> {
         if let Err(fault) = check::open(f, &numbers) {
             return Ok(Refusal::Numbers(fault).into());
         }
-        let limits = f.steps().iter().try_fold(Duration::ZERO, |sum, step| {
-            if step.is_ruling() && !open.ruling {
-                return Ok(sum);
-            }
-            let n = f
-                .asked(step, open.seats, distinct)
-                .ok_or(ApplyError::Rules)?;
-            sum.checked_add(
-                step_limit(step, n, open.width)
-                    .checked_mul(u32::from(f.rounds(step)))
-                    .ok_or(ApplyError::Time)?,
-            )
-            .ok_or(ApplyError::Time)
-        })?;
+        let extent =
+            extent(f, open.seats, distinct, open.width, open.ruling).ok_or(ApplyError::Rules)?;
+        let limits = extent
+            .time
+            .checked_add(extent.ruling)
+            .ok_or(ApplyError::Time)?;
         let item = f.item().map(str::to_owned);
         let mut roster = Roster {
             seats: (1..=open.seats).filter_map(SeatId::new).collect(),
@@ -886,6 +878,53 @@ fn step_limit(step: &Step, n: u16, width: u16) -> Duration {
     step.close
         .limit
         .max(Duration::from_secs(u64::from(n.div_ceil(width)) * 180))
+}
+
+/// What a talk takes at most, if no order starts a step again.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Extent {
+    /// One start for each answer.
+    pub starts: u32,
+    pub time: Duration,
+    /// The time of the ruling, on top of the time of the seats.
+    pub ruling: Duration,
+}
+
+fn extent(format: &Format, seats: u16, given: usize, width: u16, ruling: bool) -> Option<Extent> {
+    let mut extent = Extent::default();
+    for step in format.steps() {
+        let asked = format.asked(step, seats, given)?;
+        let rounds = u32::from(format.rounds(step));
+        let limit = step_limit(step, asked, width).checked_mul(rounds)?;
+        if !step.is_ruling() {
+            extent.starts = extent.starts.checked_add(u32::from(asked) * rounds)?;
+            extent.time = extent.time.checked_add(limit)?;
+        } else if ruling {
+            extent.ruling = limit;
+        }
+    }
+    Some(extent)
+}
+
+impl Talk {
+    pub fn extent(&self) -> Option<Extent> {
+        let roster = self.roster()?;
+        let seats = u16::try_from(roster.seats.len()).ok()?;
+        extent(
+            self.format(),
+            seats,
+            distinct_given(self),
+            roster.width,
+            roster.ruling,
+        )
+    }
+
+    /// The role with one seat, and this seat.
+    pub fn single(&self) -> Option<(&str, SeatId)> {
+        let mut roles = self.format().roles().iter();
+        let (name, _) = roles.find(|(_, role)| role.is_single())?;
+        Some((name, *self.roster()?.seats.last()?))
+    }
 }
 
 impl Tx<'_> {
