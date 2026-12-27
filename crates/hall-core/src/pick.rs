@@ -5,6 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::entry::{EntryNo, SeatId};
 
 pub const FACTS_PER_CARD: usize = 36;
+/// Up to this number of seats, each seat reads every fact.
+pub const ALL_FACTS_UP_TO: usize = 12;
 const COMMON: usize = 7;
 
 pub fn lot<T: Copy + Ord>(
@@ -58,7 +60,7 @@ pub(crate) fn deal(
     named: &[EntryNo],
 ) -> BTreeMap<SeatId, Vec<EntryNo>> {
     let by_id: BTreeMap<_, _> = facts.iter().map(|f| (f.id, f)).collect();
-    if seats <= 12 {
+    if seats <= ALL_FACTS_UP_TO {
         return readers
             .iter()
             .map(|&seat| (seat, ordered.to_vec()))
