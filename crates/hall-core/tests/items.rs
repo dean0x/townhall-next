@@ -2,7 +2,7 @@
 
 pub mod support;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use hall_core::check::OpenFault;
@@ -10,9 +10,9 @@ use hall_core::engine::{Card, Control, Env, Input, Open, Refusal, Reply, Say, Si
 use hall_core::entry::{Action, Door, Entry, EntryNo, SeatId, TalkId};
 use hall_core::format::Format;
 use hall_core::integrity::format_sum;
-use hall_core::talk::{Act, ApplyError, MAIN, Outcome, Payload, Talk, apply};
+use hall_core::talk::{Act, ApplyError, MAIN, Outcome, Payload, Roster, Talk, apply};
 use hall_core::text::{AnswerError, AnswerInput, Fault, OptionId};
-use hall_core::view::{Receipt, Request, Viewer, render};
+use hall_core::view::{Receipt, Request, SeatCard, Viewer, render};
 use support::{KEY, Play, replay, rid, seat};
 
 const DECISION: &str = include_str!("../formats/decision.toml");
@@ -64,6 +64,16 @@ fn target(play: &Play, id: EntryNo) -> Option<EntryNo> {
         Payload::Say(Act::Text { target, .. }) => *target,
         _ => panic!("{id} is no text"),
     }
+}
+
+/// The seats that defend a position.
+fn defenders(play: &Play, letter: &str) -> Vec<u16> {
+    let sides = &play.talk.roster().unwrap().sides;
+    sides
+        .iter()
+        .filter(|(_, side)| side.to_string() == letter)
+        .map(|(seat, _)| seat.get())
+        .collect()
 }
 
 fn refuse(play: &mut Play, n: u16, answer: &str, fault: Fault) {
@@ -159,19 +169,24 @@ fn a_given_item_has_the_kind_of_the_format_and_takes_a_letter() {
         &format!("claim --to {north}\nNorth is level."),
         Fault::To,
     );
-    let claim = play.cast(1, "claim --to A\nNorth is level.");
+    let [writer, _] = defenders(&play, "A").try_into().unwrap();
+    let claim = play.cast(writer, "claim --to A\nNorth is level.");
     assert_eq!(target(&play, claim), Some(north));
     play.pass_due();
     assert_eq!(at(&play), (3, 1));
     // A claim is no item, so it has a number and no letter.
-    play.show(2, vec![claim]);
+    let other = defenders(&play, "B")[0];
+    play.show(other, vec![claim]);
     refuse(
         &mut play,
-        2,
+        other,
         "objection --to A\nThe slope is steep.",
         Fault::To,
     );
-    let objection = play.cast(2, &format!("objection --to {claim}\nThe slope is steep."));
+    let objection = play.cast(
+        other,
+        &format!("objection --to {claim}\nThe slope is steep."),
+    );
     assert_eq!(target(&play, objection), Some(claim));
     replay(&play.talk);
 }
@@ -249,13 +264,22 @@ fn material_with_any_name_is_on_each_card_and_can_be_named() {
 
 /// The saved rows of a talk in another format, with another width.
 fn load(talk: &Talk, format: Format, width: u16) -> Result<Talk, ApplyError> {
+    load_with(talk, format, |roster| roster.width = width)
+}
+
+/// The saved rows of a talk in another format, with a change of the open row.
+fn load_with(
+    talk: &Talk,
+    format: Format,
+    change: impl Fn(&mut Roster),
+) -> Result<Talk, ApplyError> {
     let sum = format_sum(format.source().as_bytes());
     let mut loaded = Talk::new(talk.id().clone(), format);
     for saved in talk.entries() {
         let mut row = saved.row.clone();
         if let Payload::Open(roster) = &mut row.data.value {
             roster.format_sum = sum;
-            roster.width = width;
+            change(roster);
         }
         let entry = Entry {
             row,
@@ -535,24 +559,26 @@ fn an_objection_to_an_equal_claim_goes_to_the_author_of_the_first_one() {
     for n in 1..=4 {
         play.cast(n, "score A=8 B=3\nNorth is level.");
     }
-    let north = play.cast(1, "claim --to A\nIt is cheap.");
-    let same = play.cast(2, "claim --to A\nIt is cheap.");
-    let south = play.cast(3, "claim --to B\nIt is cheap.");
+    let [one, two] = defenders(&play, "A").try_into().unwrap();
+    let [three, four] = defenders(&play, "B").try_into().unwrap();
+    let north = play.cast(one, "claim --to A\nIt is cheap.");
+    let same = play.cast(two, "claim --to A\nIt is cheap.");
+    let south = play.cast(three, "claim --to B\nIt is cheap.");
     play.pass_due();
     assert_eq!(at(&play), (3, 1));
-    play.show(4, vec![north, same, south]);
+    play.show(four, vec![north, same, south]);
     let texts = format!(
         "objection --to {same}\nThe gate costs money.\n---\nobjection --to {south}\nThe bridge costs money."
     );
-    let first = play.cast(4, &texts);
+    let first = play.cast(four, &texts);
     let second = EntryNo::new(first.get() + 1).unwrap();
     assert_eq!(target(&play, first), Some(north));
     // The same words for another position are another claim.
     assert_eq!(target(&play, second), Some(south));
     play.pass_due();
     assert_eq!(at(&play), (3, 2));
-    assert_eq!(debts(&play), [(first, 1), (second, 3)]);
-    assert_eq!(due(&play), BTreeSet::from([1, 3]));
+    assert_eq!(debts(&play), [(first, one), (second, three)]);
+    assert_eq!(due(&play), BTreeSet::from([one, three]));
     replay(&play.talk);
 }
 
@@ -714,4 +740,154 @@ fn a_forecast_with_too_few_last_votes_has_no_middle_number() {
     );
     assert!(!result.contains("EST NUMBER"), "{result}");
     replay(&play.talk);
+}
+
+fn relay_card(play: &Play, n: u16) -> String {
+    let card = Request::RelayCard(SeatCard {
+        seat: seat(n),
+        key: &KEY,
+        wait: false,
+        elapsed: Duration::ZERO,
+    });
+    render(&play.talk, MAIN, Viewer::Seat(seat(n)), card)
+        .unwrap()
+        .text
+}
+
+/// Each seat votes for the first position.
+fn vote_for_a(play: &mut Play, seats: u16, options: usize) {
+    let zeros: Vec<_> = (1..options)
+        .map(|i| format!(" {}=0", OptionId::new(i).unwrap()))
+        .collect();
+    for n in 1..=seats {
+        play.cast(n, &format!("score A=8{}\nIt is level.", zeros.concat()));
+    }
+}
+
+#[test]
+fn each_position_has_two_defenders_and_no_seat_defends_another_one() {
+    const NAMES: [&str; 6] = ["North", "South", "East", "West", "Hill", "Lake"];
+    for seats in 4..=12 {
+        for count in 2..=usize::from(seats) / 2 {
+            let mut play = play(DEBATE, seats, seats, &NAMES[..count]);
+            for n in 1..=seats {
+                assert!(!relay_card(&play, n).contains("You defend"));
+            }
+            vote_for_a(&mut play, seats, count);
+            assert_eq!(at(&play), (2, 1));
+            let mut found = 0;
+            for i in 0..count {
+                let letter = OptionId::new(i).unwrap().to_string();
+                let own = defenders(&play, &letter);
+                assert!(own.len() >= 2, "{seats} {count} {letter}: {own:?}");
+                found += own.len();
+                for n in own {
+                    let card = relay_card(&play, n);
+                    let start = format!("You are seat s{n}. You defend position {letter}.\n");
+                    let form = format!("\nclaim --to {letter}\nyour text, ");
+                    assert!(card.contains(&start) && card.contains(&form), "{card}");
+                    for other in (0..count).filter(|&other| other != i) {
+                        let other = OptionId::new(other).unwrap();
+                        let claim = format!("claim --to {other}\nIt is cheap.");
+                        refuse(&mut play, n, &claim, Fault::To);
+                    }
+                    let wrong = Reply::Refused(Refusal::Answer(AnswerError::Form(Fault::To)));
+                    let viewer = Viewer::Seat(seat(n));
+                    let receipt = render(&play.talk, MAIN, viewer, Request::RelayReceipt(wrong));
+                    let text = receipt.unwrap().text;
+                    let line = text.lines().last().unwrap();
+                    assert_eq!(line, format!("claim --to {letter}"));
+                    let mut play = play.clone();
+                    play.cast(n, &format!("{line}\nIt is cheap."));
+                }
+            }
+            assert_eq!(found, usize::from(seats));
+        }
+    }
+}
+
+#[test]
+fn equal_positions_get_no_defenders_of_their_own() {
+    let options = ["North", "South", "north."];
+    let play = play(DEBATE, 7, 1, &options);
+    let counts = ["A", "B", "C"].map(|letter| defenders(&play, letter).len());
+    assert_eq!(counts, [4, 3, 0]);
+}
+
+#[test]
+fn the_lot_deals_the_positions() {
+    let sides = |seed| defenders(&play(DEBATE, 12, seed, &["North", "South"]), "A");
+    let all: BTreeSet<_> = (1..=8).map(sides).collect();
+    assert!(all.len() > 4, "{all:?}");
+}
+
+#[test]
+fn no_join_order_or_restart_changes_the_position_of_a_seat() {
+    let mut play = play(DEBATE, 7, 3, &["North", "South", "East"]);
+    let sides = play.talk.roster().unwrap().sides.clone();
+    let has_same_sides = |play: &Play| {
+        assert!(play.talk.roster().unwrap().sides == sides);
+        for (n, side) in &sides {
+            let form = format!("\nclaim --to {side}\n");
+            let card = relay_card(play, n.get());
+            assert!(card.contains(&form), "{form}{card}");
+        }
+    };
+    for n in (1..=7).rev() {
+        let reply = play.send(Input::Join {
+            track: MAIN,
+            seat: seat(n),
+            family: Some("oak"),
+            door: Door::Relay,
+        });
+        assert!(matches!(reply, Reply::Joined(_)));
+    }
+    vote_for_a(&mut play, 7, 3);
+    has_same_sides(&play);
+    // Such an order starts the vote again.
+    assert!(matches!(play.order(None), Reply::Ordered { .. }));
+    assert_eq!(at(&play), (1, 1));
+    vote_for_a(&mut play, 7, 3);
+    has_same_sides(&play);
+    for (n, side) in &sides {
+        play.cast(n.get(), &format!("claim --to {side}\nIt is cheap."));
+    }
+    assert_eq!(at(&play), (3, 1));
+    let card = relay_card(&play, 1);
+    let start = format!(
+        "You are seat s1. You defend position {}.\n",
+        sides[&seat(1)]
+    );
+    assert!(card.contains(&start), "{card}");
+    assert!(matches!(play.order(Some("claims")), Reply::Ordered { .. }));
+    has_same_sides(&play);
+    assert!(matches!(
+        play.order(Some("first_vote")),
+        Reply::Ordered { .. }
+    ));
+    vote_for_a(&mut play, 7, 3);
+    has_same_sides(&play);
+    play.pass_due();
+    play.pass_due();
+    assert_eq!(at(&play), (4, 1));
+    assert!(!relay_card(&play, 1).contains("You defend"));
+    replay(&play.talk);
+}
+
+#[test]
+fn a_saved_talk_has_positions_only_if_its_format_deals_them() {
+    let debate = play(DEBATE, 4, 1, &["North", "South"]).talk;
+    let sides = debate.roster().unwrap().sides.clone();
+    let loaded = |talk: &Talk, sides: &BTreeMap<_, _>| {
+        let change = |roster: &mut Roster| roster.sides.clone_from(sides);
+        load_with(talk, talk.format().clone(), change).err()
+    };
+    let refused = Some(ApplyError::Row);
+    assert_eq!(loaded(&debate, &sides), None);
+    assert_eq!(loaded(&debate, &BTreeMap::new()), refused);
+    let stranger = BTreeMap::from([(seat(5), OptionId::new(0).unwrap())]);
+    assert_eq!(loaded(&debate, &stranger), refused);
+    let decision = Play::open(4, false, 1).talk;
+    assert_eq!(loaded(&decision, &BTreeMap::new()), None);
+    assert_eq!(loaded(&decision, &sides), refused);
 }

@@ -731,13 +731,14 @@ impl Tx<'_> {
             .ok_or(ApplyError::Time)
         })?;
         let item = f.item().map(str::to_owned);
-        let roster = Roster {
+        let mut roster = Roster {
             seats: (1..=open.seats).filter_map(SeatId::new).collect(),
             width: open.width,
             ruling: open.ruling,
             stay: open.stay,
             run_limit: f.limit().max(limits),
             format_sum: crate::integrity::format_sum(f.source().as_bytes()),
+            sides: BTreeMap::new(),
         };
         let place = Place {
             track: MAIN,
@@ -745,6 +746,7 @@ impl Tx<'_> {
             step: 1,
             lap: 1,
         };
+        roster.sides = draw_sides(&self.talk, &roster, place, distinct, self.env.seed);
         let id = self.push(
             place,
             0,
@@ -1428,6 +1430,12 @@ fn checked_act<'a>(
                         |kind: &str| !owed && talk.format().use_of(kind) == Some(Use::Item);
                     let target = match (to.as_deref(), p.to) {
                         (None, None) => None,
+                        // A seat writes only for the item that it got.
+                        (Some(_), Some(Target::Option(label)))
+                            if step.deal.is_some() && talk.side(code.seat) != Some(label) =>
+                        {
+                            return Err(Fault::To.into());
+                        }
                         (Some(kind), Some(target))
                             if has_letter(kind) == matches!(target, Target::Option(_)) =>
                         {
@@ -1757,6 +1765,31 @@ fn role_seats<'a>(talk: &Talk, def: &Step, roster: &'a Roster) -> &'a [SeatId] {
     } else {
         many
     }
+}
+
+/// Each seat of the step that deals gets one item. The lot goes around the items, so each item gets
+/// as many seats as another one, or one more.
+fn draw_sides(
+    talk: &Talk,
+    roster: &Roster,
+    place: Place,
+    items: usize,
+    seed: &[u8; 32],
+) -> BTreeMap<SeatId, OptionId> {
+    let mut steps = talk.format().steps().iter();
+    let Some(def) = steps.find(|step| step.deal.is_some()) else {
+        return BTreeMap::new();
+    };
+    let labels: Vec<_> = (0..items).filter_map(OptionId::new).collect();
+    pick::lot(
+        seed,
+        &domain("sides", place, None),
+        role_seats(talk, def, roster).iter().copied(),
+        |s| u64::from(s.get()),
+    )
+    .into_iter()
+    .zip(labels.into_iter().cycle())
+    .collect()
 }
 
 fn silent(talk: &Talk, place: Place, seat: SeatId) -> bool {

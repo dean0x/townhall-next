@@ -54,6 +54,9 @@ pub struct Roster {
     pub stay: bool,
     pub run_limit: Duration,
     pub format_sum: [u8; 32],
+    /// The item that each seat defends, if a step of the format deals them.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sides: BTreeMap<SeatId, OptionId>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -309,6 +312,11 @@ impl Talk {
             return None;
         };
         Some(open)
+    }
+
+    /// The item that this seat defends.
+    pub(crate) fn side(&self, seat: SeatId) -> Option<OptionId> {
+        self.roster()?.sides.get(&seat).copied()
     }
 
     pub fn question(&self) -> Option<EntryNo> {
@@ -618,10 +626,13 @@ pub(crate) fn apply_saved(talk: &mut Talk, entry: Saved) -> Result<(), ApplyErro
         (A::Open(_), P::Open(roster)) if talk.open.is_none() => {
             let (low, high) = talk.format.seat_range();
             let count = u16::try_from(roster.seats.len()).map_err(|_| ApplyError::Row)?;
+            let deals = talk.format.steps().iter().any(|step| step.deal.is_some());
             if (row.place.run, row.place.step, row.place.lap) != (0, 1, 1)
                 || !(low..=high).contains(&count)
                 || !(1..=MOST_WIDTH).contains(&roster.width)
                 || roster.seats.iter().collect::<BTreeSet<_>>().len() != usize::from(count)
+                || roster.sides.is_empty() == deals
+                || roster.sides.keys().any(|seat| !roster.seats.contains(seat))
                 || roster.format_sum
                     != crate::integrity::format_sum(talk.format.source().as_bytes())
             {

@@ -828,6 +828,12 @@ impl View<'_> {
                 );
             }
         }
+        // A vote is the own view of a seat, so its card does not name the side.
+        if def.kind != StepKind::Vote
+            && let (Some(side), Some(item)) = (self.talk.side(seat), self.talk.format().item())
+        {
+            write!(text, " You defend {item} {side}.")?;
+        }
         if card.voted {
             text.push_str("\nYou have voted. You can stop here.");
         }
@@ -1121,6 +1127,14 @@ impl View<'_> {
         self.talk.format().use_of(kind) == Some(Use::Item)
     }
 
+    /// The item that a step deals to this seat.
+    fn dealt(&self, def: &Step) -> Option<OptionId> {
+        let Viewer::Seat(seat) = self.viewer else {
+            return None;
+        };
+        def.deal.as_ref().and_then(|_| self.talk.side(seat))
+    }
+
     /// An agent can copy this line, so it has no real number for a vote.
     fn example(&self) -> Option<Example> {
         let Viewer::Seat(seat) = self.viewer else {
@@ -1130,7 +1144,8 @@ impl View<'_> {
         if !plan.eligible.contains(&seat) {
             return None;
         }
-        let rule = say_rule(step(self.talk, place.step)?, place.lap)?;
+        let def = step(self.talk, place.step)?;
+        let rule = say_rule(def, place.lap)?;
         let kind = &rule.kind;
         let (line, number) = match &rule.form {
             Form::Score {
@@ -1149,7 +1164,8 @@ impl View<'_> {
                         format!("{kind} --to {}", debt.objection)
                     }
                     Some(to) if self.is_item(to) => {
-                        format!("{kind} --to {}", plan.options.first()?.label)
+                        let first = || plan.options.first().map(|line| line.label);
+                        format!("{kind} --to {}", self.dealt(def).or_else(first)?)
                     }
                     Some(to) => {
                         let facts = plan.facts.by_seat.get(&seat)?;
@@ -1273,7 +1289,11 @@ fn template(view: &View<'_>, card: &Card<'_>, def: &Step) -> Result<Template, Vi
                 (rule.kind.clone(), list(parts, "---\n"))
             } else {
                 let target = match to.as_deref() {
-                    Some(to) if view.is_item(to) => format!(" --to {}", to.to_uppercase()),
+                    Some(to) if view.is_item(to) => {
+                        let name = || to.to_uppercase();
+                        let label = view.dealt(def).map(|label| label.to_string());
+                        format!(" --to {}", label.unwrap_or_else(name))
+                    }
                     Some(to) => {
                         let example = example(view.target(card.facts, to));
                         hint.insert_str(0, &format!("The ID after --to is one {to}{example}.\n"));

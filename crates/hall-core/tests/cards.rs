@@ -8,7 +8,7 @@ use std::time::Duration;
 use hall_core::check::check;
 use hall_core::engine::{Input, Open, Reply};
 use hall_core::entry::{Action, Door, EntryNo};
-use hall_core::format::Format;
+use hall_core::format::{Form, Format, Maximum, Say};
 use hall_core::talk::{MAIN, Outcome, Talk};
 use hall_core::text::print;
 use hall_core::view::{CliCard, Data, Output, Request, SeatCard, Viewer, render};
@@ -555,8 +555,10 @@ fn a_card_says_why_a_seat_owes_an_answer_only_if_it_is_true() {
     for n in 1..=4 {
         debate.cast(n, "score A=8 B=2\nNorth is level.");
     }
-    let claims: Vec<_> = (1..=4)
-        .map(|n| debate.cast(n, &format!("claim --to B\nReason {n} for the south.")))
+    let sides = debate.talk.roster().unwrap().sides.clone();
+    let claims: Vec<_> = sides
+        .iter()
+        .map(|(n, side)| debate.cast(n.get(), &format!("claim --to {side}\nIt is good for {n}.")))
         .collect();
     read(&mut debate, 1);
     let objection = debate.cast(1, &format!("objection --to {}\nIt is steep.", claims[1]));
@@ -659,17 +661,17 @@ fn long_text(tag: &str, chars: usize) -> String {
     start + &rest + "."
 }
 
-#[test]
-fn a_full_review_fits_on_its_cards() {
-    let format = Format::parse(REVIEW).unwrap();
+/// A talk with the longest question.
+fn open_long(source: &str, seats: u16, options: &[&str]) -> Play {
+    let format = Format::parse(source).unwrap();
     assert_eq!(check(&format), []);
-    let mut play = play(REVIEW, 14, &[]);
+    let mut play = Play::open(3, false, 1);
     play.talk = Talk::new(play.talk.id().clone(), format);
     let opened = play.send(Input::Open(Open {
         id: rid("open"),
         question: &long_text("Is it ready?", 800),
-        options: &[],
-        seats: 14,
+        options,
+        seats,
         width: 5,
         ruling: false,
         stay: false,
@@ -677,6 +679,12 @@ fn a_full_review_fits_on_its_cards() {
         door: Door::Terminal,
     }));
     assert_eq!(opened.exit(), 0);
+    play
+}
+
+#[test]
+fn a_full_review_fits_on_its_cards() {
+    let mut play = open_long(REVIEW, 14, &[]);
     for n in 1..=13 {
         let texts: Vec<_> = (1..=3)
             .map(|i| long_text(&format!("{n}.{i}"), 400))
@@ -748,4 +756,131 @@ fn a_full_review_fits_on_its_cards() {
     let size = card.chars().count();
     assert!(size > 40_000 && size < 46_000, "{size}");
     play.cast(13, &filled(&card, "Each one needs a source."));
+}
+
+/// The longest answer that a seat can write from its card.
+fn longest(play: &Play, n: u16, card: &str) -> String {
+    let (place, plan) = play.talk.current(MAIN).unwrap();
+    let step = &play.talk.format().steps()[usize::from(place.step) - 1];
+    let mut rules = step.say.iter();
+    let rule = rules.find(|rule| rule.lap.is_none_or(|lap| lap == place.lap));
+    let Say {
+        kind,
+        max,
+        form,
+        because,
+        ..
+    } = rule.unwrap();
+    let own = play.talk.card(MAIN, seat(n), &KEY, false).unwrap();
+    let cited = because.as_ref().map_or_else(String::new, |because| {
+        let ids = own.facts.iter().take(usize::from(because.max));
+        let ids: Vec<_> = ids.map(ToString::to_string).collect();
+        format!(" --because {}", ids.join(","))
+    });
+    match form {
+        Form::Score { range, reason, .. } => {
+            let scores: Vec<_> = plan
+                .options
+                .iter()
+                .map(|line| format!("{}={}", line.label, range.1))
+                .collect();
+            let reason = long_text("Why", usize::from(*reason));
+            format!("{kind} {}{cited}\n{reason}", scores.join(" "))
+        }
+        Form::Number { reason } => {
+            let reason = long_text("Why", usize::from(*reason));
+            format!("{kind} 1000000000000{cited}\n{reason}")
+        }
+        Form::Text { chars, to, .. } => {
+            let targets: Vec<_> = match (max, to) {
+                (Maximum::Debts, _) => own
+                    .debts
+                    .iter()
+                    .map(|debt| format!(" --to {}", debt.objection))
+                    .collect(),
+                (Maximum::Fixed(max), None) => vec![String::new(); usize::from(*max)],
+                (Maximum::Fixed(max), Some(_)) => {
+                    let line = card.lines().find(|line| line.contains(" --to ")).unwrap();
+                    let word = line.split(' ').nth(2).unwrap();
+                    let target = match word {
+                        "ID" => example(card, "The ID after --to is one ").unwrap(),
+                        "OPTION" | "CAUSE" => "A",
+                        side => side,
+                    };
+                    vec![format!(" --to {target}"); usize::from(*max)]
+                }
+            };
+            let texts: Vec<_> = (1..)
+                .zip(targets)
+                .map(|(i, target)| {
+                    let text = long_text(&format!("{n}.{i}"), usize::from(*chars));
+                    // Only a text with a target or a fact has its own first line.
+                    if i > 1 && target.is_empty() && cited.is_empty() {
+                        return text;
+                    }
+                    format!("{kind}{target}{cited}\n{text}")
+                })
+                .collect();
+            texts.join("\n---\n")
+        }
+        Form::Pick { .. } => panic!("No seat writes a ruling"),
+    }
+}
+
+#[test]
+fn a_card_with_the_longest_texts_is_not_larger_than_the_checker_says() {
+    let given = ["North", "South", "East", "West", "Hill", "Lake"];
+    let given = given.map(|name| long_text(name, 400));
+    let given: Vec<_> = given.iter().map(String::as_str).collect();
+    for (source, seats, options) in [
+        (DECISION, 50, &[][..]),
+        (FORECAST, 7, &[]),
+        (FORECAST, 50, &[]),
+        (DEVIL, 14, &[]),
+        (DEBATE, 12, &given),
+        (RETRO, 20, &[]),
+    ] {
+        let mut play = open_long(source, seats, options);
+        let name = play.talk.format().name().to_owned();
+        let mut largest = 0;
+        for _ in 0..8 {
+            for n in due(&play) {
+                let card = read(&mut play, n);
+                let first = play
+                    .talk
+                    .card(MAIN, seat(n), &KEY, false)
+                    .unwrap()
+                    .own_first;
+                let texts = play
+                    .talk
+                    .entries()
+                    .filter(|row| row.n.get() > 1 && Some(row.n) != first)
+                    .filter_map(|row| Some((row, row.body.as_deref()?)));
+                // The checker counts 50 characters for a title, 12 for the mark of a line, and
+                // 3,000 for all that is no text of the step.
+                let mut rest = card.chars().count();
+                largest = largest.max(rest);
+                for (row, body) in texts {
+                    let printed = print(row.n, row.author(), body);
+                    if card.contains(&printed) {
+                        let size = printed.chars().count();
+                        assert!(size <= body.chars().count() + 8 * 12, "{printed}");
+                        rest = rest.saturating_sub(size + 50);
+                    }
+                }
+                assert!(rest <= 3_000, "{name}: {rest}\n{card}");
+                let answer = longest(&play, n, &card);
+                let reply = play.say(&play.code(n), &answer);
+                assert!(
+                    matches!(reply, Reply::Saved(_)),
+                    "{name} {reply:?}\n{answer}"
+                );
+            }
+            if play.talk.result(MAIN).is_some() {
+                break;
+            }
+        }
+        assert!(play.talk.result(MAIN).is_some(), "{name}");
+        assert!(largest > 9_000 && largest < 46_000, "{name}: {largest}");
+    }
 }
