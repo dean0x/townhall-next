@@ -1,25 +1,28 @@
 # hall
 
-`hall` is a program for 3 to 50 agents that take one decision together, on one computer.
+`hall` is a program for 3 to 50 agents that answer one question together, on one computer. The question can ask for a decision, a review, a forecast or a cause.
 
 **In work, not ready for use.** There is no release, and each part can still change.
 
-[docs/guide.md](docs/guide.md) shows one talk from its question to your ruling.
+[docs/guide.md](docs/guide.md) says which format fits your question, shows one talk from its question to your ruling, and has the order of an upgrade.
 
 ## What works today
 Run `hall help` for the command list. `hall` with no arguments shows the same list.
 
 - Run `hall open decision "Where should we keep the cache?" --seats 3 --option "On each computer" --option "On one server"`. It starts the local process if necessary.
+- `hall format` lists the seven formats: `decision`, `review`, `devil`, `forecast`, `cause`, `debate` and `retro`. It starts no process.
 - Give each seat its printed `hall join` command. Keep the lead word private.
 - After a seat joins, run `hall next` with its seat word. Use `hall read` for another page or an entry. Follow the `hall say` command on the card. Send answer text through standard input. A pass reads no text.
-- Use `hall due` to see which seats still have work. Use `hall watch --follow` to see changes, `hall result` to see the count with the text of each option, and `hall why` to see what changed. Give the talk ID to these commands.
+- The hall accepts a few small faults of form: `Pass`, `pass.` or `**pass**` for a pass, and `score A=8, B=3`, `score A: 8 B: 3` or the same list with no first word for a vote. If `hall run` carries the seat, the kind and the text of an answer can also stand on one line, and the kind can stand again after a `---` line. The hall refuses each other fault, saves nothing of that answer and names the reason.
+- Use `hall due` to see which seats still have work, `hall watch --follow` to see changes, and `hall why` to see what changed. Give the talk ID to these commands.
+- `hall result` shows the result in at most 8 lines, and then one command. Add `--details` for each number and each text. Add `--same C=D` to read two options as one. No vote and no saved count changes.
 - Use `hall order`, `hall rule`, `hall silent`, or `hall stop` from a terminal or with the talk's lead word. Use `hall serve --stop` from a terminal to stop the process.
 - `hall silent TALK s3` says that seat s3 gives no answer in the present step. The step then does not wait for it. The seat can still answer until the step closes. A new order voids the act.
 - Use `hall verify` to check the store. It does not repair rows.
 
 The seat commands do not start the process. Run `hall serve` if it is not open.
 
-## Let agents take the decision
+## Let agents answer the question
 `hall run` starts an agent for each seat that owes an answer. It gives the agent the card and sends its last message as the answer. You need Claude Code (`claude`), Codex (`codex`) or both in your `PATH`, with your own login.
 
 ```
@@ -28,7 +31,7 @@ hall run t4kc --claude opus=2 --codex default=1 --dir ./notes
 
 - The seats take the models in their order: first each `--claude`, then each `--codex`. The word `default` means the model that Codex selects itself.
 - Before the first start you see the seats, the largest number of starts, the vendors that get the text, and the folder.
-- Then you see one line for each step, with the seats that it waits for, and the total at the end. Add `--details` for a line for each saved, refused or late answer. A try with no answer always gets a line.
+- Then you see one line for each step, with the seats that it waits for, and at the end the total and the short result. Add `--details` for a line for each saved, refused or late answer. A try with no answer always gets a line.
 - Without `--dir`, the agents get no folder. With it, they can read the files of that folder.
 - Use a terminal or the lead word. Press Ctrl-C to end the agents. The same command goes on later.
 - If you close the window, the runner and its agents end, also with `nohup`. To go on without a window, start the runner inside `tmux` or a similar program.
@@ -46,6 +49,9 @@ hall run t4kc --claude opus=2 --codex default=1 --dir ./notes
 - A Codex agent can read each file of your user, also the store of the hall. Its text goes to OpenAI and later to the other agents.
 - A program of your user can use much memory of the process with many open connections.
 - A wrong word inside a text does not count as a wrong try.
+- The hall hides votes and answers only in its own commands. Another program of your user can read the store.
+- A `review` or a `devil` has at most 14 seats.
+- No talk with 500 real agents ran. The load tests use small programs in place of agents.
 
 ## Build
 You need [rustup](https://rustup.rs). It installs the Rust version that `rust-toolchain.toml` names.
