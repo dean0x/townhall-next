@@ -221,6 +221,12 @@ impl Stage {
         }
     }
 
+    /// This folder comes first in the PATH of each program of the test.
+    #[cfg(target_os = "macos")]
+    pub fn first_folder(&self) -> &Path {
+        self.bin.path()
+    }
+
     pub fn open(&self, question: &str, options: [&str; 2], seats: usize, stay: bool) -> Talk {
         let seats = seats.to_string();
         let mut args = vec!["open", "decision", question, "--seats", &seats, "--json"];

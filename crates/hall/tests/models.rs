@@ -22,10 +22,14 @@ use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpListener};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
+use rustix::process::{Pid, Signal, kill_process};
+
 use evidence::{COMMANDS, Log, Row, Seen, Verdict, holds, judge};
+#[cfg(target_os = "macos")]
+use rehearsal::killed;
 use small::Arm;
 use stage::{Agent, OUT, Permit, Run, STARTS, Stage, find, hide, wait_all};
 
@@ -148,6 +152,15 @@ fn small_model_arms() -> Run<()> {
     small::arms("small_model_arms")
 }
 
+/// Does the seat of a killed runner wait for its real agent, and how much memory does one need?
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "starts a real model"]
+fn killed_codex() -> Run<()> {
+    let mut permit = Permit::new("killed_codex", killed::CAP, killed::LEAST, &["codex"])?;
+    killed::run(&mut permit)
+}
+
 fn sealed(is_sealed: bool) -> Run<()> {
     if is_sealed {
         Ok(())
@@ -237,6 +250,7 @@ impl Place {
             .args(["--ignored", "--exact", test, "--nocapture"])
             .env_clear()
             .env("HOME", self.dir.path())
+            .env("HALL_TEST_PAUSE_MS", "1")
             .env(
                 "PATH",
                 format!("{}:/usr/bin:/bin", self.path("bin").display()),
@@ -247,7 +261,27 @@ impl Place {
         if let Some(out) = out {
             command.env(OUT, out);
         }
-        support::output(&mut command)
+        self.output(&mut command)
+    }
+
+    /// Wait for the test. At the time limit ask it to stop, because only it can end its agents.
+    fn output(&self, command: &mut Command) -> Output {
+        let files = ["stdout", "stderr"].map(|name| self.path(name));
+        let [stdout, stderr] = files.each_ref().map(|path| fs::File::create(path).unwrap());
+        let child = command.stdin(Stdio::null()).stdout(stdout).stderr(stderr);
+        let mut test = support::Process(child.spawn().unwrap());
+        let has_ended = support::wait_until(|| test.0.try_wait().unwrap().is_some());
+        if !has_ended {
+            kill_process(Pid::from_child(&test.0), Signal::TERM).unwrap();
+        }
+        let status = test.wait();
+        let [stdout, stderr] = files.map(|path| fs::read(path).unwrap());
+        assert!(has_ended, "Too slow: {}", support::text(&stdout));
+        Output {
+            status,
+            stdout,
+            stderr,
+        }
     }
 
     fn starts(&self) -> usize {
@@ -279,9 +313,11 @@ impl Place {
 }
 
 /// Each test that can start a real model, and the most starts of each one.
-const CAPS: [(&str, u64); 5] = [
+const CAPS: &[(&str, u64)] = &[
     ("bash_rule", 1),
     ("rehearsal", 48),
+    #[cfg(target_os = "macos")]
+    ("killed_codex", 4),
     ("small_model", 20),
     ("small_model_with_material", 20),
     ("small_model_arms", 20),
