@@ -1,0 +1,55 @@
+format  = "debate"
+version = 1
+purpose = "Give each position a defender. Then see which position is the strongest."
+limit   = "4h"
+laps    = 2
+
+[roles.member]
+seats = [4, 12]
+
+[[step]]
+name  = "first_vote"
+kind  = "vote"
+who   = "member"
+brief = "Give each position a number from 0 to 10. 10 is the best. This is your own view. Give your reason in one or two sentences."
+show  = ["position"]
+say   = [{ kind = "score", form = "score", on = "position", range = [0, 10], reason = 300 }]
+close = { when = "all", need = 2, limit = "10m", short = "stop" }
+
+[[step]]
+name  = "claims"
+kind  = "collect"
+who   = "member"
+deal  = "position"
+brief = "Defend the position that you got, also if you do not agree with it. Write your strongest claim for it."
+show  = ["position"]
+say   = [{ kind = "claim", to = "position", max = 1, chars = 400 }]
+close = { when = "all", need = 2, limit = "10m", short = "stop" }
+
+[[step]]
+name  = "objections"
+kind  = "discuss"
+who   = "member"
+brief = [
+  "Say what is wrong with a claim for another position. Or pass.",
+  "Answer the objections that are given to you. Say it if an objection is right.",
+]
+show  = ["objection", "answer", "claim", "position"]
+say   = [
+  { lap = 1, kind = "objection", effect = "against", to = "claim", max = 2, chars = 300 },
+  { lap = 2, kind = "answer", effect = "answer", to = "objection", max = "debts", chars = 300 },
+]
+close = { when = "all", need = 0, limit = "10m", short = "go_on" }
+again = { to = "objections", while = "new" }
+
+[[step]]
+name  = "last_vote"
+same  = "first_vote"
+brief = "Forget the position that you got. Read the claims, the objections and the answers. Then give each position a number from 0 to 10 again."
+show  = ["objection", "answer", "claim", "position"]
+close = { when = "all", need = "half", limit = "10m", short = "stop" }
+
+[result]
+count = "points"
+shift = ["first_vote", "last_vote"]
+lists = ["against", "open_objections"]

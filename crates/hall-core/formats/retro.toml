@@ -1,0 +1,39 @@
+format  = "retro"
+version = 1
+purpose = "Look back on finished work. Choose the changes for the next time."
+limit   = "4h"
+laps    = 1
+
+[roles.member]
+seats = [3, 20]
+
+[[step]]
+name  = "events"
+kind  = "collect"
+who   = "member"
+brief = "Write what cost time or saved time in this work. Give the source. Do not propose a change yet."
+say   = [{ kind = "event", max = 3, chars = 300 }]
+close = { when = "all", need = 2, limit = "15m", short = "stop" }
+
+[[step]]
+name  = "actions"
+kind  = "collect"
+who   = "member"
+brief = "Propose a change for the next time. Say who does it, and which event it prevents. If you have no change, pass."
+show  = ["event"]
+say   = [{ kind = "action", max = 2, chars = 300 }]
+close = { when = "all", need = 2, limit = "15m", short = "stop" }
+
+[[step]]
+name  = "vote"
+kind  = "vote"
+who   = "member"
+brief = "Give each action a number from 0 to 10. 10 = do it next time. 0 = not worth the work. Give your reason in one or two sentences."
+show  = ["action", "event"]
+say   = [{ kind = "score", form = "score", on = "action", range = [0, 10], because = { kind = "event", max = 3 }, reason = 300 }]
+close = { when = "all", need = "half", limit = "10m", short = "stop" }
+
+[result]
+count = "each"
+shift = ["vote"]
+lists = []

@@ -11,6 +11,22 @@ use support::{Play, replay};
 
 const DECISION: &str = include_str!("../formats/decision.toml");
 
+/// Each file with its name, its seats and its number of steps.
+const FILES: [(&str, &str, (u16, u16), usize); 7] = [
+    ("decision", DECISION, (3, 50), 6),
+    ("review", include_str!("../formats/review.toml"), (3, 14), 3),
+    ("devil", include_str!("../formats/devil.toml"), (3, 14), 3),
+    (
+        "forecast",
+        include_str!("../formats/forecast.toml"),
+        (3, 50),
+        4,
+    ),
+    ("cause", include_str!("../formats/cause.toml"), (3, 50), 5),
+    ("debate", include_str!("../formats/debate.toml"), (4, 12), 4),
+    ("retro", include_str!("../formats/retro.toml"), (3, 20), 3),
+];
+
 type Change<'a> = (&'a str, &'a str);
 
 fn changed(source: &str, changes: &[Change<'_>]) -> Format {
@@ -37,8 +53,25 @@ close = {{ when = "all", need = 1, limit = "5m", short = "stop" }}
 }
 
 #[test]
+fn each_format_file_has_no_problem_and_takes_its_seats() {
+    for (name, source, (low, high), steps) in FILES {
+        let format = Format::parse(source).unwrap_or_else(|err| panic!("{name}: {err}"));
+        assert_eq!(check(&format), [], "{name}");
+        assert_eq!(format.name(), name);
+        assert_eq!(format.steps().len(), steps, "{name}");
+        // Only the positions of a debate must come from `open`.
+        let options = if name == "debate" { 2 } else { 0 };
+        let opens = |seats| open(&format, &numbers(seats, options));
+        let refused = Err(OpenFault::Seats { low, high });
+        assert_eq!(opens(low - 1), refused, "{name}");
+        assert_eq!(opens(low), Ok(()), "{name}");
+        assert_eq!(opens(high), Ok(()), "{name}");
+        assert_eq!(opens(high + 1), refused, "{name}");
+    }
+}
+
+#[test]
 fn a_right_format_has_no_problem() {
-    assert_eq!(check(&Format::builtin("decision").unwrap()), []);
     for source in [SURVEY, ROUTES, LENGTH] {
         assert_eq!(check(&Format::parse(source).unwrap()), [], "{source}");
     }
