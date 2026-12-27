@@ -17,6 +17,7 @@ use crate::text::OptionId;
 pub const RULES: u32 = 2;
 pub const MAIN: TrackId = TrackId { panel: 0, grp: 0 };
 pub const SLOT: &str = "";
+pub(crate) const MOST_WIDTH: u16 = 50;
 const CHUNK: usize = 64;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -611,11 +612,11 @@ pub(crate) fn apply_saved(talk: &mut Talk, entry: Saved) -> Result<(), ApplyErro
     };
     match (&row.action, &row.data.value) {
         (A::Open(_), P::Open(roster)) if talk.open.is_none() => {
-            let members = talk.format.roles().get("member").ok_or(ApplyError::Rules)?;
+            let (low, high) = talk.format.seat_range();
             let count = u16::try_from(roster.seats.len()).map_err(|_| ApplyError::Row)?;
             if (row.place.run, row.place.step, row.place.lap) != (0, 1, 1)
-                || !(members.seats.0..=members.seats.1).contains(&count)
-                || !(1..=members.seats.1).contains(&roster.width)
+                || !(low..=high).contains(&count)
+                || !(1..=MOST_WIDTH).contains(&roster.width)
                 || roster.seats.iter().collect::<BTreeSet<_>>().len() != usize::from(count)
                 || roster.format_sum
                     != crate::integrity::format_sum(talk.format.source().as_bytes())
@@ -632,7 +633,7 @@ pub(crate) fn apply_saved(talk: &mut Talk, entry: Saved) -> Result<(), ApplyErro
             );
         }
         (A::Record { kind }, P::GivenOption)
-            if kind == "option"
+            if talk.format.item() == Some(kind)
                 && talk.lap(id).is_none()
                 && talk.open.and_then(|n| talk.entry(n)).is_some_and(|open| {
                     open.row.place == row.place && open.row.door == row.door
@@ -749,7 +750,7 @@ pub(crate) fn apply_saved(talk: &mut Talk, entry: Saved) -> Result<(), ApplyErro
         }
         (A::Rule(_), P::Rule { choice, .. })
             if active
-                && definition(talk, row.place).is_some_and(|def| def.who.role == "decider")
+                && definition(talk, row.place).is_some_and(Step::is_ruling)
                 && talk.roster().is_some_and(|roster| roster.ruling)
                 && choice.is_none_or(|choice| {
                     present.and_then(|lap| talk.start(lap)).is_some_and(|plan| {

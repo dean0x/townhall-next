@@ -5,12 +5,13 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::check::{self, Numbers, OpenFault};
 use crate::count::{self, Ballot, Tally};
 use crate::entry::{
     Action, Arrival, Author, Data, Door, Draft, EntryNo, PartKey, Place, RequestId, Row, SeatId,
     TrackId,
 };
-use crate::format::{Effect, Form, Maximum, Say as SayRule, Scope, Short, Step, StepKind};
+use crate::format::{Effect, Form, Maximum, Role, Say as SayRule, Short, Step, StepKind, Use};
 use crate::pick::{self, Fact};
 use crate::talk::{
     self, Act, ApplyError, Close, Deal, Debt, Lap, MAIN, OptionLine, Order, Outcome, Payload,
@@ -126,16 +127,23 @@ pub enum Refusal {
     Answer(AnswerError),
     Code,
     Form,
+    /// The numbers of a new talk do not fit its format.
+    Numbers(OpenFault),
     NoTalk,
     NoSeat,
     Closed,
     Ended(Outcome),
-    NewOrder { card: u32, newest: u32 },
+    NewOrder {
+        card: u32,
+        newest: u32,
+    },
     OrderStep,
     OrdersFull,
     Retire,
     LeadRestart,
-    WrongRun { current: u32 },
+    WrongRun {
+        current: u32,
+    },
     NoRuling,
     NotDue,
     Full,
@@ -145,7 +153,12 @@ pub enum Refusal {
 impl Refusal {
     pub fn exit(self) -> u8 {
         match self {
-            Self::Answer(_) | Self::Code | Self::Form | Self::NoSeat | Self::NoTalk => 2,
+            Self::Answer(_)
+            | Self::Code
+            | Self::Form
+            | Self::Numbers(_)
+            | Self::NoSeat
+            | Self::NoTalk => 2,
             Self::NewOrder { .. } => 4,
             Self::Full => 5,
             Self::Ended(Outcome::Stopped) => 6,
@@ -365,11 +378,7 @@ impl Talk {
             plan,
             facts: plan.facts.by_seat.get(&seat).map_or(&[], Vec::as_slice),
             debts: plan.debts.iter().filter(|debt| debt.seat == seat).collect(),
-            code: if step.who.role == "decider" {
-                None
-            } else {
-                code
-            },
+            code: if step.is_ruling() { None } else { code },
             due,
             voted,
             own_first,
@@ -676,15 +685,6 @@ impl Tx<'_> {
         if self.talk.open.is_some() {
             return Ok(Refusal::Open.into());
         }
-        let f = self.talk.format();
-        let role = f.roles().get("member").ok_or(ApplyError::Rules)?;
-        if !(role.seats.0..=role.seats.1).contains(&open.seats)
-            || open.width == 0
-            || open.width > role.seats.1
-            || open.options.len() > 12
-        {
-            return Ok(Refusal::Form.into());
-        }
         let question = match Text::parse(open.question, 800) {
             Ok(text) => text,
             Err(e) => return Ok(Refusal::Answer(e).into()),
@@ -692,46 +692,45 @@ impl Tx<'_> {
         let options = match open
             .options
             .iter()
-            .map(|body| Text::parse(body, 400))
+            .map(|body| Text::parse(body, check::OPTION_CHARS))
             .collect::<Result<Vec<_>, _>>()
         {
             Ok(texts) => texts,
             Err(e) => return Ok(Refusal::Answer(e).into()),
         };
-        let seats: Vec<_> = (1..=open.seats).filter_map(SeatId::new).collect();
         let distinct = options
             .iter()
             .map(|text| normal_form(text.as_str()))
             .collect::<BTreeSet<_>>()
             .len();
-        let distinct = u16::try_from(distinct).map_err(|_| ApplyError::Rules)?;
+        let f = self.talk.format();
+        let numbers = Numbers {
+            seats: open.seats,
+            width: open.width,
+            options: options.len(),
+            distinct,
+            ruling: open.ruling,
+        };
+        if let Err(fault) = check::open(f, &numbers) {
+            return Ok(Refusal::Numbers(fault).into());
+        }
         let limits = f.steps().iter().try_fold(Duration::ZERO, |sum, step| {
-            let n = if step.who.role == "decider" {
-                if !open.ruling {
-                    return Ok(sum);
-                }
-                1
-            } else {
-                match step.who.scope {
-                    Scope::All => open.seats,
-                    Scope::Draw(n) => n.saturating_sub(distinct).min(open.seats),
-                    Scope::Panel => role.panel_size(open.seats).ok_or(ApplyError::Rules)?,
-                }
-            };
-            let laps = if step.again.is_some() {
-                u32::from(f.laps())
-            } else {
-                1
-            };
+            if step.is_ruling() && !open.ruling {
+                return Ok(sum);
+            }
+            let n = f
+                .asked(step, open.seats, distinct)
+                .ok_or(ApplyError::Rules)?;
             sum.checked_add(
                 step_limit(step, n, open.width)
-                    .checked_mul(laps)
+                    .checked_mul(u32::from(f.rounds(step)))
                     .ok_or(ApplyError::Time)?,
             )
             .ok_or(ApplyError::Time)
         })?;
+        let item = f.item().map(str::to_owned);
         let roster = Roster {
-            seats,
+            seats: (1..=open.seats).filter_map(SeatId::new).collect(),
             width: open.width,
             ruling: open.ruling,
             stay: open.stay,
@@ -757,7 +756,7 @@ impl Tx<'_> {
                 place,
                 0,
                 open.door,
-                record("option"),
+                record(item.as_deref().ok_or(ApplyError::Rules)?),
                 Payload::GivenOption,
                 Some(body.as_str().into()),
             )?;
@@ -1055,7 +1054,7 @@ impl Tx<'_> {
             (1..=last).rev().find(|&s| {
                 started(s)
                     && step(&self.talk, s)
-                        .is_some_and(|def| def.kind == StepKind::Vote && def.who.role != "decider")
+                        .is_some_and(|def| def.kind == StepKind::Vote && !def.is_ruling())
             })
         };
         if end.is_some() && restart.is_none() {
@@ -1153,7 +1152,7 @@ impl Tx<'_> {
         if let Some(outcome) = ended(&self.talk, input.track) {
             return Ok(Refusal::Ended(outcome).into());
         }
-        if step(&self.talk, place.step).is_none_or(|step| step.who.role != "decider") {
+        if step(&self.talk, place.step).is_none_or(|step| !step.is_ruling()) {
             return Ok(Refusal::NoRuling.into());
         }
         let options = &self
@@ -1348,9 +1347,8 @@ fn checked_act<'a>(
         };
     }
     let rule = step
-        .say
-        .iter()
-        .find(|s| s.kind == word && s.lap.is_none_or(|lap| lap == code.place.lap))
+        .rules(code.place.lap)
+        .find(|rule| rule.kind == word)
         .ok_or(Fault::Word)?;
     match (&rule.form, rest) {
         (Form::Text { .. }, Rest::Nothing) | (Form::Score { .. }, Rest::Scores) => (),
@@ -1402,11 +1400,13 @@ fn checked_act<'a>(
                     p.text.check_limit(usize::from(*chars))?;
                     citations(talk, code, plan, rule, &p.because)?;
                     let owed = *effect == Effect::Answer;
+                    // An item has a letter. Each other entry, and each debt, has a number.
+                    let has_letter =
+                        |kind: &str| !owed && talk.format().use_of(kind) == Some(Use::Item);
                     let target = match (to.as_deref(), p.to) {
                         (None, None) => None,
-                        // An option has a letter, and each other entry has a number.
                         (Some(kind), Some(target))
-                            if (kind == "option") == matches!(target, Target::Option(_)) =>
+                            if has_letter(kind) == matches!(target, Target::Option(_)) =>
                         {
                             let id =
                                 named(talk, code, plan, kind, owed, target).ok_or(Fault::To)?;
@@ -1519,8 +1519,8 @@ impl Tx<'_> {
             let (used, run_used) = self.talk.time_used(track).ok_or(ApplyError::Row)?;
             let timed_out = used.checked_add(self.delta).ok_or(ApplyError::Time)? >= plan.limit
                 || run_used.checked_add(self.delta).ok_or(ApplyError::Time)? >= roster.run_limit;
-            let decider = def.who.role == "decider";
-            if !timed_out && (decider || !holding(lap, plan).is_empty()) {
+            let is_ruling = def.is_ruling();
+            if !timed_out && (is_ruling || !holding(lap, plan).is_empty()) {
                 return Ok(());
             }
             // Nobody is left who can answer, so also a step that needs no answer can not go on.
@@ -1533,7 +1533,7 @@ impl Tx<'_> {
             let enough = close.enough;
             let new_debts = !close.debts.is_empty();
             self.close(place, close)?;
-            if decider {
+            if is_ruling {
                 return self.save_result(place, Some(Outcome::NoRuling), None);
             }
             if all_silent || (!enough && short == Short::Stop) {
@@ -1644,8 +1644,8 @@ fn make_start(
     let debts = previous_lap
         .and_then(|lap| talk.closed(lap))
         .map_or_else(Vec::new, |c| c.debts.clone());
-    let options = latest_options(talk, place.track);
-    let (lot, eligible) = if def.who.role == "decider" {
+    let options = items(talk, place.track)?;
+    let (lot, eligible) = if def.is_ruling() {
         (Vec::new(), Vec::new())
     } else if let Some(prior) = previous_lap {
         let start = talk.start(prior).ok_or(ApplyError::Row)?;
@@ -1657,22 +1657,14 @@ fn make_start(
             .collect();
         (start.lot.clone(), eligible)
     } else {
-        let role = talk
+        let take = talk
             .format()
-            .roles()
-            .get(&def.who.role)
+            .asked(def, n, distinct_given(talk))
             .ok_or(ApplyError::Rules)?;
-        let take = match def.who.scope {
-            Scope::All => n,
-            Scope::Panel => role.panel_size(n).ok_or(ApplyError::Rules)?,
-            Scope::Draw(cap) => cap
-                .saturating_sub(u16::try_from(distinct_given(talk)).map_err(|_| ApplyError::Rules)?)
-                .min(n),
-        };
         let lot = pick::lot(
             seed,
             &domain("seats", place, None),
-            roster.seats.iter().copied(),
+            role_seats(talk, def, roster).iter().copied(),
             |s| u64::from(SeatId::get(s)),
         );
         let eligible = lot.iter().take(usize::from(take)).copied().collect();
@@ -1686,13 +1678,15 @@ fn make_start(
     if holds.is_empty() {
         holds.clone_from(&eligible);
     }
-    let voters = if def.who.role == "decider" {
+    let voters = if def.is_ruling() {
         u16::from(roster.ruling)
     } else {
         u16::try_from(eligible.len()).map_err(|_| ApplyError::Rules)?
     };
     let limit = step_limit(def, voters, roster.width);
-    let discussion = material(talk, place.track, &["objection", "answer"]);
+    let discussion = texts(talk, place.track, |found| {
+        matches!(found, Use::Against | Use::Answer)
+    });
     let facts = make_deal(talk, place, def, &eligible, &discussion, seed)?;
     Ok(Start {
         lot,
@@ -1704,6 +1698,20 @@ fn make_start(
         debts,
         discussion,
     })
+}
+
+/// The seats of the role that a step asks. A role with one seat has the last seat.
+fn role_seats<'a>(talk: &Talk, def: &Step, roster: &'a Roster) -> &'a [SeatId] {
+    let format = talk.format();
+    let single = usize::from(format.single_seats());
+    let (many, last) = roster
+        .seats
+        .split_at(roster.seats.len().saturating_sub(single));
+    if format.role(def).is_some_and(Role::is_single) {
+        last
+    } else {
+        many
+    }
 }
 
 fn silent(talk: &Talk, place: Place, seat: SeatId) -> bool {
@@ -1740,11 +1748,11 @@ fn make_deal(
     discussion: &[EntryNo],
     seed: &[u8; 32],
 ) -> Result<Deal, ApplyError> {
-    if def
-        .show
-        .as_ref()
-        .is_none_or(|kinds| !kinds.iter().any(|k| k == "fact"))
-    {
+    let is_dealt = |kind: &String| {
+        talk.format().use_of(kind) == Some(Use::Material)
+            && def.show.iter().flatten().any(|shown| shown == kind)
+    };
+    if !def.show.iter().flatten().any(is_dealt) {
         return Ok(Deal::default());
     }
     let track = talk.tracks.get(&place.track).ok_or(ApplyError::Row)?;
@@ -1762,7 +1770,7 @@ fn make_deal(
             let Action::Say { kind, key, .. } = &row.row.action else {
                 return None;
             };
-            (kind == "fact").then_some(Fact {
+            is_dealt(kind).then_some(Fact {
                 id,
                 author: key.seat,
                 joined: head,
@@ -1793,7 +1801,7 @@ fn make_deal(
             let Action::Say { key, kind, .. } = &talk.entry(id)?.row.action else {
                 return None;
             };
-            (kind == "fact").then_some(Fact {
+            is_dealt(kind).then_some(Fact {
                 id,
                 author: key.seat,
                 joined: id,
@@ -1812,7 +1820,7 @@ fn make_deal(
         .copied()
         .filter(|id| named_set.contains(id))
         .collect();
-    let group = def.kind == StepKind::Discuss && n > 12;
+    let group = def.kind == StepKind::Discuss && n > pick::ALL_FACTS_UP_TO;
     let common = if group {
         pick::common(&facts, &lot, eligible)
     } else {
@@ -1839,7 +1847,7 @@ fn make_close(
     let roster = talk.roster().ok_or(ApplyError::Row)?;
     let seat_count = u16::try_from(roster.seats.len()).map_err(|_| ApplyError::Rules)?;
     let required = usize::from(def.close.need.required(seat_count));
-    if def.who.role == "decider" {
+    if def.is_ruling() {
         return Ok(Close {
             enough: false,
             timed_out,
@@ -1878,12 +1886,14 @@ fn make_close(
         .map(|row| row.n)
         .collect::<Vec<_>>();
     ids.sort_unstable();
+    let is_item_step = makes_items(talk, def);
     let mut join_ids = if def.close.given {
         talk.given.clone()
     } else {
         Vec::new()
     };
-    if def.close.given {
+    // The letters follow this order, so it must not show who wrote first.
+    if is_item_step {
         let ranks: BTreeMap<_, _> = plan
             .lot
             .iter()
@@ -1910,7 +1920,7 @@ fn make_close(
     } else {
         vec![]
     };
-    if def.close.given {
+    if is_item_step {
         ids = joined.iter().flatten().copied().collect();
     }
     Ok(Close {
@@ -1957,34 +1967,36 @@ fn distinct_given(talk: &Talk) -> usize {
     join(talk, &talk.given).len()
 }
 
-fn latest_options(talk: &Talk, id: TrackId) -> Vec<OptionLine> {
-    let closed_options = talk
+fn makes_items(talk: &Talk, def: &Step) -> bool {
+    def.kind == StepKind::Collect
+        && def
+            .say
+            .iter()
+            .any(|say| talk.format().use_of(&say.kind) == Some(Use::Item))
+}
+
+/// The items of the present run, with their letters. It never drops one, because the seats would
+/// not see it.
+fn items(talk: &Talk, id: TrackId) -> Result<Vec<OptionLine>, ApplyError> {
+    let closed = talk
         .tracks
         .get(&id)
         .into_iter()
         .flat_map(|t| t.laps.values())
-        .filter_map(|lap| talk.closed(lap))
-        .find(|c| {
-            c.joined
-                .first()
-                .and_then(|group| group.first())
-                .and_then(|&id| talk.entry(id))
-                .is_some_and(|entry| {
-                    matches!(entry.row.data.value, Payload::GivenOption)
-                        || matches!(&entry.row.action, Action::Say { kind, .. } if kind == "option")
-                })
-        });
+        .find(|lap| step(talk, lap.place.step).is_some_and(|def| makes_items(talk, def)))
+        .and_then(|lap| talk.closed(lap));
     let given = join(talk, &talk.given);
-    let groups = closed_options.map_or(given.as_slice(), |c| c.joined.as_slice());
+    let groups = closed.map_or(given.as_slice(), |close| close.joined.as_slice());
+    if groups.len() > check::MOST_ITEMS {
+        return Err(ApplyError::Rules);
+    }
     groups
         .iter()
-        .take(12)
+        .filter_map(|group| group.first())
         .enumerate()
-        .filter_map(|(index, ids)| {
-            Some(OptionLine {
-                entry: *ids.first()?,
-                label: OptionId::new(index)?,
-            })
+        .map(|(index, &entry)| {
+            let label = OptionId::new(index).ok_or(ApplyError::Rules)?;
+            Ok(OptionLine { label, entry })
         })
         .collect()
 }
@@ -2005,9 +2017,22 @@ fn tally_for(talk: &Talk, track: TrackId, step: u16) -> Option<&Tally> {
     talk.closed(lap)?.tally.as_ref()
 }
 
-fn material(talk: &Talk, track: TrackId, kinds: &[&str]) -> Vec<EntryNo> {
-    talk.tracks.get(&track).into_iter().flat_map(|t| t.laps.values()).filter_map(|l| talk.closed(l)).flat_map(|c| &c.counted)
-        .copied().filter(|&id| talk.entry(id).is_some_and(|row| matches!(&row.row.action, Action::Say { kind, .. } if kinds.contains(&kind.as_str())))).collect()
+/// The counted texts whose kind has one of these uses.
+fn texts(talk: &Talk, track: TrackId, is_wanted: impl Fn(Use) -> bool) -> Vec<EntryNo> {
+    talk.tracks
+        .get(&track)
+        .into_iter()
+        .flat_map(|t| t.laps.values())
+        .filter_map(|lap| talk.closed(lap))
+        .flat_map(|close| &close.counted)
+        .copied()
+        .filter(|&id| {
+            talk.entry(id)
+                .and_then(row_kind)
+                .and_then(|kind| talk.format().use_of(kind))
+                .is_some_and(&is_wanted)
+        })
+        .collect()
 }
 
 fn assign_debts(
@@ -2061,15 +2086,23 @@ fn row_seat(row: &Saved) -> Option<SeatId> {
     }
 }
 
+/// The kind of the text of a seat.
+fn row_kind(row: &Saved) -> Option<&str> {
+    match &row.row.action {
+        Action::Say { kind, .. } => Some(kind),
+        _ => None,
+    }
+}
+
 fn open_objections(talk: &Talk, track: TrackId) -> Vec<EntryNo> {
-    let answers: BTreeSet<_> = material(talk, track, &["answer"])
+    let answers: BTreeSet<_> = texts(talk, track, |found| found == Use::Answer)
         .into_iter()
         .filter_map(|id| match &talk.entry(id)?.row.data.value {
             Payload::Say(Act::Text { target, .. }) => *target,
             _ => None,
         })
         .collect();
-    material(talk, track, &["objection"])
+    texts(talk, track, |found| found == Use::Against)
         .into_iter()
         .filter(|id| !answers.contains(id))
         .collect()
@@ -2079,7 +2112,9 @@ fn facts_not_shown(talk: &Talk, id: TrackId) -> usize {
     let Some(track) = talk.tracks.get(&id) else {
         return 0;
     };
-    let facts: BTreeSet<_> = material(talk, id, &["fact"]).into_iter().collect();
+    let facts: BTreeSet<_> = texts(talk, id, |found| found == Use::Material)
+        .into_iter()
+        .collect();
     let group: BTreeSet<_> = track
         .laps
         .values()

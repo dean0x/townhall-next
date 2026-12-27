@@ -5,14 +5,14 @@ use std::collections::BTreeSet;
 use std::fmt;
 
 use crate::format::{
-    Count, Effect, Form, Format, Maximum, Need, ResultList, Role, Say, Scope, Step, StepKind,
+    Count, Form, Format, Maximum, Need, ResultList, Role, Say, Step, StepKind, Use,
 };
 use crate::pick::{ALL_FACTS_UP_TO, FACTS_PER_CARD};
+use crate::talk::MOST_WIDTH;
 
-const MOST_ITEMS: usize = 40;
+pub(crate) const MOST_ITEMS: usize = 40;
 const MOST_OPTIONS: usize = 12;
-const OPTION_CHARS: usize = 400;
-const MOST_WIDTH: u16 = 50;
+pub(crate) const OPTION_CHARS: usize = 400;
 const MOST_IN_DISCUSSION: u16 = 14;
 const CARD_CHARS: usize = 40_000;
 /// The title and the mark of one text.
@@ -68,7 +68,7 @@ pub fn check(format: &Format) -> Vec<Problem> {
         (Problem::Ruling, has_wrong_ruling(format)),
         (Problem::Roles, has_wrong_roles(format)),
         (Problem::Discussion, has_large_discussion(format)),
-        (Problem::Material, material(format).len() > 1),
+        (Problem::Material, format.kinds(Use::Material).count() > 1),
         (Problem::Lists, has_empty_list(format)),
         (Problem::TooManyItems, has_too_many_items(format)),
         (Problem::CardTooLong, has_long_card(format)),
@@ -147,14 +147,14 @@ pub fn open(format: &Format, numbers: &Numbers) -> Result<(), OpenFault> {
         distinct,
         ruling,
     } = numbers;
-    let (low, high) = seat_range(format);
+    let (low, high) = format.seat_range();
     if !(low..=high).contains(&seats) {
         return Err(OpenFault::Seats { low, high });
     }
     if !(1..=MOST_WIDTH).contains(&width) {
         return Err(OpenFault::Width);
     }
-    if ruling && !format.steps().iter().any(is_ruling) {
+    if ruling && !format.steps().iter().any(Step::is_ruling) {
         return Err(OpenFault::NoRuling);
     }
     let (least, most) = option_range(format, seats);
@@ -169,7 +169,7 @@ pub fn open(format: &Format, numbers: &Numbers) -> Result<(), OpenFault> {
     }
     let items = items(format, seats, distinct).ok_or(OpenFault::Need { seats })?;
     let has_enough = |step: &Step| {
-        asked(format, step, seats, distinct).is_some_and(|asked| {
+        format.asked(step, seats, distinct).is_some_and(|asked| {
             // Given options count for the need of the step that collects more of them.
             let answers = if step.close.given {
                 items
@@ -182,7 +182,7 @@ pub fn open(format: &Format, numbers: &Numbers) -> Result<(), OpenFault> {
     if !format
         .steps()
         .iter()
-        .all(|step| is_ruling(step) || has_enough(step))
+        .all(|step| step.is_ruling() || has_enough(step))
     {
         return Err(OpenFault::Need { seats });
     }
@@ -215,7 +215,7 @@ fn uses_kind_too_early(format: &Format) -> bool {
 }
 
 fn has_wrong_items(format: &Format) -> bool {
-    let item = item(format);
+    let item = format.item();
     let has_other = format
         .steps()
         .iter()
@@ -241,7 +241,7 @@ fn has_wrong_counted_vote(format: &Format) -> bool {
         .steps()
         .iter()
         .skip(result.counted + 1)
-        .any(|step| !is_ruling(step));
+        .any(|step| !step.is_ruling());
     let differs = result.first.is_some_and(|first| {
         let first = format.steps().get(first).and_then(|step| step.say.first());
         first
@@ -274,8 +274,8 @@ fn has_wrong_count(format: &Format) -> bool {
 
 fn has_wrong_rounds(format: &Format) -> bool {
     format.steps().iter().any(|step| {
-        let rounds = rounds(format, step);
-        (1..=rounds).any(|round| rules(step, round).count() != 1)
+        let rounds = format.rounds(step);
+        (1..=rounds).any(|round| step.rules(round).count() != 1)
             || step
                 .say
                 .iter()
@@ -293,19 +293,14 @@ fn goes_back(format: &Format) -> bool {
 fn has_wrong_answers(format: &Format) -> bool {
     let mut before: Option<(&Step, u16)> = None;
     for step in format.steps() {
-        for round in 1..=rounds(format, step) {
-            let is_wrong = rules(step, round).any(|say| match &say.form {
-                Form::Text {
-                    to: Some(to),
-                    effect: Effect::Answer,
-                    ..
-                } => {
+        for round in 1..=format.rounds(step) {
+            let is_wrong = step.rules(round).any(|say| {
+                say.answers().is_some_and(|to| {
                     say.max != Maximum::Debts
                         || !before.is_some_and(|(step, round)| {
-                            rules(step, round).any(|target| target.kind == *to)
+                            step.rules(round).any(|target| target.kind == to)
                         })
-                }
-                _ => false,
+                })
             });
             if is_wrong {
                 return true;
@@ -326,15 +321,15 @@ fn needs_nothing(format: &Format) -> bool {
 fn has_wrong_ruling(format: &Format) -> bool {
     let last = format.steps().last();
     format.steps().iter().any(|step| {
-        let is_role = role(format, step).is_some_and(is_ruling_role);
-        is_ruling(step) != is_role || (is_ruling(step) && last != Some(step))
+        let is_role = format.role(step).is_some_and(Role::is_ruling);
+        step.is_ruling() != is_role || (step.is_ruling() && last != Some(step))
     })
 }
 
 fn has_wrong_roles(format: &Format) -> bool {
     let roles = || format.roles().values();
-    let rulings = roles().filter(|role| is_ruling_role(role)).count();
-    let single = usize::from(single_seats(format));
+    let rulings = roles().filter(|role| role.is_ruling()).count();
+    let single = usize::from(format.single_seats());
     let many = format.roles().len().saturating_sub(rulings + single);
     let has_step = |name: &String| format.steps().iter().any(|step| step.who.role == *name);
     // Two ruling roles also need two rulings, and only one step can be the last.
@@ -347,25 +342,23 @@ fn has_large_discussion(format: &Format) -> bool {
             .steps()
             .iter()
             .filter(|step| step.kind == StepKind::Discuss)
-            .any(|step| asked(format, step, seats, 0).is_none_or(|n| n > MOST_IN_DISCUSSION))
+            .any(|step| {
+                format
+                    .asked(step, seats, 0)
+                    .is_none_or(|n| n > MOST_IN_DISCUSSION)
+            })
     })
 }
 
 fn has_empty_list(format: &Format) -> bool {
     format.result().lists.iter().any(|list| match list {
         ResultList::Against => format.result().count != Count::Points,
-        ResultList::OpenObjections => {
-            !format.steps().iter().flat_map(|step| &step.say).any(|say| {
-                matches!(
-                    say.form,
-                    Form::Text {
-                        effect: Effect::Answer,
-                        ..
-                    }
-                )
-            })
-        }
-        ResultList::FactsNotShown => material(format).is_empty(),
+        ResultList::OpenObjections => !format
+            .steps()
+            .iter()
+            .flat_map(|step| &step.say)
+            .any(|say| say.answers().is_some()),
+        ResultList::FactsNotShown => format.kinds(Use::Material).next().is_none(),
     })
 }
 
@@ -418,93 +411,14 @@ fn counted_rule(format: &Format) -> Option<&Say> {
     format.steps().get(format.result().counted)?.say.first()
 }
 
-/// The kind that the counted vote is about.
-fn item(format: &Format) -> Option<&str> {
-    counted_rule(format)?.form.on()
-}
-
-fn material(format: &Format) -> BTreeSet<&str> {
-    format
-        .steps()
-        .iter()
-        .filter(|step| step.kind == StepKind::Collect)
-        .flat_map(|step| &step.say)
-        .map(|say| say.kind.as_str())
-        .filter(|&kind| Some(kind) != item(format))
-        .collect()
-}
-
-fn rounds(format: &Format, step: &Step) -> u16 {
-    if step.again.is_some() {
-        format.laps()
-    } else {
-        1
-    }
-}
-
-fn rules(step: &Step, round: u16) -> impl Iterator<Item = &Say> {
-    step.say
-        .iter()
-        .filter(move |say| say.lap.is_none_or(|lap| lap == round))
-}
-
-fn role<'a>(format: &'a Format, step: &Step) -> Option<&'a Role> {
-    format.roles().get(&step.who.role)
-}
-
-fn is_ruling(step: &Step) -> bool {
-    step.say
-        .iter()
-        .any(|say| matches!(say.form, Form::Pick { .. }))
-}
-
-fn is_ruling_role(role: &Role) -> bool {
-    role.seats == (0, 1)
-}
-
-fn single_seats(format: &Format) -> u16 {
-    format
-        .roles()
-        .values()
-        .filter(|role| role.seats == (1, 1))
-        .fold(0, |sum, _| sum + 1)
-}
-
-fn seat_range(format: &Format) -> (u16, u16) {
-    format
-        .roles()
-        .values()
-        .filter(|role| !is_ruling_role(role))
-        .fold((0, 0), |(low, high), role| {
-            (
-                low.saturating_add(role.seats.0),
-                high.saturating_add(role.seats.1),
-            )
-        })
-}
-
 fn all_seats(format: &Format) -> impl Iterator<Item = u16> {
-    let (low, high) = seat_range(format);
+    let (low, high) = format.seat_range();
     low..=high
-}
-
-/// How many seats a step asks, in a talk of `seats` seats with `given` options.
-fn asked(format: &Format, step: &Step, seats: u16, given: usize) -> Option<u16> {
-    let role = role(format, step)?;
-    if role.seats.1 == 1 {
-        return Some(1);
-    }
-    let many = seats.checked_sub(single_seats(format))?;
-    match step.who.scope {
-        Scope::All => Some(many),
-        Scope::Draw(n) => Some(n.saturating_sub(u16::try_from(given).ok()?).min(many)),
-        Scope::Panel => role.panel_size(many),
-    }
 }
 
 /// The least and the largest number of options that `open` takes.
 fn option_range(format: &Format, seats: u16) -> (usize, usize) {
-    let Some(item) = item(format) else {
+    let Some(item) = format.item() else {
         return (0, 0);
     };
     let step = makers(format, item)
@@ -522,12 +436,12 @@ fn option_range(format: &Format, seats: u16) -> (usize, usize) {
 }
 
 fn items(format: &Format, seats: u16, given: usize) -> Option<usize> {
-    let Some(item) = item(format) else {
+    let Some(item) = format.item() else {
         return Some(0);
     };
     makers(format, item).try_fold(given, |sum, (index, say)| {
         let step = format.steps().get(index)?;
-        Some(sum + most_texts(say)? * usize::from(asked(format, step, seats, given)?))
+        Some(sum + most_texts(say)? * usize::from(format.asked(step, seats, given)?))
     })
 }
 
@@ -554,7 +468,7 @@ fn shown(format: &Format, kind: &str, seats: u16) -> Option<(usize, usize)> {
         })
         .max()
         .unwrap_or_default();
-    if Some(kind) == item(format) {
+    if Some(kind) == format.item() {
         let (_, options) = option_range(format, seats);
         let given = if options > 0 { OPTION_CHARS } else { 0 };
         return Some((most_items(format, seats)?, chars.max(given)));
@@ -564,7 +478,7 @@ fn shown(format: &Format, kind: &str, seats: u16) -> Option<(usize, usize)> {
             return Some(sum);
         };
         let count = match (say.max, to) {
-            (Maximum::Debts, Some(to)) if Some(to.as_str()) == item(format) => {
+            (Maximum::Debts, Some(to)) if Some(to.as_str()) == format.item() => {
                 most_items(format, seats)?
             }
             (Maximum::Debts, Some(to)) => fixed_texts(format, to, seats)?,
@@ -572,7 +486,8 @@ fn shown(format: &Format, kind: &str, seats: u16) -> Option<(usize, usize)> {
         };
         Some(sum.saturating_add(count))
     })?;
-    let is_dealt = usize::from(seats) > ALL_FACTS_UP_TO && material(format).contains(kind);
+    let is_dealt =
+        usize::from(seats) > ALL_FACTS_UP_TO && format.use_of(kind) == Some(Use::Material);
     Some((
         if is_dealt {
             count.min(FACTS_PER_CARD)
@@ -592,10 +507,10 @@ fn fixed_texts(format: &Format, kind: &str, seats: u16) -> Option<usize> {
 
 fn texts_of(format: &Format, index: usize, say: &Say, seats: u16) -> Option<usize> {
     let step = format.steps().get(index)?;
-    let rounds = say.lap.map_or_else(|| rounds(format, step), |_| 1);
+    let rounds = say.lap.map_or_else(|| format.rounds(step), |_| 1);
     Some(
         most_texts(say)?
-            .saturating_mul(usize::from(asked(format, step, seats, 0)?))
+            .saturating_mul(usize::from(format.asked(step, seats, 0)?))
             .saturating_mul(usize::from(rounds)),
     )
 }

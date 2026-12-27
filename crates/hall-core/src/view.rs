@@ -724,7 +724,7 @@ impl View<'_> {
             .format()
             .steps()
             .iter()
-            .filter(|s| roster.ruling || s.who.role != "decider")
+            .filter(|s| roster.ruling || !s.is_ruling())
             .count();
         let name = self.talk.step_name(card.place).ok_or(ViewError::Row)?;
         let seal = match definition.kind {
@@ -1416,6 +1416,8 @@ impl View<'_> {
             Reply::Refused(Refusal::Ended(outcome)) if request.word.is_some() => {
                 seat_ended(outcome)
             }
+            // No talk was opened, so the text names the only next command.
+            Reply::Refused(Refusal::Numbers(fault)) => format!("{fault}\n"),
             // The limit can also refuse hall next, so a seat gets no command.
             Reply::Refused(Refusal::Full) if request.word.is_some() => {
                 format!("{SEAT_FULL}\nStop here.\n")
@@ -1443,7 +1445,7 @@ impl View<'_> {
                     }),
                     Refusal::Full => (SEAT_FULL.into(), format!("hall due {}", self.name())),
                     Refusal::Open => ("This talk is already open.".into(), format!("hall watch {}", self.name())),
-                    Refusal::NewOrder { .. } => return Err(ViewError::Row),
+                    Refusal::NewOrder { .. } | Refusal::Numbers(_) => return Err(ViewError::Row),
                 };
                 format!("{message}\nRun {next}.\n")
             }

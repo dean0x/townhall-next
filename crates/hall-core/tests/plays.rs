@@ -961,13 +961,11 @@ fn a_talk_with_one_counted_vote_has_no_first_vote_to_compare() {
 
 #[test]
 fn a_vote_for_a_number_is_refused_as_a_wrong_form() {
-    let mut play = vote_in(&[
-        (
-            "kind = \"score\", form = \"score\", on = \"option\", range = [0, 10]",
-            "kind = \"number\", form = \"number\"",
-        ),
-        ("count = \"points\"", "count = \"median\""),
-    ]);
+    let format = Format::parse(include_str!("../formats/forecast.toml")).unwrap();
+    let mut play = Play::open_in(format, 3, false, 1, &[]);
+    for n in 1..=3 {
+        play.cast(n, &format!("fact\nPath {n} has 14 km."));
+    }
     for answer in ["number 14\nNorth is near.", "number\n14"] {
         assert_eq!(
             play.say(&play.code(1), answer),

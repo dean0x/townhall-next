@@ -52,6 +52,7 @@ pub struct Format {
     roles: BTreeMap<String, Role>,
     steps: Vec<Step>,
     result: ResultRule,
+    uses: BTreeMap<String, Use>,
 }
 
 impl Format {
@@ -94,6 +95,75 @@ impl Format {
     pub fn result(&self) -> &ResultRule {
         &self.result
     }
+
+    pub(crate) fn use_of(&self, kind: &str) -> Option<Use> {
+        self.uses.get(kind).copied()
+    }
+
+    /// The kind that the counted vote is about.
+    pub(crate) fn item(&self) -> Option<&str> {
+        self.kinds(Use::Item).next()
+    }
+
+    pub(crate) fn kinds(&self, wanted: Use) -> impl Iterator<Item = &str> {
+        self.uses
+            .iter()
+            .filter(move |&(_, &found)| found == wanted)
+            .map(|(kind, _)| kind.as_str())
+    }
+
+    pub(crate) fn rounds(&self, step: &Step) -> u16 {
+        if step.again.is_some() { self.laps } else { 1 }
+    }
+
+    pub(crate) fn role(&self, step: &Step) -> Option<&Role> {
+        self.roles.get(&step.who.role)
+    }
+
+    /// How many seats belong to a role with one seat. They are the last ones.
+    pub(crate) fn single_seats(&self) -> u16 {
+        self.roles
+            .values()
+            .filter(|role| role.is_single())
+            .fold(0, |sum, _| sum + 1)
+    }
+
+    pub(crate) fn seat_range(&self) -> (u16, u16) {
+        self.roles
+            .values()
+            .filter(|role| !role.is_ruling())
+            .fold((0, 0), |(low, high), role| {
+                (
+                    low.saturating_add(role.seats.0),
+                    high.saturating_add(role.seats.1),
+                )
+            })
+    }
+
+    /// How many seats a step asks, in a talk of `seats` seats with `given` options.
+    pub(crate) fn asked(&self, step: &Step, seats: u16, given: usize) -> Option<u16> {
+        let role = self.role(step)?;
+        if role.seats.1 == 1 {
+            return Some(1);
+        }
+        let many = seats.checked_sub(self.single_seats())?;
+        match step.who.scope {
+            Scope::All => Some(many),
+            Scope::Draw(n) => Some(n.saturating_sub(u16::try_from(given).ok()?).min(many)),
+            Scope::Panel => role.panel_size(many),
+        }
+    }
+}
+
+/// What the texts of a kind are for. The rules decide it, never the name of the kind.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Use {
+    /// The counted vote is about it.
+    Item,
+    Against,
+    Answer,
+    /// Each other text of a collect step.
+    Material,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -108,6 +178,15 @@ impl Role {
             Some(all) if seats <= all => seats,
             _ => panel.draw.min(seats),
         })
+    }
+
+    /// A person has this role, not a seat.
+    pub(crate) fn is_ruling(&self) -> bool {
+        self.seats == (0, 1)
+    }
+
+    pub(crate) fn is_single(&self) -> bool {
+        self.seats == (1, 1)
     }
 }
 
@@ -135,6 +214,18 @@ impl Step {
     /// The name as a person reads it. A command takes `name` itself.
     pub(crate) fn title(&self) -> String {
         self.name.replace('_', " ")
+    }
+
+    pub(crate) fn is_ruling(&self) -> bool {
+        self.say
+            .iter()
+            .any(|say| matches!(say.form, Form::Pick { .. }))
+    }
+
+    pub(crate) fn rules(&self, round: u16) -> impl Iterator<Item = &Say> {
+        self.say
+            .iter()
+            .filter(move |say| say.lap.is_none_or(|lap| lap == round))
     }
 }
 
@@ -181,6 +272,20 @@ pub struct Say {
     pub max: Maximum,
     pub form: Form,
     pub because: Option<Because>,
+}
+
+impl Say {
+    /// The kind that this rule answers.
+    pub(crate) fn answers(&self) -> Option<&str> {
+        match &self.form {
+            Form::Text {
+                to,
+                effect: Effect::Answer,
+                ..
+            } => to.as_deref(),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -356,6 +461,7 @@ fn parse_format(source: &str) -> Parsed<Format> {
         steps.push(parse_step(value, &steps, &roles, laps)?);
     }
     check_links(&steps)?;
+    let result = parse_result(fields.get("result")?, &steps)?;
     Ok(Format {
         source: source.into(),
         name: fields.read("format", name)?,
@@ -364,9 +470,35 @@ fn parse_format(source: &str) -> Parsed<Format> {
         limit: fields.read("limit", duration)?,
         laps,
         roles,
-        result: parse_result(fields.get("result")?, &steps)?,
+        uses: find_uses(&steps, &result),
+        result,
         steps,
     })
+}
+
+fn find_uses(steps: &[Step], result: &ResultRule) -> BTreeMap<String, Use> {
+    let item = steps
+        .get(result.counted)
+        .and_then(|step| step.say.first()?.form.on());
+    let mut uses: BTreeMap<_, _> = item
+        .map(|kind| (kind.to_owned(), Use::Item))
+        .into_iter()
+        .collect();
+    for step in steps {
+        for say in &step.say {
+            let found = match &say.form {
+                Form::Text { effect, .. } => match effect {
+                    Effect::Against => Use::Against,
+                    Effect::Answer => Use::Answer,
+                    Effect::None if step.kind == StepKind::Collect => Use::Material,
+                    Effect::None => continue,
+                },
+                Form::Score { .. } | Form::Pick { .. } | Form::Number { .. } => continue,
+            };
+            uses.entry(say.kind.clone()).or_insert(found);
+        }
+    }
+    uses
 }
 
 fn parse_roles(value: &Value, key: &'static str) -> Parsed<BTreeMap<String, Role>> {
