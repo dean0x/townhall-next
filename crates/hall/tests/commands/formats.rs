@@ -102,8 +102,18 @@ impl<'a> Table<'a> {
 
     /// The answer has each of these parts, in this order.
     fn shows(&self, command: &str, parts: &[&str]) {
-        let text = run(self.home, &[command, &self.talk], 0);
-        let mut rest = text.as_str();
+        self.has(command, &run(self.home, &[command, &self.talk], 0), parts);
+    }
+
+    /// The long result. The JSON has it as its text.
+    fn details(&self, parts: &[&str]) -> Value {
+        let result = json(&self.home.run(&["result", &self.talk, "--json"]), 0);
+        self.has("result", result["text"].as_str().unwrap_or_default(), parts);
+        result["data"].clone()
+    }
+
+    fn has(&self, command: &str, text: &str, parts: &[&str]) {
+        let mut rest = text;
         for part in parts {
             let found = rest.split_once(part);
             assert!(found.is_some(), "{command} does not show {part:?}.\n{text}");
@@ -137,14 +147,26 @@ fn a_review_runs_from_open_to_the_result() {
     table.shows(
         "result",
         &[
-            "ANSWERED\n",
-            "\nOpen findings: none.\n",
-            "\nA              7.00\nB              3.00\nBallots           3\n",
-            "\nFINDING A\ne",
-            "\nFINDING B\ne",
-            "\nRun hall why ",
+            "review ",
+            ": ANSWERED. 3 of 3 seats voted.\nMARKS  ",
+            question,
+            "\n2 findings. The heaviest: A 7.0, B 3.0.\nA  e",
+            "\nB  e",
+            "\nOpen: each finding has an answer.\nRun hall result ",
+            " --details.\n",
         ],
     );
+    let data = table.details(&[
+        "ANSWERED\n",
+        "\nOpen findings: none.\n",
+        "\nA              7.00\nB              3.00\nBallots           3\n",
+        "\nFINDING A\ne",
+        "\nFINDING B\ne",
+        "\nRun hall why ",
+    ]);
+    // This format has no material, so it counts none.
+    assert_eq!(data.get("facts_not_shown"), None);
+    assert_eq!(data.get("lowest_text"), None);
     table.shows(
         "why",
         &[
@@ -186,6 +208,15 @@ fn a_forecast_runs_from_open_to_the_result() {
     table.shows(
         "result",
         &[
+            "forecast ",
+            ": ANSWERED. 3 of 3 seats voted.\nMARKS  ",
+            question,
+            "\nMiddle number: 9. First vote: 9.\nAt least half of the numbers are from 8 to 14. All are from 8 to 14.\nLowest, 8  e",
+            " s1 | Half the size is a fact.\nHighest, 14  e",
+            " s3 | It dries now.\nOpen: ",
+        ],
+    );
+    let data = table.details(&[
             "ANSWERED\n",
             "\nMiddle number of the last vote: 9.\n",
             "First vote: middle number 9. At least half of the numbers are from 6 to 21. All are from 6 to 21. Ballots: 3.\n",
@@ -195,8 +226,14 @@ fn a_forecast_runs_from_open_to_the_result() {
             "\nHIGHEST NUMBER, 14\n",
             " s3 | It dries now.\n",
             "\nRun hall why ",
-        ],
-    );
+    ]);
+    assert_eq!(data["facts_not_shown"], 0);
+    for (end, text) in [
+        ("lowest_text", " s1 | Half the size is a fact."),
+        ("highest_text", " s3 | It dries now."),
+    ] {
+        assert!(string(&data[end]).ends_with(text), "{data}");
+    }
     table.shows(
         "why",
         &[
@@ -249,6 +286,14 @@ fn a_debate_runs_from_open_to_the_result() {
     table.shows(
         "result",
         &[
+            "debate ",
+            ": ANSWERED. 4 of 4 seats voted.\nMARKS  ",
+            question,
+            "\nBest: B, 7.5 of 10. 3 of 4 seats give no position more points. Then A 6.0. First vote: A 5.2, B 5.0.\nB  e3 lead | South of the lake\nAgainst: 1 seat prefers A. It says why:\ne",
+            " s1 | The road decides it.\nOpen: no objection waits for an answer.\n",
+        ],
+    );
+    table.details(&[
             "ANSWERED\n",
             "\nTop of the last vote: B. 3 of 4 ballots give no position more points than B.\nView against: 1 prefer A.\nOpen objections: none.\n",
             "\nB               5.00        7.50\nA               5.25        6.00\n",
@@ -256,8 +301,7 @@ fn a_debate_runs_from_open_to_the_result() {
             "\nVIEW AGAINST, for A\n",
             " s1 | The road decides it.\n",
             "\nRun hall why ",
-        ],
-    );
+    ]);
     table.shows(
         "why",
         &[

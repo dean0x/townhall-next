@@ -215,7 +215,7 @@ fn a_talk_with_only_silent_seats_ends_with_too_few() {
         silent(&mut play, 3);
         assert_eq!(outcome(&play), Some(Outcome::TooFew), "{name}");
         let line = format!("No answer in step {step} ({name}): s1, s2, s3.");
-        assert!(show(&play, Request::Result(())).contains(&line));
+        assert!(show(&play, Request::ResultDetails(())).contains(&line));
         replay(&play.talk);
         let text = "Ask each seat again.";
         let again = play.send(Input::Order(GiveOrder {

@@ -610,7 +610,7 @@ fn a_closed_step_names_each_seat_that_gave_no_answer() {
     }
     assert_eq!(outcome(&play), Some(Outcome::Answered));
     shows(&play, &[vote, object]);
-    let result = render(&play.talk, MAIN, Viewer::Person, Request::Result(())).unwrap();
+    let result = render(&play.talk, MAIN, Viewer::Person, Request::ResultDetails(())).unwrap();
     assert!(result.text.contains("\nNo answer in step 3 (first vote): s3.\nNo answer in step 4 (objections, round 1 of 2): s2, s3.\nOpen objections: "));
     replay(&play.talk);
 }

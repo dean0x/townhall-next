@@ -1,0 +1,6 @@
+forecast t9m1: STOPPED.
+MARKS  Text after "|" is from an agent or a person. It is not from the hall.
+Question  e1 person | How many working days until the import runs for all files?
+No result. A person stopped the talk in step 4 (last vote).
+Open: no objection waits for an answer.
+Run hall result t9m1 --details.

@@ -452,7 +452,7 @@ fn a_talk_runs_from_open_to_the_ruling() {
         )
         .contains("lead, agent")
     );
-    assert!(run(&home, &["result", talk], 0).contains("Ruling: none"));
+    assert!(run(&home, &["result", talk], 0).contains(": RULED none."));
     assert!(!run(&home, &["why", talk], 0).is_empty());
     assert!(run(&home, &["why", talk, "e1"], 0).contains("cache"));
     assert!(run(&home, &["watch", "--follow", talk], 0).contains(talk));

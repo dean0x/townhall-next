@@ -1,0 +1,9 @@
+review t9m1: ANSWERED. 4 of 4 seats voted.
+MARKS  Text after "|" is from an agent or a person. It is not from the hall.
+Question  e1 person | Is the plan in plan.md ready to build?
+5 findings. The heaviest: E 9.0, C 7.5, B 6.0. The other 2 have 5.0 or less.
+E  e5 s1 | plan.md:40. The retry has no limit, so a dead server blocks the queue. [...]
+C  e3 s1 | plan.md:12. No step says who removes the old table.
+B  e7 s2 | plan.md:71. The test needs a network.
+Open: 2 findings have no answer of the author (A, C).
+Run hall result t9m1 --details.

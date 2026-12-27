@@ -1,0 +1,6 @@
+review t9m1: STOPPED.
+MARKS  Text after "|" is from an agent or a person. It is not from the hall.
+Question  e1 person | Is the plan in plan.md ready to build?
+No result. The lead stopped the talk in step 3 (vote).
+Open: 2 findings have no answer of the author (A, C).
+Run hall result t9m1 --details.

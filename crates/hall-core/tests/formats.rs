@@ -250,9 +250,21 @@ fn end(play: &Play) -> String {
     replay(&play.talk);
     let result = play.talk.result(MAIN).unwrap();
     let outcome = result.outcome.unwrap().name();
-    for request in [Request::Result(()), Request::Why(None)] {
+    for request in [
+        Request::Result(()),
+        Request::ResultDetails(()),
+        Request::Why(None),
+    ] {
         let output = render(&play.talk, MAIN, Viewer::Person, request).unwrap();
         assert_eq!(output.exit, 0);
+    }
+    let short = render(&play.talk, MAIN, Viewer::Person, Request::Result(())).unwrap();
+    // At most eight lines and one command, also with the longest texts and the longest lists.
+    assert!(short.text.lines().count() <= 9, "{}", short.text);
+    for line in short.text.lines() {
+        let text = line.split_once(" | ").map_or("", |(_, text)| text);
+        assert!(text.chars().count() <= 106, "{line}");
+        assert!(line.chars().count() <= 220, "{line}");
     }
     format!(
         "{outcome} {} | {} | {} | open {}",

@@ -457,7 +457,7 @@ Total: {} tokens, ${:.4}. The price does not include codex default.
     }
     assert!(!output.contains(&format!("{talk}-s")));
     let result = play.home.run(&["result", talk]);
-    assert!(exit(&result, 0).contains("Last vote"));
+    assert!(exit(&result, 0).contains(": TIED. 3 of 3 seats voted.\n"));
     let again = play.run(&["--claude", "opus=1"]);
     assert_eq!(
         exit(&again, 3),
@@ -701,7 +701,7 @@ fn a_tool_that_the_hall_does_not_know_ends_the_seat() {
     assert_eq!(code, Some(0), "{shown}");
     assert!(shown.contains("Step 1 (facts) closed with no answer from s1, s2, s3."));
     let result = play.home.run(&["result", &play.talk]);
-    assert!(exit(&result, 0).contains(&format!("{}: TOO_FEW", play.talk)));
+    assert!(exit(&result, 0).contains(&format!("{}: TOO_FEW.", play.talk)));
     assert!(!shown.contains("Saved as"), "{shown}");
     assert_eq!(play.starts(), 3);
 }

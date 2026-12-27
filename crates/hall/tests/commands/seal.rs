@@ -375,7 +375,11 @@ fn real_commands_keep_values_sealed_until_release() {
             assert!(shown, "Value {n} is not released.");
         }
         let tally = super::output(home.command(&["result", play.talk]).args(flag));
-        assert!(answer(&tally, 0).contains("Last vote"));
+        assert!(answer(&tally, 0).contains(if flag.is_some() {
+            "Last vote"
+        } else {
+            " seats voted."
+        }));
     }
     run(
         &home,
@@ -449,7 +453,7 @@ fn a_forecast_keeps_its_numbers_sealed_until_release() {
     play.log_lacks(&hidden);
     play.act(2, &["number", "6"], "");
     released(&play, "why", &hidden[2..]);
-    released(&play, "result", &[marks[3], last[0], last[1]]);
+    released(&play, "result", &[last[0], last[1]]);
 }
 
 #[test]
@@ -471,7 +475,7 @@ fn a_review_keeps_its_weights_sealed_until_release() {
     play.log_lacks(&marks);
     play.act(1, &["score", "A=4"], "");
     released(&play, "why", &marks);
-    released(&play, "result", &["5.50", finding]);
+    released(&play, "result", &["5.5", finding]);
 }
 
 #[cfg(debug_assertions)]

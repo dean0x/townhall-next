@@ -85,7 +85,7 @@ fn the_printed_ruling_command_uses_the_run_even_after_an_order() {
     play.pass_due();
     cast_ballots(&mut play);
 
-    let result = render(&play.talk, MAIN, Viewer::Person, Request::Result(())).unwrap();
+    let result = render(&play.talk, MAIN, Viewer::Person, Request::ResultDetails(())).unwrap();
     assert_eq!(result.exit, 0);
     let line = result
         .text
@@ -236,7 +236,7 @@ fn result_after(ballot: &str) -> String {
         }
         play.pass_due();
     }
-    let result = render(&play.talk, MAIN, Viewer::Person, Request::Result(())).unwrap();
+    let result = render(&play.talk, MAIN, Viewer::Person, Request::ResultDetails(())).unwrap();
     assert_eq!(result.exit, 0);
     result.text
 }
@@ -265,7 +265,7 @@ fn a_result_with_no_ballot_does_not_say_best_first() {
         reason: None,
     });
     assert_eq!(play.send(stop).exit(), 0);
-    let result = render(&play.talk, MAIN, Viewer::Person, Request::Result(())).unwrap();
+    let result = render(&play.talk, MAIN, Viewer::Person, Request::ResultDetails(())).unwrap();
     let options = "\nOPTIONS\nOPTION A\ne2 person | North\nOPTION B\ne3 person | South\n";
     assert!(result.text.contains(options), "{}", result.text);
     assert!(!result.text.contains("best first"), "{}", result.text);

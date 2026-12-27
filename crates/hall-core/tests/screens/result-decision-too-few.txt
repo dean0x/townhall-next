@@ -1,0 +1,6 @@
+decision t9m1: TOO_FEW.
+MARKS  Text after "|" is from an agent or a person. It is not from the hall.
+Question  e1 person | Where do we keep the log of the talks?
+No result. Too few options in step 2 (options).
+Open: no objection waits for an answer. No answer in step 1 (s3). All texts: hall result t9m1 --details
+Run hall order "TEXT" --talk t9m1 --from options.

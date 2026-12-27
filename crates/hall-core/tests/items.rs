@@ -439,7 +439,7 @@ fn a_full_review_keeps_each_finding_from_the_text_to_the_result() {
     let result = play.talk.result(MAIN).unwrap();
     assert_eq!(result.last.as_ref().unwrap().points.len(), 39);
     assert_eq!(result.open_objections.len(), 0);
-    let output = render(&play.talk, MAIN, Viewer::Person, Request::Result(())).unwrap();
+    let output = render(&play.talk, MAIN, Viewer::Person, Request::ResultDetails(())).unwrap();
     for n in 1..=13 {
         for i in 1..=3 {
             let text = format!("Part {n}, page {i} has");
@@ -654,7 +654,7 @@ fn equal_findings_at_the_top_are_no_tie() {
     let last = play.talk.result(MAIN).unwrap().last.as_ref().unwrap();
     // Each finding counts for itself, so none is at the top.
     assert_eq!((last.top.len(), last.against.is_none()), (0, true));
-    let output = render(&play.talk, MAIN, Viewer::Person, Request::Result(())).unwrap();
+    let output = render(&play.talk, MAIN, Viewer::Person, Request::ResultDetails(())).unwrap();
     let votes = "\nVOTES, average points, best first\nFinding   Last vote\nA              8.00\nB              8.00\nBallots           3\n\n";
     assert!(output.text.contains(votes), "{}", output.text);
     let text = output.text.to_lowercase();
@@ -694,7 +694,7 @@ fn a_forecast_shows_the_middle_the_half_and_the_reasons_for_both_ends() {
     assert_eq!(outcome(&play), Some(Outcome::Answered));
     // First: 3, 5, 8, 14, 40. Last: 3, 9, 12, 15, 21.
     let lines = "\nNUMBERS\nFirst vote: middle number 8. At least half of the numbers are from 5 to 14. All are from 3 to 40. Ballots: 5.\nLast vote: middle number 12. At least half of the numbers are from 9 to 15. All are from 3 to 21. Ballots: 5.\n";
-    let result = text(&play, Request::Result(()));
+    let result = text(&play, Request::ResultDetails(()));
     assert!(
         result.contains("\nSUMMARY\nMiddle number of the last vote: 12.\n"),
         "{result}"
@@ -728,13 +728,13 @@ fn an_even_forecast_shows_the_point_between_the_two_middle_numbers() {
     numbers(&mut play, &[15, 3, 21, 9, 12, 30]);
     let last = play.talk.result(MAIN).unwrap().last.as_ref().unwrap();
     assert_eq!(last.spread.unwrap().middle, (12, 15));
-    let result = text(&play, Request::Result(()));
+    let result = text(&play, Request::ResultDetails(()));
     let line = "\nLast vote: middle number 13.5. At least half of the numbers are from 9 to 21. All are from 3 to 30. Ballots: 6.\n";
     assert!(result.contains(line), "{result}");
 
     // Equal numbers have no two ends to explain.
     numbers(&mut same, &[6; 6]);
-    let result = text(&same, Request::Result(()));
+    let result = text(&same, Request::ResultDetails(()));
     assert!(
         result.contains("\nMiddle number of the last vote: 6.\n"),
         "{result}"
@@ -761,7 +761,7 @@ fn a_forecast_with_too_few_last_votes_has_no_middle_number() {
         }
         assert_eq!(outcome(play), Some(Outcome::TooFew));
     }
-    let result = text(&play, Request::Result(()));
+    let result = text(&play, Request::ResultDetails(()));
     assert!(
         result.contains("\nThe last vote has no middle number.\n"),
         "{result}"

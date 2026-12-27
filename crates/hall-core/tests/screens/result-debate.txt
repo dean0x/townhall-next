@@ -1,0 +1,9 @@
+debate t9m1: ANSWERED. 4 of 4 seats voted.
+MARKS  Text after "|" is from an agent or a person. It is not from the hall.
+Question  e1 person | Which language does the new service get?
+Best: A, 7.0 of 10. 3 of 4 seats give no position more points. Then B 6.0. First vote: A 5.0, B 6.5.
+A  e2 person | Write the service in Rust.
+Against: 1 seat prefers B. It says why:
+e26 s4 | Five people know Go, and one knows Rust.
+Open: no objection waits for an answer.
+Run hall result t9m1 --details.

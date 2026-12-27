@@ -3,17 +3,30 @@
 /// Show control signs and hidden signs as codes. A line break is a control sign.
 pub fn escape(text: &str) -> String {
     let mut escaped = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    let mut left = [None; 3];
-    while let Some(c) = chars.next() {
-        if hidden(c, left, chars.peek().copied()) {
-            escaped.extend(c.escape_unicode());
-        } else {
-            escaped.push(c);
-        }
-        left = [Some(c), left[0], left[1]];
+    for (c, is_hidden) in signs(text) {
+        push(&mut escaped, c, is_hidden);
     }
     escaped
+}
+
+fn push(text: &mut String, c: char, is_hidden: bool) {
+    if is_hidden {
+        text.extend(c.escape_unicode());
+    } else {
+        text.push(c);
+    }
+}
+
+/// Each sign, and if it prints as a code.
+fn signs(text: &str) -> impl Iterator<Item = (char, bool)> {
+    let mut chars = text.chars().peekable();
+    let mut left = [None; 3];
+    std::iter::from_fn(move || {
+        let c = chars.next()?;
+        let is_hidden = hidden(c, left, chars.peek().copied());
+        left = [Some(c), left[0], left[1]];
+        Some((c, is_hidden))
+    })
 }
 
 /// `left` holds the last three signs before `c`, the nearest one first.
@@ -210,6 +223,45 @@ pub fn print(entry: EntryNo, author: Author, text: &str) -> String {
         printed.push_str(&escape(line));
     }
     printed
+}
+
+/// The largest number of signs of a text in a short view.
+const BRIEF: usize = 100;
+
+/// The first line of a text that is not blank, behind its mark. It says if more follows.
+pub fn print_brief(entry: EntryNo, author: Author, text: &str) -> String {
+    let mut lines = text.split('\n').filter(|line| !line.trim().is_empty());
+    let line = lines.next().unwrap_or_default();
+    let mut is_cut = lines.next().is_some();
+    let mut shown = String::new();
+    let mut size = 0;
+    // The last place where a cut splits no sign.
+    let mut end = 0;
+    let mut signs = signs(line).peekable();
+    while let Some((c, is_hidden)) = signs.next() {
+        size += if is_hidden {
+            c.escape_unicode().len()
+        } else {
+            1
+        };
+        if size > BRIEF {
+            shown.truncate(end);
+            is_cut = true;
+            break;
+        }
+        push(&mut shown, c, is_hidden);
+        let is_joined = matches!(signs.peek(), Some(&(next, false)) if joins_left(next));
+        if !is_joined && (is_hidden || !matches!(c, '\u{200c}' | '\u{200d}')) {
+            end = shown.len();
+        }
+    }
+    let more = if is_cut { " [...]" } else { "" };
+    format!("{entry} {author} | {shown}{more}")
+}
+
+/// The sign changes the one before it: a joiner, a selector, a skin tone or an accent.
+fn joins_left(c: char) -> bool {
+    matches!(c, '\u{200c}' | '\u{200d}' | '\u{fe0e}' | '\u{fe0f}' | '\u{1f3fb}'..='\u{1f3ff}' | '\u{300}'..='\u{36f}')
 }
 
 /// The largest number that a vote takes.

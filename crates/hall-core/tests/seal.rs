@@ -174,7 +174,13 @@ fn examine_counts(out: &Output, stage: Stage, kind: ViewKind, samples: &[Sample]
     };
     let summary = matches!(
         kind,
-        ViewKind::Result | ViewKind::ResultJson | ViewKind::Why
+        ViewKind::ResultDetails | ViewKind::ResultJson | ViewKind::Why
+    );
+    // The short result has the points in one line.
+    assert_eq!(
+        out.text.contains("Best: "),
+        kind == ViewKind::Result && matches!(stage, Stage::Ruling | Stage::Ruled),
+        "Points: {stage:?} {kind:?}"
     );
     for (title, tally) in ["First vote", "Last vote"].into_iter().zip(expected) {
         assert_eq!(
@@ -190,6 +196,7 @@ fn examine_counts(out: &Output, stage: Stage, kind: ViewKind, samples: &[Sample]
             ["A  ", "B  ", "C  "]
                 .iter()
                 .any(|label| line.starts_with(label))
+                && !line.contains(" | ")
         })
         .count();
     assert_eq!(
@@ -374,6 +381,7 @@ fn check(talk: &Talk, stage: Stage, samples: &[Sample], refusal: Reply) {
                 ViewKind::DueJson => vec![(Request::DueJson(()), None)],
                 ViewKind::Watch => vec![(Request::Watch(Duration::ZERO), None)],
                 ViewKind::Result => vec![(Request::Result(()), None)],
+                ViewKind::ResultDetails => vec![(Request::ResultDetails(()), None)],
                 ViewKind::ResultJson => vec![(Request::ResultJson(()), None)],
                 ViewKind::Why => std::iter::once((Request::Why(None), None))
                     .chain(
@@ -419,13 +427,19 @@ fn check(talk: &Talk, stage: Stage, samples: &[Sample], refusal: Reply) {
                         {
                             stage.on_card(sample, viewer)
                         }
-                        ViewKind::Result | ViewKind::ResultJson
+                        ViewKind::Result | ViewKind::ResultDetails | ViewKind::ResultJson
                             if i == 1 && matches!(stage, Stage::Ruling) =>
                         {
                             Seen::Body
                         }
-                        // A result shows each option.
-                        ViewKind::Result | ViewKind::ResultJson
+                        // The short result shows the option at the top.
+                        ViewKind::Result
+                            if sample.batch == Options && matches!(stage, Stage::Ruling) =>
+                        {
+                            Seen::Body
+                        }
+                        // The long one shows each option.
+                        ViewKind::ResultDetails | ViewKind::ResultJson
                             if sample.batch == Options
                                 && allowed
                                 && matches!(
@@ -653,6 +667,7 @@ fn views_without_the_second_seat(talk: &Talk) -> Vec<(ViewKind, String)> {
         look(ViewKind::Due, Request::Due(()));
         look(ViewKind::Watch, Request::Watch(Duration::ZERO));
         look(ViewKind::Result, Request::Result(()));
+        look(ViewKind::ResultDetails, Request::ResultDetails(()));
         look(ViewKind::Why, Request::Why(None));
         for id in ids() {
             look(ViewKind::Why, Request::Why(Some(id)));
@@ -791,6 +806,7 @@ fn each_view(talk: &Talk, viewer: Viewer, refusals: &[Reply]) -> Vec<(ViewKind, 
             ViewKind::DueJson => vec![Request::DueJson(())],
             ViewKind::Watch => vec![Request::Watch(Duration::ZERO)],
             ViewKind::Result => vec![Request::Result(())],
+            ViewKind::ResultDetails => vec![Request::ResultDetails(())],
             ViewKind::ResultJson => vec![Request::ResultJson(())],
             ViewKind::Why => std::iter::once(None)
                 .chain(ids().map(Some))

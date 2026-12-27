@@ -899,7 +899,7 @@ fn the_minority_keeps_its_fact_and_the_unanswered_objection() {
     assert_eq!(minority.fact, Some(fact));
     assert_eq!(data.open_objections, [debt]);
     // Five facts; the group saw one of them.
-    assert_eq!(data.facts_not_shown, 4);
+    assert_eq!(data.facts_not_shown, Some(4));
     let objection = &data.open_objection_texts[0];
     assert_eq!(objection.option, OptionId::parse("A"));
     assert_eq!(objection.text, format!("{debt} s1 | The gate has no ramp."));
