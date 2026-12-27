@@ -805,7 +805,18 @@ fn before_access(call: &Command) -> Vec<(Field, &str)> {
             .into_iter()
             .chain(reason.iter().map(|value| (Field::Reason, value.as_str())))
             .collect(),
-        _ => Vec::new(),
+        // These have no text, only words, ids, numbers and switches.
+        Command::Serve {}
+        | Command::ServeStop {}
+        | Command::Next { .. }
+        | Command::Read { .. }
+        | Command::Silent { .. }
+        | Command::Run { .. }
+        | Command::Due { .. }
+        | Command::Watch { .. }
+        | Command::Result { .. }
+        | Command::Why { .. }
+        | Command::Verify { .. } => Vec::new(),
     }
 }
 
