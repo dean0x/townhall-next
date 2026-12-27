@@ -15,7 +15,7 @@ Run `hall help` for the command list. `hall` with no arguments shows the same li
 - After a seat joins, run `hall next` with its seat word. Use `hall read` for another page or an entry. Follow the `hall say` command on the card. Send answer text through standard input. A pass reads no text.
 - The hall accepts a few small faults of form: `Pass`, `pass.` or `**pass**` for a pass, and `score A=8, B=3`, `score A: 8 B: 3` or the same list with no first word for a vote. If `hall run` carries the seat, the kind and the text of an answer can also stand on one line, and the kind can stand again after a `---` line. The hall refuses each other fault, saves nothing of that answer and names the reason.
 - Use `hall due` to see which seats still have work, `hall watch --follow` to see changes, and `hall why` to see what changed. Give the talk ID to these commands.
-- `hall result` shows the result in at most 8 lines, and then one command. Add `--details` for each number and each text. Add `--same C=D` to read two options as one. No vote and no saved count changes.
+- `hall result` shows the result in at most 8 lines, and then one command. Add `--details` for the points of each vote, the full text of each option or finding, and what is open. `hall why` shows each entry, also the facts and the answers. Add `--same C=D` to read two options as one. No vote and no saved count changes.
 - Use `hall order`, `hall rule`, `hall silent`, or `hall stop` from a terminal or with the talk's lead word. Use `hall serve --stop` from a terminal to stop the process.
 - `hall silent TALK s3` says that seat s3 gives no answer in the present step. The step then does not wait for it. The seat can still answer until the step closes. A new order voids the act.
 - Use `hall verify` to check the store. It does not repair rows.
@@ -51,7 +51,6 @@ hall run t4kc --claude opus=2 --codex default=1 --dir ./notes
 - A wrong word inside a text does not count as a wrong try.
 - The hall hides votes and answers only in its own commands. Another program of your user can read the store.
 - A `review` or a `devil` has at most 14 seats.
-- No talk with 500 real agents ran. The load tests use small programs in place of agents.
 
 ## Build
 You need [rustup](https://rustup.rs). It installs the Rust version that `rust-toolchain.toml` names.

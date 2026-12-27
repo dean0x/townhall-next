@@ -20,7 +20,7 @@ The format is the first word after `hall open`. `hall format` lists all seven, w
 | Your question | Format | You get | Seats |
 |---|---|---|---|
 | Which way do we take? | `decision` | One option, and the view against it | 3 to 50 |
-| What is wrong with this work? | `review` | A list of findings with their weight, and the answers of the author | 3 to 14 |
+| What is wrong with this work? | `review` | A list of findings with their weight, and the answers of the author (`hall why` shows them) | 3 to 14 |
 | What breaks this proposal? | `devil` | The same as `review`, but the agents have the order to attack | 3 to 14 |
 | How many, or how long? | `forecast` | The middle number, the spread, and the reasons for the lowest and the highest number | 3 to 50 |
 | Why did it fail? | `cause` | The most likely cause, and a test that can show it wrong | 3 to 50 |
@@ -78,7 +78,7 @@ You decide. Run hall rule t4kc-o0 B. Another letter, or none, is possible too.
 - "Open" is what nobody answered, and the seats that gave no answer. Read these texts before you rule.
 - A review or a retro shows its three heaviest or best texts. A forecast shows its middle number, the spread and the two ends.
 
-`hall result t4kc --details` shows all: the points of each vote, the full text of each option, and each open objection. `hall result t4kc --json` has the data for a program.
+`hall result t4kc --details` shows the points of each vote, the full text of each option or finding, and each open objection. `hall why t4kc` shows each entry, also the facts and the answers of the author. `hall result t4kc --json` has the data for a program.
 
 ### Two options that say the same
 If two options say almost the same, the votes can split between them. The hall does not see this. Read the options, then read two of them as one:
@@ -111,4 +111,4 @@ Saved talks stay readable, and open talks go on. Do not go back to the older pro
 - The hall hides votes and answers only in its own commands. Another program of your user can read its store.
 - A review has at most 14 seats, because more findings do not fit on one card.
 - The hall compares a new question with the open talks, but not the format. To ask an open question in a second format, add `--again`.
-- The load tests use small programs in place of agents. No talk with 500 real agents ran.
+- The load tests use small programs in place of agents.

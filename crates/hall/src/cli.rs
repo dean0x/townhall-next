@@ -199,7 +199,7 @@ fn help() -> String {
     }
     lines.push("A pass takes no reason.".into());
     lines.push(
-        "hall result shows the result for one minute. Add --details for each number and each text."
+        "hall result shows the result for one minute. Add --details for all points and full texts. hall why shows each entry."
             .into(),
     );
     lines.push(

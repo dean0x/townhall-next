@@ -163,7 +163,7 @@ fn a_result_is_short_until_the_line_asks_for_the_details() {
     assert_eq!(details("result --details tabcd --json"), (true, true));
     // The same word means less in another command.
     let help = help();
-    assert!(help.contains("\nhall result shows the result for one minute. Add --details for each number and each text.\n"));
+    assert!(help.contains("\nhall result shows the result for one minute. Add --details for all points and full texts. hall why shows each entry.\n"));
     assert!(help.contains("\nWith hall run, --details only adds a line for each try.\n"));
 }
 
