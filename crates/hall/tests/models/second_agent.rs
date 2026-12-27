@@ -313,6 +313,8 @@ fn run_killed(place: &Place, starts: &str) -> (bool, String) {
             let waits = || fs::read_to_string(&second).is_ok_and(|text| text.contains(WAITS));
             wait_until(|| waits() || has_ended.load(Ordering::Relaxed));
             if waits() {
+                // The second runner asks for the lock again after one second.
+                sleep(Duration::from_millis(1500));
                 assert_eq!(place.starts(), 2);
                 fs::write(place.path("stub/go"), "").unwrap();
             }
