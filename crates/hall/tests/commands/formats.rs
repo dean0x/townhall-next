@@ -1,6 +1,7 @@
 //! Talks of the formats through the real commands. Each answer has the form that its card prints.
 
-use crate::{Home, Value, code, json, run, say};
+use crate::support::make_dir;
+use crate::{Home, Value, code, json, output, run, say};
 
 const UNKNOWN: &str = "Unknown format. Run hall open again with one of these names: decision, review, devil, forecast, cause, debate, retro.\n";
 
@@ -330,6 +331,37 @@ fn open_refuses_wrong_numbers_with_one_reason_and_saves_nothing() {
         assert_eq!(run(&home, &args, 2), format!("{reason}\n"), "{format}");
     }
     assert!(run(&home, &["watch"], 0).starts_with("No open talks."));
+}
+
+#[test]
+fn format_lists_each_format_and_touches_nothing() {
+    const LIST: &str = "\
+decision, 3 to 50 seats: Choose one option. Keep the reasons and the view against it.
+review, 3 to 14 seats: Find what is wrong with a work. The author answers. The reviewers say how heavy each finding is.
+devil, 3 to 14 seats: Try to break one proposal before it costs something. The owner answers each attack.
+forecast, 3 to 50 seats: Estimate one number. Keep the spread, and the reasons for the lowest and the highest number.
+cause, 3 to 50 seats: Find the most likely cause of a failure, and the test that can show it wrong.
+debate, 4 to 12 seats: Give each position a defender. Then see which position is the strongest.
+retro, 3 to 20 seats: Look back on finished work. Choose the changes for the next time.
+Run hall open NAME QUESTION --seats N.
+";
+    let home = Home::new();
+    assert_eq!(run(&home, &["format"], 0), LIST);
+    assert!(!home.path.exists());
+    make_dir(&home.path, 0o700);
+    assert_eq!(json(&home.run(&["format", "--json"]), 0)["text"], LIST);
+    assert!(std::fs::read_dir(&home.path).is_ok_and(|mut files| files.next().is_none()));
+    // The other commands need a home folder.
+    let bare = |name: &str| {
+        let mut command = home.command(&[name]);
+        output(command.env_remove("HOME").env_remove("HALL_HOME"))
+    };
+    assert_eq!(bare("format").status.code(), Some(0));
+    assert_eq!(bare("watch").status.code(), Some(5));
+    assert_eq!(
+        run(&home, &["format", "review"], 2),
+        "Too many arguments.\nUse: hall format\n"
+    );
 }
 
 #[test]

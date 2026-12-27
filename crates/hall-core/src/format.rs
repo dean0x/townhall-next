@@ -158,7 +158,8 @@ impl Format {
             .fold(0, |sum, _| sum + 1)
     }
 
-    pub(crate) fn seat_range(&self) -> (u16, u16) {
+    /// The least and the largest number of seats of a talk.
+    pub fn seat_range(&self) -> (u16, u16) {
         self.roles
             .values()
             .filter(|role| !role.is_ruling())

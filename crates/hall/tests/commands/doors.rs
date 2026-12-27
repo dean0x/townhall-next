@@ -71,6 +71,7 @@ fn each_command_uses_the_expected_door() {
     let cap = code(&home, seat);
     let free = [
         (vec!["help"], 0),
+        (vec!["format"], 0),
         (vec!["join", seat], 0),
         (vec!["next", seat], 0),
         (vec!["read", seat, "1"], 0),

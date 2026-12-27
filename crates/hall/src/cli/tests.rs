@@ -17,7 +17,8 @@ fn help_parser_and_process_list_the_same_commands() {
     assert_eq!(visible.len(), SPECS.len());
     assert_eq!(visible[..4], ["join", "next", "read", "say"]);
     let mut commands: BTreeSet<_> = visible.into_iter().collect();
-    assert!(commands.remove("help"));
+    // The client answers these two itself.
+    assert!(commands.remove("help") && commands.remove("format"));
     assert_eq!(commands, door::command_names());
     for spec in SPECS {
         let args = [spec.word, "--not-a-flag"].map(OsString::from);

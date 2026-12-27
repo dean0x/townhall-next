@@ -205,6 +205,7 @@ impl<'a> Talk<'a> {
         }
         for (args, exit) in [
             (vec!["help"], 0),
+            (vec!["format"], 0),
             (vec!["serve"], 0),
             (vec!["serve", "--stop"], 5),
             (vec!["run", t, "--claude", "opus=1"], 5),
@@ -291,8 +292,8 @@ fn real_commands_keep_values_sealed_until_release() {
     assert_eq!(
         names,
         BTreeSet::from([
-            "due", "help", "join", "next", "open", "order", "read", "result", "rule", "run", "say",
-            "serve", "silent", "stop", "verify", "watch", "why",
+            "due", "format", "help", "join", "next", "open", "order", "read", "result", "rule",
+            "run", "say", "serve", "silent", "stop", "verify", "watch", "why",
         ])
     );
 

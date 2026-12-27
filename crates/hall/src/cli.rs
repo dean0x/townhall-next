@@ -6,6 +6,7 @@ use std::io::{self, IsTerminal, Read, Write};
 use std::process::ExitCode;
 
 use hall_core::entry::{EntryNo, SeatId, TalkId};
+use hall_core::format::Format;
 use hall_core::integrity::forms;
 use hall_core::text::{self, Field, OptionId};
 
@@ -22,6 +23,7 @@ enum Name {
     Read,
     Say,
     Open,
+    Format,
     Order,
     Rule,
     Stop,
@@ -113,6 +115,7 @@ const SPECS: &[Spec] = &[
             ("--again", Switch),
         ],
     ),
+    Spec::new(Name::Format, "format", "", &[]),
     Spec::new(
         Name::Order,
         "order",
@@ -194,9 +197,25 @@ fn help() -> String {
     lines.join("\n")
 }
 
+/// The built-in formats. The program knows them, so no process and no file is necessary.
+fn formats() -> Result<String, String> {
+    let mut text = String::new();
+    for name in Format::names() {
+        let format = Format::builtin(name).map_err(|error| error.to_string())?;
+        let (low, high) = format.seat_range();
+        text.push_str(&format!(
+            "{name}, {low} to {high} seats: {}\n",
+            format.purpose()
+        ));
+    }
+    text.push_str("Run hall open NAME QUESTION --seats N.\n");
+    Ok(text)
+}
+
 /// What one command line asks for.
 enum Action {
-    Help,
+    /// The program knows the answer itself.
+    Print(String),
     Send(Command),
     /// The client itself carries the talk. It makes many calls.
     Carry(Options),
@@ -208,7 +227,7 @@ pub fn run(args: &[OsString]) -> ExitCode {
     let response = match action {
         Ok(Action::Send(call)) => execute(call, json),
         Ok(Action::Carry(options)) => carry(options, json),
-        Ok(Action::Help) => Response::text(0, help()),
+        Ok(Action::Print(text)) => Response::text(0, text),
         Err(error) => error,
     };
     let exit = response.exit;
@@ -295,7 +314,7 @@ fn parse(
         command = words.next();
     }
     let Some(command) = command else {
-        return (Ok(Action::Help), json);
+        return (Ok(Action::Print(help())), json);
     };
     let selected = command.and_then(|word| SPECS.iter().find(|spec| spec.word == word));
     let fallback_json = words
@@ -480,7 +499,7 @@ fn build(
     terminal: bool,
 ) -> Result<Action, String> {
     let max = match name {
-        Name::Serve | Name::Help => 0,
+        Name::Serve | Name::Help | Name::Format => 0,
         Name::Read | Name::Open | Name::Rule | Name::Silent | Name::Why => 2,
         Name::Say => usize::MAX,
         _ => 1,
@@ -493,7 +512,8 @@ fn build(
     let word = || args.position(0, "seat word").map(str::to_owned);
     let id = String::new;
     Ok(Action::Send(match name {
-        Name::Help => return Ok(Action::Help),
+        Name::Help => return Ok(Action::Print(help())),
+        Name::Format => return formats().map(Action::Print),
         Name::Run => return options(args).map(Action::Carry),
         Name::Serve if args.has("--stop") => Command::ServeStop {},
         Name::Serve => Command::Serve {},
