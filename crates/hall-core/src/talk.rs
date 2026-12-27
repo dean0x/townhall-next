@@ -100,6 +100,10 @@ pub enum Act {
         scores: BTreeMap<OptionId, i16>,
         because: Vec<EntryNo>,
     },
+    Number {
+        value: u64,
+        because: Vec<EntryNo>,
+    },
 }
 
 impl Act {

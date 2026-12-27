@@ -38,7 +38,8 @@ fn text_answers_refuse_terminal_input_without_reading() {
         Some("Put the answer text on standard input. Use a pipe or a here-document.")
     );
     assert_eq!(unreadable.position(), 0);
-    for head in [&["pass"][..], &["score", "A=5", "B=8"][..]] {
+    let ballots: [&[&str]; 3] = [&["pass"], &["score", "A=5", "B=8"], &["number", "14"]];
+    for head in ballots {
         assert_eq!(body(&mut unreadable, true, head).as_deref(), Ok(""));
         assert_eq!(unreadable.position(), 0);
     }

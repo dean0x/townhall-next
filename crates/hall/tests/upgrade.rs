@@ -7,8 +7,9 @@ use std::io::{Seek, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::process::{Command, Stdio};
 
-use hall_core::entry::{SeatId, TalkId};
+use hall_core::entry::{Data, SeatId, TalkId};
 use hall_core::integrity::word;
+use hall_core::talk::Payload;
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use support::Home;
@@ -147,6 +148,22 @@ fn each_old_talk_replays_and_verify_finds_no_damage() {
         old.call(&["verify", printed(name, "talk")]);
     }
     old.call(&["verify"]);
+}
+
+#[test]
+fn a_saved_row_of_an_old_talk_keeps_its_bytes() {
+    let old = Old::new("first");
+    let db = old.db();
+    let mut select = must(db.prepare("SELECT data FROM entry"));
+    let rows = must(select.query_map([], |row| row.get::<_, Vec<u8>>(0)));
+    let mut count = 0;
+    for bytes in rows.map(must) {
+        let data: Data<Payload> = must(serde_json::from_slice(&bytes));
+        let again = must(serde_json::to_vec(&data));
+        assert!(again == bytes, "{}", String::from_utf8_lossy(&bytes));
+        count += 1;
+    }
+    assert!(count > 100, "{count}");
 }
 
 #[test]

@@ -8,7 +8,7 @@ use std::time::Duration;
 use hall_core::engine::{Input, Refusal, Reply, Say};
 use hall_core::entry::Door;
 use hall_core::talk::MAIN;
-use hall_core::text::{AnswerError, AnswerInput, Fault};
+use hall_core::text::{Answer, AnswerError, AnswerInput, Fault};
 use hall_core::view::{Receipt, Request, SeatCard, Viewer, render};
 use support::{KEY, Play, seat};
 
@@ -314,4 +314,53 @@ fn a_seat_outside_the_step_gets_no_line_of_it() {
         };
         assert_eq!(out.text, format!("{WORD}{example}"), "s{n}");
     }
+}
+
+fn read(answer: &str) -> Result<Answer<'_>, AnswerError> {
+    AnswerInput::Relay(answer).check()?.parse()
+}
+
+#[test]
+fn a_number_has_only_digits_and_the_hall_does_not_guess() {
+    for (answer, expected) in [
+        ("number 0\nNothing is left.", 0),
+        ("number 14\nIt is near.", 14),
+        ("number 1000000000000\nIt is far.", 1_000_000_000_000),
+    ] {
+        let Ok(Answer::Number { kind, value, .. }) = read(answer) else {
+            panic!("{answer}: {:?}", read(answer))
+        };
+        assert_eq!((kind, value), ("number", expected));
+    }
+    let Ok(Answer::Number { because, .. }) = read("number 14 --because e4, e5") else {
+        panic!("A number needs no reason")
+    };
+    assert_eq!(because.len(), 2);
+    for (words, fault) in [
+        ("1,450", Fault::Number),
+        ("1.450", Fault::Number),
+        ("1_450", Fault::Number),
+        ("1 450", Fault::Number),
+        ("1.5", Fault::Number),
+        ("12%", Fault::Number),
+        ("12d", Fault::Number),
+        ("+3", Fault::Number),
+        ("-3", Fault::Number),
+        ("~14", Fault::Number),
+        ("1e3", Fault::Number),
+        ("10-14", Fault::Number),
+        ("\u{0661}\u{0664}", Fault::Number),
+        ("many days", Fault::Number),
+        ("1000000000001", Fault::Number),
+        ("99999999999999999999999999", Fault::Number),
+        ("14 days", Fault::SameLine),
+        ("14 --to e4", Fault::To),
+    ] {
+        let answer = format!("number {words}\nIt is near.");
+        assert_eq!(read(&answer), Err(AnswerError::Form(fault)), "{words}");
+    }
+    assert_eq!(
+        read("number NUMBER\nIt is near."),
+        Err(AnswerError::Template)
+    );
 }

@@ -212,6 +212,8 @@ pub fn print(entry: EntryNo, author: Author, text: &str) -> String {
     printed
 }
 
+/// The largest number that a vote takes.
+pub(crate) const MOST_NUMBER: u64 = 1_000_000_000_000;
 /// The largest number of lines of one text.
 pub(crate) const MOST_LINES: usize = 8;
 
@@ -339,6 +341,12 @@ pub enum Answer<'a> {
         because: Vec<EntryNo>,
         reason: Text<'a>,
     },
+    Number {
+        kind: &'a str,
+        value: u64,
+        because: Vec<EntryNo>,
+        reason: Text<'a>,
+    },
     Pick {
         kind: &'a str,
         option: Option<OptionId>,
@@ -354,11 +362,11 @@ pub enum AnswerInput<'a> {
 
 pub struct CheckedAnswer<'a>(AnswerInput<'a>);
 
-/// A pass or a pure score needs no text.
+/// A pass, a pure score or a pure number needs no text.
 pub fn body_optional(head: &[&str]) -> bool {
     matches!(
         parse_answer(head.iter().copied(), "", true),
-        Ok(Answer::Pass | Answer::Score { .. })
+        Ok(Answer::Pass | Answer::Score { .. } | Answer::Number { .. })
     )
 }
 
@@ -563,21 +571,8 @@ fn parse_ballot<'a>(
     }
     let body = strip_eol(body);
     let because = head.because;
-    if let [choice] = head.words.as_slice()
-        && !choice.contains('=')
-    {
-        let reason = read_body(body)?;
-        let option = if *choice == "none" {
-            None
-        } else {
-            Some(OptionId::parse(choice).ok_or(Fault::Numbers)?)
-        };
-        return Ok(Answer::Pick {
-            kind,
-            option,
-            because,
-            reason,
-        });
+    if !head.words.iter().any(|word| word.contains('=')) {
+        return parse_choice(kind, &head.words, because, body);
     }
     let mut scores = BTreeMap::new();
     for word in head.words {
@@ -588,17 +583,66 @@ fn parse_ballot<'a>(
             return Err(Fault::Numbers.into());
         }
     }
-    let reason = if body.is_empty() {
-        Text("")
-    } else {
-        read_body(body)?
-    };
     Ok(Answer::Score {
         kind,
         scores,
         because,
-        reason,
+        reason: read_reason(body)?,
     })
+}
+
+/// A ballot with one word: a number, an option or `none`.
+fn parse_choice<'a>(
+    kind: &'a str,
+    words: &[&str],
+    because: Vec<EntryNo>,
+    body: &'a str,
+) -> Result<Answer<'a>, AnswerError> {
+    let (word, value) = match *words {
+        [word] => (word, number(word)),
+        [word, next, ..]
+            if number(word).is_some() && !next.starts_with(|c: char| c.is_ascii_digit()) =>
+        {
+            return Err(Fault::SameLine.into());
+        }
+        _ => return Err(Fault::Number.into()),
+    };
+    if let Some(value) = value {
+        return Ok(Answer::Number {
+            kind,
+            value,
+            because,
+            reason: read_reason(body)?,
+        });
+    }
+    let option = if word == "none" {
+        None
+    } else {
+        Some(OptionId::parse(word).ok_or(Fault::Number)?)
+    };
+    Ok(Answer::Pick {
+        kind,
+        option,
+        because,
+        reason: read_body(body)?,
+    })
+}
+
+/// Only digits. The hall does not guess what a comma, a point or a unit means.
+fn number(word: &str) -> Option<u64> {
+    if !word.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    word.parse().ok().filter(|&value| value <= MOST_NUMBER)
+}
+
+/// The reason of a ballot. It can be empty.
+fn read_reason(body: &str) -> Result<Text<'_>, AnswerError> {
+    if body.is_empty() {
+        Ok(Text(""))
+    } else {
+        read_body(body)
+    }
 }
 
 fn parse_texts<'a>(
@@ -725,6 +769,7 @@ pub enum Fault {
     Because,
     ManyFacts(u16),
     Numbers,
+    Number,
     Separator,
     NoText,
     ManyTexts(usize),
@@ -747,6 +792,9 @@ impl fmt::Display for Fault {
             }
             Self::Numbers => {
                 "The numbers are not valid. Give each option on your card one number."
+            }
+            Self::Number => {
+                "The number is not valid. Write one whole number with only digits, with no comma, point or unit."
             }
             Self::Separator => "A line --- is not valid here.",
             Self::NoText => "There is no text.",

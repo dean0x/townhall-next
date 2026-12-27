@@ -1,4 +1,4 @@
-use hall_core::count::{Against, Ballot, Tally, tally};
+use hall_core::count::{Against, Ballot, Spread, Tally, median, tally};
 use hall_core::entry::EntryNo;
 use hall_core::text::OptionId;
 
@@ -92,4 +92,53 @@ fn the_lower_option_letter_breaks_a_tie_between_groups_against_the_winner() {
             fact: None
         })
     );
+}
+
+fn numbers(values: &[u64], enough: bool) -> Tally {
+    let ballots: Vec<_> = (1..).map(entry).zip(values.iter().copied()).collect();
+    median(&ballots, enough)
+}
+
+#[test]
+fn the_numbers_of_a_vote_have_a_middle_a_half_and_two_ends() {
+    // Each expected value is from a count by hand of the sorted numbers.
+    let cases: [(&[u64], _, _, _); 6] = [
+        // 7
+        (&[7], (7, 7), (7, 7), (7, 7)),
+        // 5, 40
+        (&[40, 5], (5, 40), (5, 40), (5, 40)),
+        // 3, 5, 8, 14, 40
+        (&[14, 3, 40, 8, 5], (8, 8), (5, 14), (3, 40)),
+        // 3, 5, 8, 10, 14, 40
+        (&[14, 3, 40, 10, 8, 5], (8, 10), (5, 14), (3, 40)),
+        // 3, 5, 8, 10, 14, 15, 20, 40
+        (&[20, 14, 3, 40, 10, 8, 5, 15], (10, 14), (8, 15), (3, 40)),
+        // 0, 6, 6, 6, 1000000000000
+        (
+            &[6, 1_000_000_000_000, 6, 0, 6],
+            (6, 6),
+            (6, 6),
+            (0, 1_000_000_000_000),
+        ),
+    ];
+    for (values, middle, half, (lowest, highest)) in cases {
+        let tally = numbers(values, true);
+        let expected = Spread {
+            lowest,
+            half,
+            middle,
+            highest,
+        };
+        assert_eq!(tally.spread, Some(expected), "{values:?}");
+        assert_eq!(tally.counted.len(), values.len());
+        assert_eq!((tally.points.len(), tally.top.len()), (0, 0));
+        assert_eq!(tally.against, None);
+    }
+}
+
+#[test]
+fn too_few_numbers_have_no_middle() {
+    assert_eq!(numbers(&[], true).spread, None);
+    let few = numbers(&[14], false);
+    assert_eq!((few.spread, few.counted), (None, vec![entry(1)]));
 }
