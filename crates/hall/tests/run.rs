@@ -139,6 +139,11 @@ impl Play {
         Runner::new(&mut self.command(args), &self.dir)
     }
 
+    /// The short result, as `hall result` prints it.
+    fn result(&self) -> String {
+        exit(&self.home.run(&["result", &self.talk]), 0).to_owned()
+    }
+
     /// The files of start `n`.
     fn started(&self, n: usize, file: &str) -> String {
         let path = self.stub(&format!("start-{n}")).join(file);
@@ -375,13 +380,14 @@ To run without Codex, add --no-codex to the same command.
     let starts = play.starts();
     let per_seat = starts as u64 / 3;
     assert_eq!(starts % 3, 0, "{shown}");
+    let result = play.result();
+    assert!(result.contains(": TIED. 3 of 3 seats voted.\n"));
     let end = format!(
         "Starts: {starts} of 36.
 claude opus: {} tokens, ${:.4}.
 codex default: {} tokens.
 Total: {} tokens, ${:.4}. The price does not include codex default.
-{talk} ended. Run hall result {talk}.
-",
+{result}",
         2 * per_seat * 120,
         2.0 * per_seat as f64 * 0.25,
         per_seat * 1050,
@@ -441,9 +447,9 @@ Total: {} tokens, ${:.4}. The price does not include codex default.
     assert!(cards.contains(QUESTION));
     assert!(!play.dir.join("marker").exists() && !work.join("marker").exists());
 
-    // The output and the log have no word, no code and no text of the talk.
+    // The lines before the result and the log have no word, no code and no text of the talk.
     let log = fs::read_to_string(play.home.path.join("serve.log")).unwrap();
-    let output = shown + &log;
+    let output = shown.strip_suffix(&result).unwrap().to_owned() + &log;
     for marker in play.words.iter().map(String::as_str).chain([
         play.lead.as_str(),
         "Stub fact",
@@ -456,14 +462,35 @@ Total: {} tokens, ${:.4}. The price does not include codex default.
         assert!(!output.contains(marker), "{marker}");
     }
     assert!(!output.contains(&format!("{talk}-s")));
-    let result = play.home.run(&["result", talk]);
-    assert!(exit(&result, 0).contains(": TIED. 3 of 3 seats voted.\n"));
     let again = play.run(&["--claude", "opus=1"]);
-    assert_eq!(
-        exit(&again, 3),
-        format!("{talk} ended. Run hall result {talk}.\n")
-    );
+    assert_eq!(exit(&again, 3), result);
     assert_eq!(play.starts(), starts);
+}
+
+#[test]
+fn the_runner_never_ends_with_the_long_view() {
+    let play = Play::new(3);
+    let args = ["--claude", "opus=3"];
+    let out = support::output(&mut play.short(&args));
+    let short = play.result();
+    let details = play.home.run(&["result", &play.talk, "--details"]);
+    let details = exit(&details, 0);
+    let is_long = |text: &str| text.contains("\nVOTES, ");
+    assert!(is_long(details) && !is_long(&short), "{details}");
+    let shown = exit(&out, 0);
+    assert!(shown.ends_with(&short), "{shown}");
+    let command = format!("hall result {}", play.talk);
+    assert_eq!(shown.matches(&command).count(), 1, "{shown}");
+    for more in [&["--details"][..], &["--json"], &["--details", "--json"]] {
+        let out = support::output(&mut play.short(&[&args[..], more].concat()));
+        let shown = exit(&out, 3);
+        if more.contains(&"--json") {
+            let value: Value = serde_json::from_str(shown).unwrap();
+            assert_eq!(value, json!({"exit":3, "text":short}));
+        } else {
+            assert_eq!(shown, short);
+        }
+    }
 }
 
 #[test]
@@ -486,7 +513,7 @@ fn json_has_one_response_and_no_folder_stays() {
     let part = starts as u64 / 3;
     assert_eq!(
         value,
-        json!({"exit":0, "text":format!("{0} ended. Run hall result {0}.", play.talk),
+        json!({"exit":0, "text":play.result(),
         "data":{"talk":play.talk, "starts":starts, "cap":36, "models":[
             {"program":"claude", "model":"opus", "tokens":part * 120, "price":part as f64 * 0.25},
             {"program":"claude", "model":"small", "tokens":part * 120, "price":part as f64 * 0.25},
@@ -1423,7 +1450,7 @@ If too few other seats answered, hall silent ends the talk.
     fs::remove_file(play.stub("all")).unwrap();
     let (code, shown) = play.start(&args).end();
     assert_eq!(code, Some(0), "{shown}");
-    assert!(shown.ends_with(&format!("{talk} ended. Run hall result {talk}.\n")));
+    assert!(shown.ends_with(&play.result()), "{shown}");
     assert!(!shown.contains("closed with no answer"), "{shown}");
 }
 
@@ -1470,7 +1497,7 @@ fn the_other_seats_answer_before_a_program_out_of_order_ends_the_runner() {
     // Codex still fails, but no later step waits for its seat.
     assert_eq!(code, Some(0), "{shown}");
     assert!(!shown.contains("No agent of"), "{shown}");
-    assert!(shown.ends_with(&format!("{0} ended. Run hall result {0}.\n", play.talk)));
+    assert!(shown.ends_with(&play.result()), "{shown}");
 }
 
 #[test]
@@ -1911,16 +1938,18 @@ fn without_details_a_note_before_an_answer_is_hidden_and_one_model_has_a_total()
 fn a_talk_that_waits_for_a_ruling_ends_the_runner() {
     let play = Play::open(3, &["--ruling"]);
     let args = ["--claude", "opus=3"];
+    let (code, shown) = play.start(&args).end();
+    assert_eq!(code, Some(0), "{shown}");
+    let result = play.result();
+    let command = format!("You decide. Run hall rule {}-o0 ", play.talk);
+    assert!(result.lines().last().unwrap().contains(&command));
     let waits = format!(
-        "{0} waits for a ruling.
+        "{} waits for a ruling.
 A ruling is the final decision. A person, or an agent with the lead word, can choose each option, also one that is not at the top, or none.
-Run hall result {0}.\n",
+{result}",
         play.talk
     );
-    let first = play.start(&args);
-    first.says(&waits);
-    let (code, shown) = first.end();
-    assert_eq!(code, Some(0), "{shown}");
+    assert!(shown.ends_with(&waits), "{shown}");
     let starts = play.starts();
     assert!(starts > 0);
     // A second runner shows no plan and starts nothing.
@@ -1956,8 +1985,7 @@ fn an_answer_after_the_end_of_its_step_does_not_end_the_runner() {
     assert_eq!(code, Some(0), "{shown}");
     let line = "s1 claude opus: The step closed before this answer. It does not count.\n";
     assert_eq!(shown.matches(line).count(), 1, "{shown}");
-    let ended = format!("{0} ended. Run hall result {0}.\n", play.talk);
-    assert!(shown.contains(&ended), "{shown}");
+    assert!(shown.ends_with(&play.result()), "{shown}");
 }
 
 #[cfg(debug_assertions)]

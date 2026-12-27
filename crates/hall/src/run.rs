@@ -364,6 +364,29 @@ fn offline(error: Error) -> Response {
     Response::text(5, error.to_string())
 }
 
+/// End with the short result.
+fn with_result(home: &Home, talk: &str, end: Response) -> Response {
+    let call = Command::Result {
+        talk: talk.to_owned(),
+        json: false,
+        details: false,
+        same: Vec::new(),
+    };
+    let door = Source::Relay;
+    let result = client::call_open(home, Request { door, call });
+    put_result(end, &result)
+}
+
+/// The last line of an end names the command of the result, so the result takes its place.
+/// Without a result this line stays, because the talk ended all the same.
+fn put_result(mut end: Response, result: &Response) -> Response {
+    if result.exit == 0 {
+        let start = end.text.rfind('\n').map_or(0, |last| last + 1);
+        end.text.replace_range(start.., &result.text);
+    }
+    end
+}
+
 /// Check all that can refuse the run. No agent program starts here.
 fn prepare<'a>(
     home: &'a Home,
@@ -389,7 +412,10 @@ fn prepare<'a>(
         .as_ref()
         .and_then(|data| usize::try_from(data["seats"].as_u64()?).ok());
     let Some(all) = all.filter(|_| permit.exit == 0) else {
-        return Err(permit);
+        return Err(match permit.exit {
+            0 | 3 => with_result(home, &talk, permit),
+            _ => permit,
+        });
     };
     let asked: usize = options.models.iter().map(|(.., n)| usize::from(*n)).sum();
     if asked > all {
@@ -561,10 +587,8 @@ impl Runner<'_> {
                 } else {
                     "ended. ".into()
                 };
-                return Ok(Response::text(
-                    0,
-                    format!("{0} {state}Run hall result {0}.", self.talk),
-                ));
+                let line = format!("{0} {state}Run hall result {0}.", self.talk);
+                return Ok(with_result(self.home, &self.talk, Response::text(0, line)));
             }
             if let Some(line) = self.progress.news(&due, Instant::now()) {
                 (self.show)(&line);

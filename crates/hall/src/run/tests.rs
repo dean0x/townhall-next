@@ -96,3 +96,33 @@ fn a_step_gets_one_line_and_a_long_step_says_who_still_works() {
     assert_eq!(at(due(2, &[]), 92), None);
     assert_eq!(at(due(2, &[1]), 93), line("Step 2 (facts) waits for s1."));
 }
+
+#[test]
+fn the_result_takes_the_place_of_its_command_or_the_command_stays() {
+    let end = |exit, text: &str| Response::text(exit, text);
+    let result = end(0, "cause tabcd: ANSWERED.\nRun hall why tabcd e1.\n");
+    let waits = "tabcd waits for a ruling.\nA person rules.\nRun hall result tabcd.";
+    for (line, exit, shown) in [
+        (
+            "tabcd ended. Run hall result tabcd.",
+            3,
+            result.text.clone(),
+        ),
+        (
+            waits,
+            0,
+            format!(
+                "tabcd waits for a ruling.\nA person rules.\n{}",
+                result.text
+            ),
+        ),
+    ] {
+        let ended = put_result(end(exit, line), &result);
+        assert_eq!((ended.exit, ended.text), (exit, shown));
+        // Each answer without a result keeps the line and the exit code of the run.
+        for lost in [5, 3, 2, 1] {
+            let ended = put_result(end(exit, line), &end(lost, "Nothing shown."));
+            assert_eq!((ended.exit, &*ended.text), (exit, line));
+        }
+    }
+}
