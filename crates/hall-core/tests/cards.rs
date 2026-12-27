@@ -59,7 +59,7 @@ fn example<'a>(hint: &'a str, words: &str) -> Option<&'a str> {
 fn filled(card: &str, text: &str) -> String {
     let (_, form) = card.split_once("Write only these lines:\n").unwrap();
     let is_hint = |line: &&str| {
-        ["ID is", "The ID", "If ", "NUMBER is"]
+        ["ID is", "The ", "If ", "NUMBER is", "You need"]
             .iter()
             .any(|start| line.starts_with(start))
     };

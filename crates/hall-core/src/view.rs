@@ -1293,29 +1293,26 @@ fn article(kind: &str) -> &'static str {
 
 fn template(view: &View<'_>, card: &Card<'_>, def: &Step) -> Result<Template, ViewError> {
     let rule = say_rule(def, card.place.lap).ok_or(ViewError::Row)?;
-    let cite = if rule.because.is_some() {
-        " --because ID"
-    } else {
-        ""
-    };
-    let example = |id: Option<EntryNo>| {
-        id.map(|id| format!(", for example {id}"))
-            .unwrap_or_default()
-    };
     let mut hint = String::new();
-    if let Some(because) = &rule.because {
+    let mut cite = "";
+    // A card with nothing to name does not ask for it.
+    if let Some(because) = &rule.because
+        && let Some(id) = card.facts.iter().find(|id| {
+            let entry = view.entry(**id);
+            entry.is_some_and(|entry| entry.kind() == because.kind)
+        })
+    {
+        cite = " --because ID";
         let kind = &because.kind;
-        let is_named = |id: &EntryNo| view.entry(*id).is_some_and(|entry| entry.kind() == kind);
-        let example = example(card.facts.iter().copied().find(is_named));
         if because.max == 1 {
             writeln!(
                 hint,
-                "ID is one {kind}{example}. If no {kind} fits, leave out --because."
+                "ID is one {kind}, for example {id}. If no {kind} fits, leave out --because."
             )?;
         } else {
             writeln!(
                 hint,
-                "ID is {} {kind} that moved you{example}. You can name up to {}, with a comma between them.\nIf no {kind} moved you, leave out --because.",
+                "ID is {} {kind} that moved you, for example {id}. You can name up to {}, with a comma between them.\nIf no {kind} moved you, leave out --because.",
                 article(kind),
                 because.max
             )?;
@@ -1344,12 +1341,24 @@ fn template(view: &View<'_>, card: &Card<'_>, def: &Step) -> Result<Template, Vi
             } else {
                 let target = match to.as_deref() {
                     Some(to) if view.is_item(to) => {
-                        let name = || to.to_uppercase();
-                        let label = view.dealt(def).map(|label| label.to_string());
-                        format!(" --to {}", label.unwrap_or_else(name))
+                        if let Some(label) = view.dealt(def) {
+                            format!(" --to {label}")
+                        } else {
+                            let name = to.to_uppercase();
+                            let first = card.plan.options.first().ok_or(ViewError::Row)?;
+                            let line = format!(
+                                "The {name} after --to is one letter from your card, for example {}.\n",
+                                first.label
+                            );
+                            hint.insert_str(0, &line);
+                            format!(" --to {name}")
+                        }
                     }
                     Some(to) => {
-                        let example = example(view.target(card.plan, card.facts, to));
+                        let example = view
+                            .target(card.plan, card.facts, to)
+                            .map(|id| format!(", for example {id}"))
+                            .unwrap_or_default();
                         hint.insert_str(0, &format!("The ID after --to is one {to}{example}.\n"));
                         " --to ID".into()
                     }
@@ -1403,10 +1412,24 @@ impl View<'_> {
         if body.is_empty() {
             body.push_str("pass\n");
         }
+        let pass = self.pass(def, "If you can not judge:", "To pass:");
         Ok(format!(
-            "{}RUN\nhall say {code} {head} <<'{end}'\n{body}{end}\n{hint}If you can not judge: hall say {code} pass\n",
+            "{}RUN\nhall say {code} {head} <<'{end}'\n{body}{end}\n{hint}{pass} hall say {code} pass\n",
             brief(def, card.place.lap)?
         ))
+    }
+
+    /// The words before the form of a pass. In a vote a pass gives nothing, so these words ask
+    /// for the vote first.
+    fn pass(&self, def: &Step, words: &str, in_vote: &str) -> String {
+        if def.kind != StepKind::Vote {
+            return words.to_owned();
+        }
+        let kind = self.talk.format().kinds(Use::Material).next();
+        let material = kind.map_or_else(|| "material".to_owned(), |kind| format!("{kind}s"));
+        format!(
+            "You need no {material} to vote. A pass is not a vote. Vote also if you passed before.\n{in_vote}"
+        )
     }
 
     fn relay(&self, input: SeatCard<'_>) -> Result<Output, ViewError> {
@@ -1428,10 +1451,8 @@ impl View<'_> {
             text.push_str(
                 "ANSWER FORM\nYour last message is your answer. Write only these lines:\n",
             );
-            writeln!(
-                text,
-                "{head}{body}{hint}If you have nothing to say, write only: pass"
-            )?;
+            let pass = self.pass(def, "If you have nothing to say,", "To pass,");
+            writeln!(text, "{head}{body}{hint}{pass} write only: pass")?;
         } else {
             text.push_str(&self.inactive(&self.next(None, false)?));
         }

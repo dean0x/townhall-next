@@ -1,11 +1,14 @@
 #![allow(clippy::unwrap_used)]
 
+pub mod answers;
 pub mod support;
 
 use std::time::Duration;
 
+use answers::{Words, answer, read};
 use hall_core::engine::{Control, Input, Open, Refusal, Reply, Rule, Say, Stop};
 use hall_core::entry::{Door, TalkId};
+use hall_core::format::Format;
 use hall_core::talk::{MAIN, Outcome, Talk};
 use hall_core::text::{AnswerInput, OptionId};
 use hall_core::view::{CliCard, Output, Receipt, Request, SeatCard, Viewer, render};
@@ -312,4 +315,130 @@ fn a_seat_of_an_ended_talk_gets_no_more_command() {
     };
     assert_eq!(receipt(Some("card-word")), end);
     assert!(receipt(None).ends_with("Run hall result t9m1.\n"));
+}
+
+/// Play a talk of 4 seats to its end, and look at the cards of each step. If `has_texts` is false,
+/// each seat passes in each step that gives only material, objections or answers.
+fn cards_of(name: &str, options: &[&str], has_texts: bool, look: &mut dyn FnMut(&str, &Output)) {
+    let format = Format::builtin(name).unwrap();
+    let mut play = Play::open_in(format, 4, false, 1, options);
+    let words = Words {
+        points: &|i| 9 - i as u64,
+        number: 40,
+        body: &|part, _| format!("Text {part} of this seat."),
+        all: false,
+    };
+    for _ in 0..10 {
+        let due = play.talk.due(MAIN).unwrap();
+        if due.seats.is_empty() {
+            assert!(play.talk.result(MAIN).is_some());
+            return;
+        }
+        let step = play.talk.format().steps()[usize::from(due.place.step) - 1].clone();
+        for n in due.seats.iter().map(|seat| seat.get()) {
+            for _ in 0..2 {
+                read(&mut play, n);
+            }
+            for output in [relay_card(&play, n), cli_card(&play, n)] {
+                look(&step.name, &output);
+            }
+            let is_silent = ["facts", "events", "objections", "answers"].contains(&&*step.name);
+            if is_silent && !has_texts {
+                play.cast(n, "pass");
+            } else {
+                let text = answer(&play, n, &words).replace("this seat", &format!("seat {n}"));
+                play.cast(n, &text);
+            }
+        }
+    }
+    panic!("{name} has no end");
+}
+
+fn relay_card(play: &Play, n: u16) -> Output {
+    let request = Request::RelayCard(answers::seat_card(n));
+    render(&play.talk, MAIN, Viewer::Seat(seat(n)), request).unwrap()
+}
+
+fn cli_card(play: &Play, n: u16) -> Output {
+    let request = Request::CliCard(CliCard {
+        seat: answers::seat_card(n),
+        word: "card-word",
+        end: "endcard",
+        page: 1,
+    });
+    render(&play.talk, MAIN, Viewer::Seat(seat(n)), request).unwrap()
+}
+
+#[test]
+fn each_vote_card_asks_for_a_vote_and_names_only_material_that_it_has() {
+    let two: &[&str] = &["North", "South"];
+    // The name for material, and whether a vote can name it.
+    for (name, options, material, can_name) in [
+        ("decision", two, "facts", true),
+        ("review", &[], "material", false),
+        ("devil", &[], "material", false),
+        ("forecast", &[], "facts", true),
+        ("cause", &[], "events", true),
+        ("debate", two, "claims", false),
+        ("retro", &[], "events", true),
+    ] {
+        for has_texts in [false, true] {
+            let mut votes = 0;
+            cards_of(name, options, has_texts, &mut |step, card| {
+                let text = &card.text;
+                let at = format!("{name}, {step}, {has_texts}\n{text}");
+                let ask = format!(
+                    "\nYou need no {material} to vote. A pass is not a vote. Vote also if you passed before.\nTo pass"
+                );
+                let is_vote = step == "vote" || step.ends_with("_vote");
+                assert_eq!(text.matches(&ask).count(), usize::from(is_vote), "{at}");
+                let old = text.contains("\nIf you can not judge: hall say ")
+                    || text.contains("\nIf you have nothing to say, write only: pass\n");
+                assert_eq!(old, !is_vote, "{at}");
+                let last = text.lines().last().unwrap();
+                assert!(last.ends_with(" pass"), "{at}");
+                let names = text.contains("--because ID") && text.contains("\nID is a");
+                if is_vote {
+                    votes += 1;
+                    assert_eq!(names, has_texts && can_name, "{at}");
+                }
+                if !names && !text.contains("\nID is one ") {
+                    assert!(!text.contains("--because"), "{at}");
+                }
+                assert!(has_texts || !text.contains("--because"), "{at}");
+                // A brief asks for no material, because the form of the card does it.
+                assert!(!text.contains("Name up to"), "{at}");
+            });
+            assert!(votes >= 4, "{name}: {votes}");
+        }
+    }
+}
+
+#[test]
+fn a_form_with_a_place_for_a_letter_says_that_a_letter_goes_there() {
+    let two: &[&str] = &["North", "South"];
+    let hint = |name: &str| {
+        format!("\nThe {name} after --to is one letter from your card, for example A.\n")
+    };
+    for (name, options, letter) in [
+        ("decision", two, Some("OPTION")),
+        ("cause", &[], Some("CAUSE")),
+        // Each seat of a debate gets its letter. Findings and facts have numbers in the form.
+        ("debate", two, None),
+        ("review", &[], None),
+        ("forecast", &[], None),
+    ] {
+        let mut hints = 0;
+        cards_of(name, options, true, &mut |step, card| {
+            let text = &card.text;
+            let is_open = letter.is_some_and(|letter| text.contains(&format!(" --to {letter}")));
+            assert_eq!(text.contains(" after --to is one letter "), is_open);
+            if let Some(letter) = letter.filter(|_| is_open) {
+                assert_eq!(step, "objections");
+                assert!(text.contains(&hint(letter)), "{text}");
+                hints += 1;
+            }
+        });
+        assert_eq!(hints > 0, letter.is_some(), "{name}");
+    }
 }

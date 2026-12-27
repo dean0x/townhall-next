@@ -33,7 +33,7 @@ close = { when = "all", need = 2, given = true, limit = "15m", short = "stop" }
 name  = "first_vote"
 kind  = "vote"
 who   = "member"
-brief = "Give each option a number from 0 to 10. 10 is the best. Name up to 3 facts that moved you most. Give your reason in one or two sentences."
+brief = "Give each option a number from 0 to 10. 10 is the best. Give your reason in one or two sentences."
 show  = ["option", "fact"]
 say   = [{ kind = "score", form = "score", on = "option", range = [0, 10], because = { kind = "fact", max = 3 }, reason = 300 }]
 close = { when = "all", need = 2, limit = "10m", short = "stop" }
