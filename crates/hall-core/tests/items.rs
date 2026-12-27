@@ -839,6 +839,30 @@ fn each_position_has_two_defenders_and_no_seat_defends_another_one() {
 }
 
 #[test]
+fn the_example_of_an_objection_names_a_claim_for_another_position() {
+    for seed in 1..=8 {
+        let mut play = play(DEBATE, 6, seed, &["North", "South"]);
+        vote_for_a(&mut play, 6, 2);
+        for letter in ["A", "B"] {
+            for n in defenders(&play, letter) {
+                play.cast(n, &format!("claim --to {letter}\nReason {n}."));
+            }
+        }
+        for (own, other) in [("A", "B"), ("B", "A")] {
+            for n in defenders(&play, own) {
+                let card = relay_card(&play, n);
+                let (_, id) = card.split_once("is one claim, for example ").unwrap();
+                let id = id.split('.').next().unwrap();
+                assert!(
+                    card.contains(&format!("CLAIM {id} to {other}\n")),
+                    "s{n}: {card}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn equal_positions_get_no_defenders_of_their_own() {
     let options = ["North", "South", "north."];
     let play = play(DEBATE, 7, 1, &options);

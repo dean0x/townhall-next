@@ -1125,11 +1125,17 @@ struct Example {
 }
 
 impl View<'_> {
-    /// A text on the card that an answer can name, and that this seat did not write.
-    fn target(&self, facts: &[EntryNo], kind: &str) -> Option<EntryNo> {
+    /// A text on the card that an answer can name, and that this seat did not write. A seat with a
+    /// position gets a text for another one.
+    fn target(&self, plan: &Start, facts: &[EntryNo], kind: &str) -> Option<EntryNo> {
+        let Viewer::Seat(seat) = self.viewer else {
+            return None;
+        };
+        let side = self.talk.side(seat);
         facts.iter().copied().find(|&id| {
             self.entry(id).is_some_and(|entry| {
-                entry.kind() == kind && entry.seat().map(Viewer::Seat) != Some(self.viewer)
+                let to = entry.target().and_then(|to| label(plan, to));
+                entry.kind() == kind && entry.seat() != Some(seat) && (side.is_none() || to != side)
             })
         })
     }
@@ -1180,7 +1186,7 @@ impl View<'_> {
                     }
                     Some(to) => {
                         let facts = plan.facts.by_seat.get(&seat)?;
-                        format!("{kind} --to {}", self.target(facts, to)?)
+                        format!("{kind} --to {}", self.target(plan, facts, to)?)
                     }
                     None => kind.clone(),
                 };
@@ -1306,7 +1312,7 @@ fn template(view: &View<'_>, card: &Card<'_>, def: &Step) -> Result<Template, Vi
                         format!(" --to {}", label.unwrap_or_else(name))
                     }
                     Some(to) => {
-                        let example = example(view.target(card.facts, to));
+                        let example = example(view.target(card.plan, card.facts, to));
                         hint.insert_str(0, &format!("The ID after --to is one {to}{example}.\n"));
                         " --to ID".into()
                     }
