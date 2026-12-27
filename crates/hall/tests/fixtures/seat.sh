@@ -100,6 +100,14 @@ hold() {
 case $mode in
   auto) right ;;
   text) give "$rest" ;;
+  answer)
+    # One answer for each target on the card.
+    all=
+    for target in $(sed -n 's/^answer --to \(e[0-9]*\)$/\1/p' "$here/card"); do
+      all="$all${all:+\\n---\\n}answer --to $target\\n$rest"
+    done
+    give "$all"
+    ;;
   raw) printf '%s\n' "$rest"; hold ;;
   before) printf '%s\n' "$rest"; right ;;
   fail) printf '%s\n' "$rest" >&2; exit 3 ;;

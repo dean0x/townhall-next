@@ -39,8 +39,14 @@ impl Play {
         Self::open(seats, &[])
     }
 
-    /// Open the talk with more arguments, as `--ruling`.
+    /// Open a decision with more arguments, as `--ruling`.
     fn open(seats: u16, more: &[&str]) -> Self {
+        let options = ["--option", "In the box.", "--option", "On the hook."];
+        Self::of("decision", seats, &[&options[..], more].concat())
+    }
+
+    /// Open a talk of this format.
+    fn of(format: &str, seats: u16, more: &[&str]) -> Self {
         let home = Home::new();
         let server = home.serve();
         let dir = fs::canonicalize(home.path.parent().unwrap()).unwrap();
@@ -51,18 +57,7 @@ impl Play {
             symlink(SEAT, dir.join("bin").join(name)).unwrap();
         }
         let seats = seats.to_string();
-        let args = [
-            "open",
-            "decision",
-            QUESTION,
-            "--seats",
-            &seats,
-            "--option",
-            "In the box.",
-            "--option",
-            "On the hook.",
-            "--json",
-        ];
+        let args = ["open", format, QUESTION, "--seats", &seats, "--json"];
         let opened = home.run(&[&args[..], more].concat());
         let opened: Value = serde_json::from_slice(&opened.stdout).unwrap();
         let data = &opened["data"];
@@ -465,6 +460,57 @@ Total: {} tokens, ${:.4}. The price does not include codex default.
     let again = play.run(&["--claude", "opus=1"]);
     assert_eq!(exit(&again, 3), result);
     assert_eq!(play.starts(), starts);
+}
+
+/// The reviewers write, the author answers, and the reviewers vote.
+#[test]
+fn a_review_runs_from_its_findings_to_the_short_result() {
+    let play = Play::of("review", 3, &[]);
+    // An answer in the escapes of JSON.
+    let findings = ["Page 2 names no load.", "Page 5 names no person."];
+    play.mode("s1.1", &format!("text\nfinding\\n{}", findings[0]));
+    play.mode("s2.1", &format!("text\nfinding\\n{}", findings[1]));
+    play.mode("s3", "answer\nRight. I add it.");
+    let args = ["--claude", "opus=2", "--codex", "default=1"];
+    let (code, shown) = Runner::new(&mut play.short(&args), &play.dir).end();
+    assert_eq!(code, Some(0), "{shown}");
+
+    // Two findings, one author and two ballots, with no second try.
+    assert_eq!(play.starts(), 5, "{shown}");
+    let author = play.started(3, "card");
+    assert_eq!(play.started(3, "seat").trim(), "s3");
+    assert!(
+        findings.iter().all(|text| author.contains(text)),
+        "{author}"
+    );
+    for vote in [4, 5] {
+        let card = play.started(vote, "card");
+        assert_eq!(card.matches("Right. I add it.").count(), 2, "{card}");
+    }
+    let steps = [
+        "(findings) waits for s1, s2.",
+        "(answers, round 1 of 1) waits for s3.",
+        "(vote) waits for s1, s2.",
+    ];
+    for step in steps {
+        assert!(shown.contains(step), "No line: {step}\n{shown}");
+    }
+
+    // The stand-in gives each finding a 7.
+    let result = play.result();
+    assert!(
+        result.contains(": ANSWERED. 2 of 2 seats voted."),
+        "{result}"
+    );
+    assert!(
+        result.contains("\n2 findings. The heaviest: A 7.0, B 7.0.\n"),
+        "{result}"
+    );
+    assert!(
+        result.contains("\nOpen: each finding has an answer.\n"),
+        "{result}"
+    );
+    assert!(shown.ends_with(&result), "{shown}");
 }
 
 #[test]
