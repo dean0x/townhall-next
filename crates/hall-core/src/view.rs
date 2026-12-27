@@ -93,14 +93,14 @@ pub struct Page {
     pub shown: Shown,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 #[serde(untagged)]
 pub enum Data {
     Due(DueData),
     Result(Box<ResultData>),
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 pub struct DueData {
     pub talk: String,
     pub run: u32,
@@ -118,14 +118,14 @@ pub struct DueData {
     pub next: String,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 pub struct OptionText {
     pub option: OptionId,
     pub entry: EntryNo,
     pub text: String,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 pub struct ObjectionText {
     pub entry: EntryNo,
     /// The option that the objection is against, if it has one.
@@ -133,7 +133,7 @@ pub struct ObjectionText {
     pub text: String,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 pub struct ResultData {
     pub talk: String,
     pub run: u32,
