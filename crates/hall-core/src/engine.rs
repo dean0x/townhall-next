@@ -1410,6 +1410,7 @@ fn checked_act<'a>(
                         {
                             let id =
                                 named(talk, code, plan, kind, owed, target).ok_or(Fault::To)?;
+                            let id = first_text(talk, code.place.track, id);
                             if owed && !answered.insert(id) {
                                 return Err(Fault::To.into());
                             }
@@ -1526,18 +1527,35 @@ impl Tx<'_> {
             // Nobody is left who can answer, so also a step that needs no answer can not go on.
             let all_silent = !timed_out && !plan.eligible.is_empty() && has_no_answer(lap);
             let last = vote_steps(&self.talk)?.1;
+            // One silent seat does not end the talk for the role with many seats.
+            let can_end = !self.talk.format().role(def).is_some_and(Role::is_single);
             let short = def.close.short;
+            let is_item_step = makes_items(&self.talk, def);
             let again = def.again.as_ref().is_some_and(|name| *name == def.name)
                 && place.lap < self.talk.format().laps();
-            let close = make_close(&self.talk, lap, plan, def, timed_out, self.env.seed)?;
+            let round = Place {
+                lap: place.lap.checked_add(1).ok_or(ApplyError::Rules)?,
+                ..place
+            };
+            let after = Place {
+                step: place.step.checked_add(1).ok_or(ApplyError::Rules)?,
+                lap: 1,
+                ..place
+            };
+            let next = if again { round } else { after };
+            let close = make_close(&self.talk, lap, plan, def, timed_out, next, self.env.seed)?;
             let enough = close.enough;
             let new_debts = !close.debts.is_empty();
             self.close(place, close)?;
             if is_ruling {
                 return self.save_result(place, Some(Outcome::NoRuling), None);
             }
-            if all_silent || (!enough && short == Short::Stop) {
+            if can_end && (all_silent || (!enough && short == Short::Stop)) {
                 return self.save_result(place, Some(Outcome::TooFew), None);
+            }
+            // Enough seats looked and found nothing, so the vote has no question.
+            if is_item_step && enough && items(&self.talk, track)?.is_empty() {
+                return self.save_result(place, Some(Outcome::Answered), None);
             }
             if place.step == last {
                 if roster_ruling(&self.talk)? {
@@ -1552,19 +1570,7 @@ impl Tx<'_> {
                     return self.save_result(place, Some(outcome), None);
                 }
             }
-            let next = if again && new_debts {
-                Place {
-                    lap: place.lap.checked_add(1).ok_or(ApplyError::Rules)?,
-                    ..place
-                }
-            } else {
-                Place {
-                    step: place.step.checked_add(1).ok_or(ApplyError::Rules)?,
-                    lap: 1,
-                    ..place
-                }
-            };
-            self.start(next, false)?;
+            self.start(if new_debts { next } else { after }, false)?;
         }
         Err(ApplyError::Rules)
     }
@@ -1636,40 +1642,29 @@ fn make_start(
     let def = step(talk, place.step).ok_or(ApplyError::Rules)?;
     let roster = talk.roster().ok_or(ApplyError::Row)?;
     let track = talk.tracks.get(&place.track).ok_or(ApplyError::Row)?;
-    let n = u16::try_from(roster.seats.len()).map_err(|_| ApplyError::Rules)?;
-    let previous_lap = place
+    let prior_round = place
         .lap
         .checked_sub(1)
         .and_then(|n| track.laps.get(&(place.step, n)));
-    let debts = previous_lap
-        .and_then(|lap| talk.closed(lap))
-        .map_or_else(Vec::new, |c| c.debts.clone());
+    let owes = def.rules(place.lap).any(|rule| rule.answers().is_some());
+    let debts = track
+        .laps
+        .range(..(place.step, place.lap))
+        .next_back()
+        .and_then(|(_, lap)| talk.closed(lap))
+        .map_or_else(Vec::new, |close| close.debts.clone());
     let options = items(talk, place.track)?;
-    let (lot, eligible) = if def.is_ruling() {
+    let (lot, mut eligible) = if def.is_ruling() {
         (Vec::new(), Vec::new())
-    } else if let Some(prior) = previous_lap {
+    } else if let Some(prior) = prior_round {
         let start = talk.start(prior).ok_or(ApplyError::Row)?;
-        let eligible = start
-            .eligible
-            .iter()
-            .copied()
-            .filter(|&s| debts.iter().any(|d| d.seat == s))
-            .collect();
-        (start.lot.clone(), eligible)
+        (start.lot.clone(), start.eligible.clone())
     } else {
-        let take = talk
-            .format()
-            .asked(def, n, distinct_given(talk))
-            .ok_or(ApplyError::Rules)?;
-        let lot = pick::lot(
-            seed,
-            &domain("seats", place, None),
-            role_seats(talk, def, roster).iter().copied(),
-            |s| u64::from(SeatId::get(s)),
-        );
-        let eligible = lot.iter().take(usize::from(take)).copied().collect();
-        (lot, eligible)
+        asked_seats(talk, place, def, seed)?
     };
+    if owes {
+        eligible.retain(|&seat| debts.iter().any(|debt| debt.seat == seat));
+    }
     let mut holds: Vec<_> = eligible
         .iter()
         .copied()
@@ -1684,8 +1679,8 @@ fn make_start(
         u16::try_from(eligible.len()).map_err(|_| ApplyError::Rules)?
     };
     let limit = step_limit(def, voters, roster.width);
-    let discussion = texts(talk, place.track, |found| {
-        matches!(found, Use::Against | Use::Answer)
+    let discussion = texts(talk, place.track, |kind| {
+        matches!(talk.format().use_of(kind), Some(Use::Against | Use::Answer))
     });
     let facts = make_deal(talk, place, def, &eligible, &discussion, seed)?;
     Ok(Start {
@@ -1698,6 +1693,29 @@ fn make_start(
         debts,
         discussion,
     })
+}
+
+/// The lot of all seats of the role, and the seats that the first round of a step asks.
+fn asked_seats(
+    talk: &Talk,
+    place: Place,
+    def: &Step,
+    seed: &[u8; 32],
+) -> Result<(Vec<SeatId>, Vec<SeatId>), ApplyError> {
+    let roster = talk.roster().ok_or(ApplyError::Row)?;
+    let n = u16::try_from(roster.seats.len()).map_err(|_| ApplyError::Rules)?;
+    let take = talk
+        .format()
+        .asked(def, n, distinct_given(talk))
+        .ok_or(ApplyError::Rules)?;
+    let lot = pick::lot(
+        seed,
+        &domain("seats", place, None),
+        role_seats(talk, def, roster).iter().copied(),
+        |s| u64::from(SeatId::get(s)),
+    );
+    let asked = lot.iter().take(usize::from(take)).copied().collect();
+    Ok((lot, asked))
 }
 
 /// The seats of the role that a step asks. A role with one seat has the last seat.
@@ -1755,14 +1773,9 @@ fn make_deal(
     if !def.show.iter().flatten().any(is_dealt) {
         return Ok(Deal::default());
     }
-    let track = talk.tracks.get(&place.track).ok_or(ApplyError::Row)?;
     let n = talk.roster().ok_or(ApplyError::Row)?.seats.len();
     let last = vote_steps(talk)?.1;
-    let mut facts: Vec<_> = track
-        .laps
-        .values()
-        .filter_map(|lap| talk.closed(lap))
-        .flat_map(|close| &close.joined)
+    let mut facts: Vec<_> = joined(talk, place.track)
         .filter_map(|joined| joined.first().map(|&head| (head, joined)))
         .flat_map(|(head, joined)| joined.iter().map(move |&id| (head, id)))
         .filter_map(|(head, id)| {
@@ -1841,12 +1854,11 @@ fn make_close(
     plan: &Start,
     def: &Step,
     timed_out: bool,
+    next: Place,
     seed: &[u8; 32],
 ) -> Result<Close, ApplyError> {
-    let place = lap.place;
-    let roster = talk.roster().ok_or(ApplyError::Row)?;
-    let seat_count = u16::try_from(roster.seats.len()).map_err(|_| ApplyError::Rules)?;
-    let required = usize::from(def.close.need.required(seat_count));
+    let asked = u16::try_from(plan.eligible.len()).map_err(|_| ApplyError::Rules)?;
+    let required = usize::from(def.close.need.required(asked));
     if def.is_ruling() {
         return Ok(Close {
             enough: false,
@@ -1915,14 +1927,17 @@ fn make_close(
     } else {
         lap.latest.len() >= required
     };
-    let debts = if def.kind == StepKind::Discuss && place.lap == 1 {
-        assign_debts(talk, place, plan, &ids, seed)?
-    } else {
-        vec![]
-    };
     if is_item_step {
         ids = joined.iter().flatten().copied().collect();
     }
+    let debts = assign_debts(
+        talk,
+        lap.place,
+        next,
+        plan,
+        first_texts(&ids, &joined),
+        seed,
+    )?;
     Ok(Close {
         enough,
         timed_out,
@@ -1933,14 +1948,20 @@ fn make_close(
     })
 }
 
+/// Equal texts count as one, and the first one stands for all. Two texts with two targets are not
+/// equal.
 fn join(talk: &Talk, ids: &[EntryNo]) -> Vec<Vec<EntryNo>> {
-    let mut by_form = BTreeMap::<String, usize>::new();
+    let mut by_form = BTreeMap::<(String, Option<EntryNo>), usize>::new();
     let mut groups: Vec<Vec<EntryNo>> = Vec::new();
     for &id in ids {
-        let Some(text) = talk.entry(id).and_then(|r| r.body.as_deref()) else {
+        let Some(row) = talk.entry(id) else {
             continue;
         };
-        let index = *by_form.entry(normal_form(text)).or_insert(groups.len());
+        let Some(text) = row.body.as_deref() else {
+            continue;
+        };
+        let form = (normal_form(text), row_target(row));
+        let index = *by_form.entry(form).or_insert(groups.len());
         if let Some(group) = groups.get_mut(index) {
             group.push(id);
         } else {
@@ -1948,6 +1969,37 @@ fn join(talk: &Talk, ids: &[EntryNo]) -> Vec<Vec<EntryNo>> {
         }
     }
     groups
+}
+
+/// The texts without the ones that only repeat an equal text.
+fn first_texts<'a>(
+    ids: &'a [EntryNo],
+    joined: &[Vec<EntryNo>],
+) -> impl Iterator<Item = EntryNo> + use<'a> {
+    let repeats: BTreeSet<_> = joined
+        .iter()
+        .flat_map(|group| group.iter().skip(1))
+        .copied()
+        .collect();
+    ids.iter().copied().filter(move |id| !repeats.contains(id))
+}
+
+/// The first one of the texts that are equal to this one.
+fn first_text(talk: &Talk, track: TrackId, id: EntryNo) -> EntryNo {
+    joined(talk, track)
+        .find(|group| group.contains(&id))
+        .and_then(|group| group.first())
+        .copied()
+        .unwrap_or(id)
+}
+
+fn joined(talk: &Talk, track: TrackId) -> impl Iterator<Item = &Vec<EntryNo>> {
+    talk.tracks
+        .get(&track)
+        .into_iter()
+        .flat_map(|track| track.laps.values())
+        .filter_map(|lap| talk.closed(lap))
+        .flat_map(|close| &close.joined)
 }
 
 pub fn normal_form(text: &str) -> String {
@@ -2017,8 +2069,8 @@ fn tally_for(talk: &Talk, track: TrackId, step: u16) -> Option<&Tally> {
     talk.closed(lap)?.tally.as_ref()
 }
 
-/// The counted texts whose kind has one of these uses.
-fn texts(talk: &Talk, track: TrackId, is_wanted: impl Fn(Use) -> bool) -> Vec<EntryNo> {
+/// The counted texts of some kinds.
+fn texts(talk: &Talk, track: TrackId, is_wanted: impl Fn(&str) -> bool) -> Vec<EntryNo> {
     talk.tracks
         .get(&track)
         .into_iter()
@@ -2026,55 +2078,59 @@ fn texts(talk: &Talk, track: TrackId, is_wanted: impl Fn(Use) -> bool) -> Vec<En
         .filter_map(|lap| talk.closed(lap))
         .flat_map(|close| &close.counted)
         .copied()
-        .filter(|&id| {
-            talk.entry(id)
-                .and_then(row_kind)
-                .and_then(|kind| talk.format().use_of(kind))
-                .is_some_and(&is_wanted)
-        })
+        .filter(|&id| talk.entry(id).and_then(row_kind).is_some_and(&is_wanted))
         .collect()
 }
 
+/// Each text that the next round answers gets one seat of that round: the author of its target, or
+/// one by lot. With no such seat the text stays open.
 fn assign_debts(
     talk: &Talk,
     place: Place,
+    next: Place,
     plan: &Start,
-    ids: &[EntryNo],
+    ids: impl Iterator<Item = EntryNo>,
     seed: &[u8; 32],
 ) -> Result<Vec<Debt>, ApplyError> {
+    let Some(def) = step(talk, next.step) else {
+        return Ok(Vec::new());
+    };
+    let Some(kind) = def.rules(next.lap).find_map(SayRule::answers) else {
+        return Ok(Vec::new());
+    };
+    let seats = if next.step == place.step {
+        plan.eligible.clone()
+    } else {
+        asked_seats(talk, next, def, seed)?.1
+    };
     let mut debts = Vec::new();
-    for &id in ids {
+    for id in ids {
         let row = talk.entry(id).ok_or(ApplyError::Row)?;
-        let (
-            Payload::Say(Act::Text {
-                target: Some(option),
-                ..
-            }),
-            Action::Say { key, .. },
-        ) = (&row.row.data.value, &row.row.action)
-        else {
+        if row_kind(row) != Some(kind) {
             continue;
-        };
-        let option = talk.entry(*option).ok_or(ApplyError::Row)?;
-        let author = row_seat(option).filter(|seat| plan.eligible.contains(seat));
+        }
+        let writer = row_seat(row);
+        let author = row_target(row)
+            .and_then(|target| talk.entry(target))
+            .and_then(row_seat)
+            .filter(|seat| seats.contains(seat));
         let lot = if author.is_none() {
             pick::lot(
                 seed,
                 &domain("debt", place, Some(id)),
-                plan.eligible.iter().copied().filter(|s| *s != key.seat),
+                seats.iter().copied().filter(|&seat| Some(seat) != writer),
                 |s| u64::from(s.get()),
             )
         } else {
             Vec::new()
         };
-        let seat = author
-            .or_else(|| lot.first().copied())
-            .ok_or(ApplyError::Row)?;
-        debts.push(Debt {
-            objection: id,
-            seat,
-            lot,
-        });
+        if let Some(seat) = author.or_else(|| lot.first().copied()) {
+            debts.push(Debt {
+                objection: id,
+                seat,
+                lot,
+            });
+        }
     }
     Ok(debts)
 }
@@ -2094,17 +2150,29 @@ fn row_kind(row: &Saved) -> Option<&str> {
     }
 }
 
+fn row_target(row: &Saved) -> Option<EntryNo> {
+    match &row.row.data.value {
+        Payload::Say(Act::Text { target, .. }) => *target,
+        _ => None,
+    }
+}
+
+/// Each text that needed an answer and has none.
 fn open_objections(talk: &Talk, track: TrackId) -> Vec<EntryNo> {
-    let answers: BTreeSet<_> = texts(talk, track, |found| found == Use::Answer)
+    let rules = || talk.format().steps().iter().flat_map(|step| &step.say);
+    let answers = texts(talk, track, |kind| {
+        talk.format().use_of(kind) == Some(Use::Answer)
+    });
+    let answered: BTreeSet<_> = answers
         .into_iter()
-        .filter_map(|id| match &talk.entry(id)?.row.data.value {
-            Payload::Say(Act::Text { target, .. }) => *target,
-            _ => None,
-        })
+        .filter_map(|id| row_target(talk.entry(id)?))
         .collect();
-    texts(talk, track, |found| found == Use::Against)
+    let needed = texts(talk, track, |kind| {
+        rules().any(|rule| rule.answers() == Some(kind))
+    });
+    needed
         .into_iter()
-        .filter(|id| !answers.contains(id))
+        .filter(|&id| first_text(talk, track, id) == id && !answered.contains(&id))
         .collect()
 }
 
@@ -2112,9 +2180,11 @@ fn facts_not_shown(talk: &Talk, id: TrackId) -> usize {
     let Some(track) = talk.tracks.get(&id) else {
         return 0;
     };
-    let facts: BTreeSet<_> = texts(talk, id, |found| found == Use::Material)
-        .into_iter()
-        .collect();
+    let facts: BTreeSet<_> = texts(talk, id, |kind| {
+        talk.format().use_of(kind) == Some(Use::Material)
+    })
+    .into_iter()
+    .collect();
     let group: BTreeSet<_> = track
         .laps
         .values()
@@ -2138,12 +2208,7 @@ fn facts_not_shown(talk: &Talk, id: TrackId) -> usize {
         .collect();
     let mut unseen: BTreeSet<_> = facts.difference(&shown).copied().collect();
     let mut missed = 0;
-    for group in track
-        .laps
-        .values()
-        .filter_map(|lap| talk.closed(lap))
-        .flat_map(|close| &close.joined)
-    {
+    for group in joined(talk, id) {
         let before = unseen.len();
         for id in group {
             unseen.remove(id);

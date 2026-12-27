@@ -6,15 +6,16 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use hall_core::check::OpenFault;
-use hall_core::engine::{Card, Env, Input, Open, Refusal, Reply, Say, decide};
+use hall_core::engine::{Card, Control, Env, Input, Open, Refusal, Reply, Say, Silent, decide};
 use hall_core::entry::{Action, Door, Entry, EntryNo, SeatId, TalkId};
 use hall_core::format::Format;
 use hall_core::integrity::format_sum;
-use hall_core::talk::{Act, ApplyError, MAIN, Payload, Talk, apply};
+use hall_core::talk::{Act, ApplyError, MAIN, Outcome, Payload, Talk, apply};
 use hall_core::text::{AnswerError, AnswerInput, Fault, OptionId};
 use hall_core::view::{Receipt, Request, Viewer, render};
 use support::{KEY, Play, replay, rid, seat};
 
+const DECISION: &str = include_str!("../formats/decision.toml");
 const REVIEW: &str = include_str!("../formats/review.toml");
 const DEBATE: &str = include_str!("../formats/debate.toml");
 const RETRO: &str = include_str!("../formats/retro.toml");
@@ -318,4 +319,263 @@ fn forty_items_have_letters_and_one_more_is_an_error() {
     assert_eq!(items.len(), 40);
     assert_eq!(items[39].0, "AN");
     assert_eq!(OptionId::new(39).unwrap().to_string(), "AN");
+}
+
+fn silent(play: &mut Play, n: u16) {
+    let reply = play.send(Input::Silent(Silent {
+        track: MAIN,
+        seat: seat(n),
+        actor: Control::Lead(Door::Relay),
+        at: None,
+    }));
+    assert!(matches!(reply, Reply::Saved(_)), "{reply:?}");
+}
+
+fn outcome(play: &Play) -> Option<Outcome> {
+    play.talk.result(MAIN)?.outcome
+}
+
+/// The text and the seat of each debt.
+fn debts(play: &Play) -> Vec<(EntryNo, u16)> {
+    let (_, plan) = play.talk.current(MAIN).unwrap();
+    plan.debts
+        .iter()
+        .map(|debt| (debt.objection, debt.seat.get()))
+        .collect()
+}
+
+fn open_texts(play: &Play) -> Vec<EntryNo> {
+    play.talk.result(MAIN).unwrap().open_objections.clone()
+}
+
+#[test]
+fn a_full_review_keeps_each_finding_from_the_text_to_the_result() {
+    let mut play = play(REVIEW, 14, 1, &[]);
+    for n in 1..=13 {
+        let texts: Vec<_> = (1..=3)
+            .map(|i| format!("finding\nPart {n}, page {i} has no source."))
+            .collect();
+        play.cast(n, &texts.join("\n---\n"));
+    }
+    assert_eq!((at(&play), due(&play)), ((2, 1), BTreeSet::from([14])));
+    let items = letters(&play);
+    assert_eq!(items.len(), 39);
+    assert_eq!((items[0].0.as_str(), items[38].0.as_str()), ("A", "AM"));
+    let owed: Vec<_> = items.iter().map(|&(_, id)| (id, 14)).collect();
+    assert!(debts(&play) == owed, "Each finding is a debt of the author");
+    assert_eq!(card(&play, 14).debts.len(), 39);
+
+    refuse(&mut play, 14, "answer --to A\nIt is right.", Fault::To);
+    let answers: Vec<_> = items
+        .iter()
+        .map(|(_, id)| format!("answer --to {id}\nIt is right."))
+        .collect();
+    play.cast(14, &answers.join("\n---\n"));
+    assert_eq!(at(&play), (3, 1));
+    let scores: Vec<_> = items.iter().map(|(name, _)| format!("{name}=4")).collect();
+    for n in 1..=13 {
+        play.cast(
+            n,
+            &format!("score {}\nEach one needs a source.", scores.join(" ")),
+        );
+    }
+    let result = play.talk.result(MAIN).unwrap();
+    assert_eq!(result.last.as_ref().unwrap().points.len(), 39);
+    assert_eq!(result.open_objections.len(), 0);
+    let output = render(&play.talk, MAIN, Viewer::Person, Request::Result(())).unwrap();
+    for n in 1..=13 {
+        for i in 1..=3 {
+            let text = format!("Part {n}, page {i} has");
+            let lines = output.text.lines().filter(|line| line.contains(&text));
+            assert_eq!(lines.count(), 1, "{text}");
+        }
+    }
+    replay(&play.talk);
+}
+
+#[test]
+fn a_step_that_finds_nothing_ends_the_talk_with_an_answer() {
+    let mut review = play(REVIEW, 5, 1, &[]);
+    review.pass_due();
+    assert_eq!(
+        (at(&review), outcome(&review)),
+        ((1, 1), Some(Outcome::Answered))
+    );
+    assert!(review.talk.result(MAIN).unwrap().last.is_none());
+    replay(&review.talk);
+
+    let mut retro = play(RETRO, 3, 1, &[]);
+    retro.cast(1, "event\nThe build was slow.");
+    retro.pass_due();
+    assert_eq!((at(&retro), outcome(&retro)), ((2, 1), None));
+    retro.pass_due();
+    assert_eq!(
+        (at(&retro), outcome(&retro)),
+        ((2, 1), Some(Outcome::Answered))
+    );
+
+    // Two of four seats are enough, one is not.
+    for (passes, expected) in [(2, Outcome::Answered), (1, Outcome::TooFew)] {
+        let mut play = play(REVIEW, 5, 1, &[]);
+        for n in 1..=passes {
+            play.cast(n, "pass");
+        }
+        for n in passes + 1..=4 {
+            silent(&mut play, n);
+        }
+        assert_eq!(outcome(&play), Some(expected));
+    }
+}
+
+/// A review of 7 seats with one finding, at the step of the author.
+fn answers() -> (Play, EntryNo) {
+    let mut play = play(REVIEW, 7, 1, &[]);
+    let finding = play.cast(3, "finding\nPage 2 has no source.");
+    play.pass_due();
+    assert_eq!((at(&play), due(&play)), ((2, 1), BTreeSet::from([7])));
+    assert_eq!(debts(&play), [(finding, 7)]);
+    (play, finding)
+}
+
+#[test]
+fn a_review_goes_on_without_its_author() {
+    let (start, finding) = answers();
+    let mut is_silent = start.clone();
+    silent(&mut is_silent, 7);
+    let mut is_late = start.clone();
+    is_late.send_at(Input::Limit(MAIN), 1800);
+    let mut passed = start;
+    passed.cast(7, "pass");
+    for mut play in [is_silent, is_late, passed] {
+        assert_eq!((at(&play), outcome(&play)), ((3, 1), None));
+        assert_eq!(due(&play), BTreeSet::from([1, 2, 3, 4, 5, 6]));
+        for n in 1..=6 {
+            play.cast(n, "score A=8\nThe source is needed.");
+        }
+        assert_eq!(outcome(&play), Some(Outcome::Answered));
+        assert_eq!(open_texts(&play), [finding]);
+        replay(&play.talk);
+    }
+}
+
+#[test]
+fn half_of_the_votes_counts_the_seats_that_the_step_asks() {
+    // Three is half of the six reviewers, and less than half of the seven seats.
+    for (votes, expected) in [(3, Outcome::Answered), (2, Outcome::TooFew)] {
+        let (mut play, _) = answers();
+        play.cast(7, "pass");
+        for n in 1..=votes {
+            play.cast(n, "score A=8\nThe source is needed.");
+        }
+        for n in votes + 1..=6 {
+            silent(&mut play, n);
+        }
+        assert_eq!(outcome(&play), Some(expected), "{votes}");
+    }
+}
+
+#[test]
+fn no_order_changes_the_role_of_a_seat() {
+    let (mut play, finding) = answers();
+    for from in [None, Some("answers")] {
+        assert!(matches!(play.order(from), Reply::Ordered { .. }));
+        assert_eq!((at(&play), due(&play)), ((2, 1), BTreeSet::from([7])));
+        assert_eq!(debts(&play), [(finding, 7)]);
+    }
+    play.cast(7, &format!("answer --to {finding}\nIt is right."));
+    for from in [None, Some("vote")] {
+        assert_eq!(
+            (at(&play), due(&play)),
+            ((3, 1), BTreeSet::from([1, 2, 3, 4, 5, 6]))
+        );
+        assert!(matches!(play.order(from), Reply::Ordered { .. }));
+    }
+    assert!(matches!(play.order(Some("answers")), Reply::Ordered { .. }));
+    assert_eq!((at(&play), due(&play)), ((2, 1), BTreeSet::from([7])));
+    replay(&play.talk);
+}
+
+#[test]
+fn equal_findings_are_one_item_and_one_debt() {
+    let mut play = play(REVIEW, 4, 1, &[]);
+    let one = play.cast(1, "finding\nPage 2 has no source.");
+    let two = play.cast(2, "finding\npage 2 has  no source");
+    play.cast(3, "pass");
+    let (first, other) = match letters(&play).as_slice() {
+        [(name, id)] if name == "A" && *id == one => (one, two),
+        [(name, id)] if name == "A" && *id == two => (two, one),
+        items => panic!("{items:?}"),
+    };
+    assert_eq!(debts(&play), [(first, 4)]);
+    // With no answer, the first text stands for both.
+    let mut open = play.clone();
+    open.cast(4, "pass");
+    for n in 1..=3 {
+        open.cast(n, "score A=8\nThe source is needed.");
+    }
+    assert_eq!(open_texts(&open), [first]);
+    refuse(
+        &mut play,
+        4,
+        &format!("answer --to {other}\nIt is right."),
+        Fault::To,
+    );
+    play.cast(4, &format!("answer --to {first}\nIt is right."));
+    for n in 1..=3 {
+        play.cast(n, "score A=8\nThe source is needed.");
+    }
+    assert_eq!(open_texts(&play), []);
+    replay(&play.talk);
+}
+
+#[test]
+fn an_objection_to_an_equal_claim_goes_to_the_author_of_the_first_one() {
+    let mut play = play(DEBATE, 4, 1, &["North", "South"]);
+    for n in 1..=4 {
+        play.cast(n, "score A=8 B=3\nNorth is level.");
+    }
+    let north = play.cast(1, "claim --to A\nIt is cheap.");
+    let same = play.cast(2, "claim --to A\nIt is cheap.");
+    let south = play.cast(3, "claim --to B\nIt is cheap.");
+    play.pass_due();
+    assert_eq!(at(&play), (3, 1));
+    play.show(4, vec![north, same, south]);
+    let texts = format!(
+        "objection --to {same}\nThe gate costs money.\n---\nobjection --to {south}\nThe bridge costs money."
+    );
+    let first = play.cast(4, &texts);
+    let second = EntryNo::new(first.get() + 1).unwrap();
+    assert_eq!(target(&play, first), Some(north));
+    // The same words for another position are another claim.
+    assert_eq!(target(&play, second), Some(south));
+    play.pass_due();
+    assert_eq!(at(&play), (3, 2));
+    assert_eq!(debts(&play), [(first, 1), (second, 3)]);
+    assert_eq!(due(&play), BTreeSet::from([1, 3]));
+    replay(&play.talk);
+}
+
+#[test]
+fn an_objection_that_no_seat_can_answer_stays_open() {
+    // Two given options leave one seat of three in the discussion.
+    let source = DECISION.replacen("member:panel", "member:3", 1);
+    let mut play = play(&source, 3, 1, &["North", "South"]);
+    play.cast(1, "fact\nThe map shows a gate.");
+    play.pass_due();
+    play.pass_due();
+    for n in 1..=3 {
+        play.cast(n, "score A=8 B=3\nNorth is level.");
+    }
+    let [only] = due(&play)
+        .into_iter()
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap();
+    let objection = play.cast(only, "objection --to A\nThe slope is steep.");
+    assert_eq!((at(&play), outcome(&play)), ((5, 1), None));
+    for n in 1..=3 {
+        play.cast(n, "score A=8 B=3\nNorth is level.");
+    }
+    assert_eq!(open_texts(&play), [objection]);
+    replay(&play.talk);
 }
