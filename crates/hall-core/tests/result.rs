@@ -10,7 +10,9 @@ use hall_core::entry::{Door, TalkId};
 use hall_core::format::Format;
 use hall_core::talk::{MAIN, Outcome, Talk};
 use hall_core::text::{Join, OptionId};
-use hall_core::view::{Data, Request, ResultData, ResultForm, Same, SeatCard, Viewer, render};
+use hall_core::view::{
+    CliCard, Data, ReadEntry, Request, ResultData, ResultForm, Same, SeatCard, Viewer, render,
+};
 use support::{KEY, Play, replay, rid, seat};
 
 /// Compare a result with its saved screen. A difference names its first line.
@@ -609,8 +611,21 @@ fn check_views(name: &str, play: &Play) -> bool {
         wait: false,
         elapsed: std::time::Duration::ZERO,
     };
+    let cli = |page| CliCard {
+        seat: card(),
+        word: "t9m1-s1-q8xw3mrt",
+        end: "w9f3xk",
+        page,
+    };
     let joins = &[Join::parse("A=B").unwrap()];
     let form = ResultForm::Details;
+    let entries = play.talk.entries().map(|entry| {
+        let read = ReadEntry {
+            id: entry.n,
+            word: "t9m1-s1-q8xw3mrt",
+        };
+        Request::ReadEntry(read)
+    });
     for request in [
         Request::Result(()),
         Request::ResultDetails(()),
@@ -618,7 +633,12 @@ fn check_views(name: &str, play: &Play) -> bool {
         Request::ResultSame(Same { joins, form }),
         Request::Why(None),
         Request::RelayCard(card()),
-    ] {
+        Request::CliCard(cli(1)),
+        Request::ReadPage(cli(2)),
+    ]
+    .into_iter()
+    .chain(entries)
+    {
         let output = render(&play.talk, MAIN, Viewer::Seat(seat(1)), request).unwrap();
         check_marks(name, &output.text);
     }
