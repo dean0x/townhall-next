@@ -5,6 +5,7 @@ mod support;
 
 use std::collections::BTreeSet;
 use std::fs;
+use std::io::{Seek, Write};
 use std::os::unix::fs::{PermissionsExt, symlink};
 #[cfg(debug_assertions)]
 use std::os::unix::net::UnixDatagram;
@@ -511,6 +512,54 @@ fn a_review_runs_from_its_findings_to_the_short_result() {
         "{result}"
     );
     assert!(shown.ends_with(&result), "{shown}");
+}
+
+/// The author is an agent with its own window, so the runner has no model for the last seat.
+#[test]
+fn a_review_waits_for_an_author_that_the_runner_does_not_carry() {
+    let play = Play::of("review", 4, &[]);
+    for n in 1..=3 {
+        let text = format!("text\nfinding\\nPage {n} names no load.");
+        play.mode(&format!("s{n}.1"), &text);
+    }
+    let runner = play.start(&["--claude", "opus=3"]);
+    runner.says("This runner does not carry s4.\n");
+    runner.says("(answers, round 1 of 1) waits for s4.");
+    // The runner looks each second.
+    std::thread::sleep(Duration::from_millis(2500));
+    assert!(!runner.text().contains("Step 3 "), "{}", runner.text());
+    assert!(!why(&play).contains(" silent"));
+    assert_eq!(play.starts(), 3);
+
+    let word = &play.words[3];
+    let card = play.home.run(&["next", word]);
+    let (_, form) = exit(&card, 0).split_once("\nRUN\nhall say ").unwrap();
+    let (head, form) = form.split_once(" <<'").unwrap();
+    let (end, form) = form.split_once("'\n").unwrap();
+    let (body, _) = form.split_once(&format!("\n{end}\n")).unwrap();
+    let empty = "your text, at most 400 characters";
+    assert_eq!(body.matches(empty).count(), 3, "{body}");
+    let mut input = tempfile::tempfile().unwrap();
+    write!(input, "{}", body.replace(empty, "Right. I add it.")).unwrap();
+    input.rewind().unwrap();
+    let args: Vec<_> = ["say"].into_iter().chain(head.split(' ')).collect();
+    let saved = support::output_with_input(&mut play.home.command(&args), input.into());
+    assert!(exit(&saved, 0).starts_with("Saved"), "{saved:?}");
+
+    let (code, shown) = runner.end();
+    assert_eq!(code, Some(0), "{shown}");
+    let result = play.result();
+    assert!(
+        result.contains(": ANSWERED. 3 of 3 seats voted."),
+        "{result}"
+    );
+    assert!(
+        result.contains("\nOpen: each finding has an answer.\n"),
+        "{result}"
+    );
+    assert!(shown.ends_with(&result), "{shown}");
+    // Three findings and three ballots, and no start for the author.
+    assert_eq!(play.starts(), 6, "{shown}");
 }
 
 #[test]
