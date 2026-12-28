@@ -1106,11 +1106,11 @@ fn play_sealed(name: &str, mut play: Play) -> (Play, Vec<Secret>) {
         .into_iter()
         .filter_map(|(viewer, kind, mark)| (kind == ViewKind::Why).then_some((viewer, mark)))
         .collect();
-    for secret in &secrets {
+    for (n, secret) in secrets.iter().enumerate() {
         for viewer in (0..=seats + 1).filter(|&viewer| !secret.is_open_to(viewer, seats)) {
             for mark in &secret.marks {
                 let is_found = why.contains(&(viewer, mark.clone()));
-                assert!(is_found, "{name}: {viewer} does not find {mark}");
+                assert!(is_found, "{name}: viewer {viewer} does not find act {n}");
             }
         }
     }
