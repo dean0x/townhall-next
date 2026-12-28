@@ -5,7 +5,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, Weak, mpsc};
+use std::sync::{Arc, LazyLock, Mutex, Weak, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -31,6 +31,11 @@ const MAX_OPEN: u32 = 200;
 const MAX_BATCH: usize = 1_024;
 const MAX_BYTES: usize = 4 * 1024 * 1024;
 const MAX_REQUEST: usize = 1024 * 1024 + 1024;
+static MAX_FAMILIES: LazyLock<Result<usize, FormatError>> = LazyLock::new(|| {
+    Format::names().try_fold(0, |most, name| {
+        Ok(most.max(usize::from(Format::builtin(name)?.seat_range().1)))
+    })
+});
 const MIN_DISK: u64 = 64 * 1024 * 1024;
 const QUEUE: usize = 4096;
 const RESERVED: usize = 32;
@@ -1530,8 +1535,11 @@ impl Request {
 
     fn size(&self) -> Result<usize, Error> {
         match self {
-            Self::Open(open) if open.families.len() > 50 => {
-                return Err(Error::Input);
+            Self::Open(open) if !open.families.is_empty() => {
+                let max = MAX_FAMILIES.as_ref().copied().map_err(Clone::clone)?;
+                if open.families.len() > max {
+                    return Err(Error::Input);
+                }
             }
             Self::Talk { id, call }
                 if id.as_str().len() > 160

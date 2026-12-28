@@ -1025,6 +1025,7 @@ fn request_size_checks_each_limit() {
         let Request::Open(mut request) = opening("open", "Which road?") else {
             panic!()
         };
+        request.seats = u16::try_from(families).unwrap();
         request.families = vec![("oak".into(), 1); families];
         Request::Open(request)
     };
@@ -1042,9 +1043,10 @@ fn request_size_checks_each_limit() {
             },
         )
     };
+    let max_seats = usize::from(Format::builtin("decision").unwrap().seat_range().1);
     let mut missed = Vec::new();
     for (name, accepted, refused) in [
-        ("families", open(50), open(51)),
+        ("families", open(max_seats), open(max_seats + 1)),
         ("head", say(5, 128, 0), say(5, 129, 0)),
         ("id", say(160, 0, 0), say(161, 0, 0)),
         ("bytes", say(5, 0, 1_049_276), say(5, 0, 1_049_277)),
@@ -1055,6 +1057,31 @@ fn request_size_checks_each_limit() {
         }
     }
     assert!(missed.is_empty(), "Limits not enforced: {missed:?}");
+}
+
+#[test]
+fn a_full_list_of_families_fits_one_wire_request() {
+    use crate::wire;
+
+    let seats = Format::builtin("decision").unwrap().seat_range().1;
+    let request = wire::Request {
+        door: wire::Source::Terminal,
+        call: wire::Command::Open {
+            id: "a".repeat(64),
+            format: "decision".into(),
+            question: "Which road?".into(),
+            options: vec!["One road".into(), "Another road".into()],
+            seats,
+            width: Some(50),
+            groups: Some(3),
+            ruling: false,
+            stay: false,
+            again: false,
+            families: (1..=seats).map(|n| (format!("family{n:058}"), 1)).collect(),
+        },
+    };
+
+    assert!(wire::encode(&request).is_ok());
 }
 
 #[test]
