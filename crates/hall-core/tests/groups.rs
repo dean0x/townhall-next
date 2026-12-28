@@ -657,6 +657,23 @@ fn a_restart_after_a_release_says_that_the_groups_could_read_each_other() {
     result(&sealed, line);
     assert!(!data(&sealed).could_read_each_other);
 
+    // Even a first vote with too few ballots releases the votes.
+    let mut early = start.clone();
+    assert_eq!(early.order(Some("first_vote")).exit(), 0);
+    last_vote(&mut early, &NINE[..1]);
+    early.send_at(Input::Limit(MAIN), 24 * 60 * 60);
+    assert_eq!(
+        early.talk.result(MAIN).unwrap().outcome,
+        Some(Outcome::TooFew)
+    );
+    assert!(!data(&early).could_read_each_other);
+    assert_eq!(early.order(None).exit(), 0);
+    last_vote(&mut early, &NINE);
+    early.pass_due();
+    last_vote(&mut early, &NINE);
+    result(&early, &read);
+    assert!(data(&early).could_read_each_other);
+
     let mut due = start;
     last_vote(&mut due, &NINE);
     let mut late = due.clone();
