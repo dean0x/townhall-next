@@ -1944,8 +1944,8 @@ impl View<'_> {
                 due.step,
                 due.lap,
                 due.answered,
-                seats(&due.seats),
-                seats(&due.holding),
+                seat_list(&due.seats),
+                seat_list(&due.holding),
                 no_answer_lines(&due.no_answer),
                 if due.ruling { "A ruling is due.\n" } else { "" },
                 due.next
@@ -3010,12 +3010,25 @@ fn range_line(spread: Spread) -> String {
     )
 }
 
-fn seats(seats: &[SeatId]) -> String {
+/// The names of seats in a text. In a list with more than a few names, three or more seats in a row
+/// become a range, for example `s1 to s480, s482`.
+pub fn seat_list(seats: &[SeatId]) -> String {
     if seats.is_empty() {
-        "none".into()
-    } else {
-        list(seats, ", ")
+        return "none".into();
     }
+    if seats.len() <= FEW {
+        return list(seats, ", ");
+    }
+    let mut seats = seats.to_vec();
+    seats.sort_unstable();
+    let rows = seats.chunk_by(|a, b| a.get().checked_add(1) == Some(b.get()));
+    list(
+        rows.map(|row| match row {
+            [first, _, .., last] => format!("{first} to {last}"),
+            _ => list(row, ", "),
+        }),
+        ", ",
+    )
 }
 
 fn no_answer_lines(rounds: &[NoAnswer]) -> String {
@@ -3026,11 +3039,11 @@ fn no_answer_lines(rounds: &[NoAnswer]) -> String {
                 "No answer in step {} ({}): {}.",
                 round.step,
                 round.name,
-                seats(&round.seats)
+                seat_list(&round.seats)
             );
             for (who, said) in [("The lead", &round.by_lead), ("A person", &round.by_person)] {
                 if !said.is_empty() {
-                    line.push_str(&format!(" {who} saved this for {}.", seats(said)));
+                    line.push_str(&format!(" {who} saved this for {}.", seat_list(said)));
                 }
             }
             line.push('\n');

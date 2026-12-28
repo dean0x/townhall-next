@@ -98,6 +98,22 @@ fn a_step_gets_one_line_and_a_long_step_says_who_still_works() {
 }
 
 #[test]
+fn the_lines_of_a_large_talk_have_ranges() {
+    let seats: Vec<u16> = (1..=500).filter(|&n| n != 481).collect();
+    let due = serde_json::from_value(json!({"run":0,"step":1,"lap":1,"seats":seats,"holding":seats,"ruling":false,"name":"facts","order":0,"no_answer":[],"next":""}))
+        .unwrap();
+    assert_eq!(
+        Progress::default().news(&due, Instant::now()).as_deref(),
+        Some("Step 1 (facts) waits for s1 to s480, s482 to s500.")
+    );
+    let mut closed = Closed(Some(Vec::new()));
+    assert_eq!(
+        closed.news(&[round(0, 1, 1, "facts", &seats)]),
+        ["Step 1 (facts) closed with no answer from s1 to s480, s482 to s500."]
+    );
+}
+
+#[test]
 fn the_result_takes_the_place_of_its_command_or_the_command_stays() {
     let end = |exit, text: &str| Response::text(exit, text);
     let result = end(0, "cause tabcd: ANSWERED.\nRun hall why tabcd e1.\n");

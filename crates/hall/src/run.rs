@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use hall_core::engine::NoAnswer;
 use hall_core::entry::SeatId;
 use hall_core::text::{AnswerError, escape};
-use hall_core::view::RULING;
+use hall_core::view::{RULING, seat_list};
 use serde::Deserialize;
 use serde_json::json;
 use tokio::signal::unix::{SignalKind, signal};
@@ -43,6 +43,8 @@ const LOCK_MOMENT: Duration = Duration::from_secs(5);
 const END_TIME: Duration = Duration::from_secs(10);
 // A step that takes longer than this says again which seats it waits for.
 const LONG_STEP: Duration = Duration::from_secs(30);
+/// The short screen has lines and commands for at most this many single seats.
+const FEW: usize = 5;
 const LOST: &str = "Not known if saved. Run the same command again.";
 const NO_START: &str = "The program did not start.";
 const OUTDATED: &str = "An order came before this answer. The seat gets a new card.";
@@ -225,6 +227,11 @@ enum Health {
     Broken(Vec<SeatId>),
 }
 
+/// The seat at a place in the list of the runner.
+fn seat_at(i: usize) -> Option<SeatId> {
+    u16::try_from(i + 1).ok().and_then(SeatId::new)
+}
+
 /// The place of a seat in the list of the runner.
 fn index(seat: SeatId) -> usize {
     usize::from(seat.get()) - 1
@@ -262,12 +269,11 @@ impl Closed {
         now.iter()
             .filter(|round| !seen.contains(round))
             .map(|round| {
-                let seats: Vec<_> = round.seats.iter().map(ToString::to_string).collect();
                 format!(
                     "Step {} ({}) closed with no answer from {}.",
                     round.step,
                     round.name,
-                    seats.join(", ")
+                    seat_list(&round.seats)
                 )
             })
             .collect()
@@ -296,19 +302,26 @@ impl Progress {
         if seats.is_empty() || !(is_new || is_long && self.seats != seats) {
             return None;
         }
-        let names: Vec<_> = seats.iter().map(ToString::to_string).collect();
+        let names = seat_list(&seats);
         *self = Self {
             act,
             seats,
             shown: Some(now),
         };
         Some(format!(
-            "Step {} ({}) waits for {}.",
-            due.step,
-            due.name,
-            names.join(", ")
+            "Step {} ({}) waits for {names}.",
+            due.step, due.name
         ))
     }
+}
+
+/// The seats that have a line in this step on the short screen.
+#[derive(Default)]
+struct Lines {
+    act: Act,
+    seats: Vec<usize>,
+    /// The line about the other seats was shown.
+    is_full: bool,
 }
 
 struct Runner<'a> {
@@ -334,6 +347,7 @@ struct Runner<'a> {
     receive: Receiver<Event>,
     closed: Closed,
     progress: Progress,
+    lines: Lines,
     /// Show a line for each answer and each refused try.
     details: bool,
     show: &'a mut dyn FnMut(&str),
@@ -492,6 +506,7 @@ fn prepare<'a>(
         receive,
         closed: Closed::default(),
         progress: Progress::default(),
+        lines: Lines::default(),
         details: options.details,
         show,
     })
@@ -621,17 +636,24 @@ impl Runner<'_> {
             "Talk {}, {} seats.\nStarts: at most {}, {} used.\n",
             self.talk, self.all, self.cap, self.used
         );
-        for seat in &self.seats {
-            let model = self.models[seat.model].label();
-            text.push_str(&format!("{}: {model}\n", seat.name));
+        if self.details {
+            for seat in &self.seats {
+                let model = self.models[seat.model].label();
+                text.push_str(&format!("{}: {model}\n", seat.name));
+            }
+        } else {
+            for (i, model) in self.models.iter().enumerate() {
+                let has_model = |&place: &usize| self.seats[place].model == i;
+                let seats = (0..self.seats.len()).filter(has_model);
+                let seats: Vec<_> = seats.filter_map(seat_at).collect();
+                text.push_str(&format!("{}: {}\n", seat_list(&seats), model.label()));
+            }
         }
-        let rest: Vec<_> = (self.seats.len() + 1..=self.all)
-            .map(|n| format!("s{n}"))
-            .collect();
+        let rest: Vec<_> = (self.seats.len()..self.all).filter_map(seat_at).collect();
         if !rest.is_empty() {
             text.push_str(&format!(
                 "This runner does not carry {}.\n",
-                rest.join(", ")
+                seat_list(&rest)
             ));
         }
         let has = |program| {
@@ -842,24 +864,31 @@ impl Runner<'_> {
     fn out_of_order(&self, broken: &[(Program, &[SeatId])]) -> Response {
         let talk = &self.talk;
         let mut text = String::new();
-        let mut commands = String::new();
-        for (program, seats) in broken {
-            let names: Vec<_> = seats.iter().map(ToString::to_string).collect();
+        let mut seats = Vec::new();
+        for (program, names) in broken {
             text.push_str(&format!(
                 "No agent of {} could work: {}.\n",
                 program.name(),
-                names.join(", ")
+                seat_list(names)
             ));
-            for name in names {
-                commands.push_str(&format!("hall silent {talk} {name}\n"));
-            }
+            seats.extend_from_slice(names);
         }
+        let run = if seats.len() > FEW {
+            seats.truncate(1);
+            "Run this command in a terminal for each of them"
+        } else {
+            "Run these commands in a terminal"
+        };
+        let commands: String = seats
+            .iter()
+            .map(|seat| format!("hall silent {talk} {seat}\n"))
+            .collect();
         Response::text(
             1,
             format!(
                 "{text}{talk} is open, and nothing saved is lost.
 Repair the program, then run the same command again.
-Or let the step go on without these seats. Run these commands in a terminal, then run the same command again:
+Or let the step go on without these seats. {run}, then run the same command again:
 {commands}Without a terminal, add --lead and the lead word to each hall silent.
 If too few other seats answered, hall silent ends the talk."
             ),
@@ -912,7 +941,9 @@ If too few other seats answered, hall silent ends the talk."
             seat.waits = false;
         } else if let Some(text) = text.filter(|_| !own && !seat.waits) {
             seat.waits = true;
-            (self.show)(&text);
+            if self.gets_line(i) {
+                (self.show)(&text);
+            }
         }
         Ok(lock)
     }
@@ -1248,7 +1279,37 @@ If too few other seats answered, hall silent ends the talk."
         }
     }
 
+    /// Without `--details` only the first few seats of a step get lines, and one line stands for
+    /// the others. Else a fault of a program fills the screen of a large talk.
+    fn gets_line(&mut self, i: usize) -> bool {
+        let act = self.seats[i].act;
+        if self.lines.act != act {
+            self.lines = Lines {
+                act,
+                ..Lines::default()
+            };
+        }
+        let lines = &mut self.lines;
+        if self.details || lines.seats.contains(&i) {
+            return true;
+        }
+        if lines.seats.len() < FEW {
+            lines.seats.push(i);
+            return true;
+        }
+        if !lines.is_full {
+            lines.is_full = true;
+            (self.show)(
+                "More seats have such lines in this step. Add --details to the same command to see them.",
+            );
+        }
+        false
+    }
+
     fn line(&mut self, i: usize, text: &str) {
+        if !self.gets_line(i) {
+            return;
+        }
         let seat = &self.seats[i];
         let model = self.models[seat.model].label();
         (self.show)(&format!("{} {model}: {text}", seat.name));

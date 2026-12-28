@@ -2031,6 +2031,90 @@ fn without_details_the_runner_shows_the_steps_and_the_total() {
     assert_eq!(shown.matches("\nTotal: ").count(), 1, "{shown}");
 }
 
+#[test]
+fn the_short_screen_of_a_large_talk_has_no_line_for_each_seat() {
+    let play = Play::new(60);
+    let run = |args: &[&str]| Runner::new(&mut play.short(args), &play.dir);
+    play.mode("s1.1", "hold");
+    let runner = run(&["--claude", "opus=1"]);
+    runner.says("\ns1: claude opus\nThis runner does not carry s2 to s60.\n");
+    play.ready(1);
+    runner.stop();
+    let models = ["opus=40", "haiku=19", "opus=1"].map(|model| ["--claude", model]);
+    let (code, shown) = run(&[&models.concat()[..], &["--starts", "60"]].concat()).end();
+    assert_eq!(code, Some(1), "{shown}");
+    let talk = &play.talk;
+    let start = format!(
+        "Talk {talk}, 60 seats.
+Starts: at most 60, 1 used.
+s1 to s40, s60: claude opus
+s41 to s59: claude haiku
+The text of this talk goes to: Anthropic.
+The agents get no folder.
+Step 1 (facts) waits for s1 to s60.
+Starts: 60 of 60.
+"
+    );
+    assert!(shown.starts_with(&start), "{shown}");
+    assert_eq!(play.starts(), 60);
+}
+
+#[test]
+fn each_step_has_its_own_five_seats_on_the_short_screen() {
+    let play = Play::new(6);
+    // The first try of each seat fails in the first two steps.
+    for n in 1..=6 {
+        for start in [1, 3] {
+            play.mode(&format!("s{n}.{start}"), "fail");
+        }
+    }
+    let out = support::output(&mut play.short(&["--claude", "opus=6"]));
+    let shown = exit(&out, 0);
+    for (step, next) in [(1, "\nStep 2 "), (2, "\nStep 3 ")] {
+        let start = shown.find(&format!("Step {step} ")).unwrap();
+        let part = &shown[start..shown.find(next).unwrap()];
+        let tries = part.matches(": Try 1 of 3 failed. ").count();
+        let more = part.matches("\nMore seats have such lines").count();
+        assert_eq!((tries, more), (5, 1), "{shown}");
+    }
+}
+
+#[test]
+fn a_fault_of_a_program_has_lines_for_only_five_seats_on_the_short_screen() {
+    let play = Play::new(7);
+    play.mode("all", "fail\nNo login for this program.");
+    let args = ["--claude", "opus=7", "--retries", "0"];
+    let tries = |shown: &str| shown.matches(" claude opus: Try 1 of 1 failed. ").count();
+    let more =
+        "More seats have such lines in this step. Add --details to the same command to see them.\n";
+    let talk = &play.talk;
+    let end = format!(
+        "
+No agent of claude could work: s1 to s7.
+{talk} is open, and nothing saved is lost.
+Repair the program, then run the same command again.
+Or let the step go on without these seats. Run this command in a terminal for each of them, then run the same command again:
+hall silent {talk} s1
+Without a terminal, add --lead and the lead word to each hall silent.
+If too few other seats answered, hall silent ends the talk.
+"
+    );
+    let (code, shown) = Runner::new(&mut play.short(&args), &play.dir).end();
+    assert_eq!(code, Some(1), "{shown}");
+    assert!(shown.ends_with(&end), "{shown}");
+    assert_eq!((tries(&shown), shown.matches(more).count()), (5, 1));
+    assert_eq!(
+        shown
+            .matches(": This seat has no try left in this step.")
+            .count(),
+        5
+    );
+    let (code, shown) = play.start(&args).end();
+    assert_eq!(code, Some(1), "{shown}");
+    assert!(shown.ends_with(&end), "{shown}");
+    assert_eq!((tries(&shown), shown.matches(more).count()), (7, 0));
+}
+
 #[cfg(debug_assertions)]
 #[test]
 fn without_details_each_try_with_no_answer_gets_a_line() {
