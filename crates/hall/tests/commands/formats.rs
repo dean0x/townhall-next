@@ -390,6 +390,8 @@ fn a_join_shows_one_more_count_and_saves_nothing() {
     let home = Home::new();
     let _stop = home.stop_on_drop();
     let decision = due_decision(&home);
+    let lines = " A retry adds starts, and an order can add both.\nThe ruling can take 72 h more.\nRun hall watch ";
+    assert!(decision.opened.contains(lines), "{}", decision.opened);
     let before = rows(&home);
     assert!(before.as_ref().is_ok_and(|(count, _)| *count > 100));
     // A=C: 9 7 9.
