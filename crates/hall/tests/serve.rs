@@ -7,57 +7,8 @@ use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
 use serde_json::{Value, json};
+use support::large_why::{self, Peer};
 use support::{Home, PROTOCOL};
-
-struct Peer(BufReader<UnixStream>);
-
-impl Peer {
-    fn raw(home: &Home) -> Self {
-        let socket = UnixStream::connect(home.path.join("hall.sock"))
-            .unwrap_or_else(|error| panic!("{error:?}"));
-        socket
-            .set_read_timeout(Some(Duration::from_secs(4)))
-            .unwrap_or_else(|error| panic!("{error:?}"));
-        socket
-            .set_write_timeout(Some(Duration::from_secs(4)))
-            .unwrap_or_else(|error| panic!("{error:?}"));
-        Self(BufReader::new(socket))
-    }
-
-    fn new(home: &Home) -> Self {
-        let mut peer = Self::raw(home);
-        assert_eq!(peer.receive()["protocol"], PROTOCOL);
-        peer.send(json!({"protocol":PROTOCOL}));
-        peer
-    }
-
-    fn send(&mut self, value: Value) {
-        writeln!(self.0.get_mut(), "{value}").unwrap_or_else(|error| panic!("{error:?}"));
-    }
-
-    fn receive(&mut self) -> Value {
-        let mut line = String::new();
-        assert_ne!(
-            self.0
-                .read_line(&mut line)
-                .unwrap_or_else(|error| panic!("{error:?}")),
-            0,
-            "The peer closed."
-        );
-        serde_json::from_str(&line).unwrap_or_else(|error| panic!("{error}: {line}"))
-    }
-
-    fn call(&mut self, door: &str, call: Value) -> Value {
-        self.send(json!({"door":door,"call":call}));
-        self.receive()
-    }
-
-    fn ok(&mut self, call: Value) -> Value {
-        let answer = self.call("agent", call);
-        assert_eq!(answer["exit"], 0, "{answer}");
-        answer
-    }
-}
 
 fn open(peer: &mut Peer, again: bool, id: &str) -> Value {
     peer.ok(
@@ -2717,19 +2668,144 @@ fn the_first_line_has_a_deadline() {
 }
 
 #[test]
-fn a_full_length_line_ends_at_the_newline() {
+fn greeting_and_request_lines_stop_at_one_mib() {
     let home = Home::new();
     let _process = home.serve();
-    let mut peer = Peer::new(&home);
-    let request = r#"{"door":"agent","call":{"op":"serve"}}"#;
-    let mut line = vec![b' '; 1_048_576 - request.len()];
-    line.extend(request.as_bytes());
-    line.push(b'\n');
-    peer.0
-        .get_mut()
-        .write_all(&line)
+    let send = |peer: &mut Peer, json: &str, extra| {
+        let mut line = vec![b' '; 1_048_576 - json.len() + extra];
+        line.extend(json.as_bytes());
+        line.push(b'\n');
+        peer.0
+            .get_mut()
+            .write_all(&line)
+            .unwrap_or_else(|error| panic!("{error}"));
+    };
+    for extra in [0, 1] {
+        for hello in [false, true] {
+            let mut peer = if hello {
+                Peer::raw(&home)
+            } else {
+                Peer::new(&home)
+            };
+            if hello {
+                assert_eq!(peer.receive()["protocol"], PROTOCOL);
+                send(&mut peer, &format!(r#"{{"protocol":{PROTOCOL}}}"#), extra);
+            } else {
+                send(
+                    &mut peer,
+                    r#"{"door":"agent","call":{"op":"serve"}}"#,
+                    extra,
+                );
+            }
+            if extra == 0 {
+                if hello {
+                    peer.ok(json!({"op":"serve"}));
+                } else {
+                    assert_eq!(peer.receive()["exit"], 0);
+                }
+            } else {
+                let answer = peer.receive();
+                assert_eq!(answer["exit"], 2);
+                assert_eq!(answer["text"], "Request line too long. Run hall watch.");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_large_why_arrives_whole_and_slow_peers_leave_room_for_a_write() {
+    use std::net::Shutdown;
+    use std::time::Instant;
+
+    let home = Home::new();
+    let mut process = home.serve();
+    let mut setup = Peer::new(&home);
+    let talk = large_why::ended(&mut setup, "main-history", 610);
+    let second = large_why::ended(&mut setup, "second-history", 220);
+    process.kill();
+    let _process = home.serve();
+
+    let answer = home.run(&["why", &talk]);
+    assert!(
+        answer.status.success(),
+        "The CLI did not get the full answer."
+    );
+    let text = support::text(&answer.stdout);
+    assert!(
+        (3_600_000..3_700_000).contains(&text.len()),
+        "{} bytes",
+        text.len()
+    );
+    assert_eq!(text.matches("Note ").count(), 610);
+    assert!(text.contains("Note 609:"));
+    assert!(text.ends_with(&format!("Run hall result {talk}.\n")));
+
+    let mut writer = Peer::new(&home);
+    let other = open(&mut writer, false, "beside-history");
+    for _ in 0..8 {
+        let answer = writer.call("agent", json!({"op":"why", "talk":"tmissing"}));
+        assert_eq!(answer["exit"], 2);
+        assert_eq!(answer["text"], "The request is not valid. Run hall watch.");
+    }
+    let mut first = large_why::waiting(&home, &talk, 8);
+    for peer in &mut first {
+        peer.wait_for_answer();
+    }
+    let mut small = Peer::new(&home);
+    small.send(json!({"door":"agent", "call":{"op":"why", "talk":other["talk"]}}));
+    small
+        .0
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_millis(100)))
         .unwrap_or_else(|error| panic!("{error}"));
-    assert_eq!(peer.receive()["exit"], 0);
+    assert!(
+        matches!(small.0.fill_buf(), Err(error) if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut))
+    );
+    drop(small);
+
+    let mut waiting = large_why::waiting(&home, &second, 12);
+    let start = Instant::now();
+    let saved = writer.call(
+        "terminal",
+        json!({
+            "op":"order", "id":"beside-order", "talk":other["talk"], "text":"Check the window." ,
+        }),
+    );
+    assert_eq!(saved["exit"], 0);
+    assert!(
+        start.elapsed() < Duration::from_millis(300),
+        "{:?}",
+        start.elapsed()
+    );
+
+    drop(waiting.pop());
+    for peer in &waiting {
+        peer.0
+            .get_ref()
+            .set_nonblocking(true)
+            .unwrap_or_else(|error| panic!("{error}"));
+    }
+    let mut ready = || {
+        waiting
+            .iter_mut()
+            .map(|peer| {
+                peer.0
+                    .fill_buf()
+                    .is_ok_and(|bytes| bytes.starts_with(b"{\"exit\":0,"))
+            })
+            .filter(|&has_answer| has_answer)
+            .count()
+    };
+    let closed = first.swap_remove(0);
+    closed
+        .0
+        .get_ref()
+        .shutdown(Shutdown::Both)
+        .unwrap_or_else(|error| panic!("{error}"));
+    drop(closed);
+    assert!(support::wait_within(Duration::from_secs(2), || ready() >= 1));
+    drop(first);
+    assert!(support::wait_within(Duration::from_secs(1), || ready() >= 2));
 }
 
 #[cfg(not(debug_assertions))]

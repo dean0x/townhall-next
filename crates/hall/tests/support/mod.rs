@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 
 use rustix::process::{Pid, Signal, getsid, kill_process};
 
+pub mod large_why;
+
 /// The number that the program and its clients must have in common.
 pub const PROTOCOL: u32 = 3;
 pub const WAIT: Duration = Duration::from_secs(15);

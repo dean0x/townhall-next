@@ -221,11 +221,11 @@ impl Attempt<'_> {
         let mut deadline = Some(remaining(reply_timeout(self.command), retry_end));
         for _ in 0..MAX_FRAMES {
             let line = match deadline {
-                Some(time) => match timeout(time, lines.read::<Response>()).await {
+                Some(time) => match timeout(time, lines.response(self.command)).await {
                     Ok(line) => line,
                     Err(_) => return Ok(None),
                 },
-                None => lines.read::<Response>().await,
+                None => lines.response(self.command).await,
             };
             match line {
                 Ok(Some(response)) if response.more => {

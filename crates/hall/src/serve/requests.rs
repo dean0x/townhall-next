@@ -414,7 +414,12 @@ impl Dispatch {
                 return self.view(talk_id(&talk)?, request).await;
             }
             Command::Why { talk, entry } => {
-                return self.view(talk_id(&talk)?, view::Request::Why(entry)).await;
+                let active = self.active(talk_id(&talk)?).await?;
+                return tokio::task::spawn_blocking(move || {
+                    render(&active.saved, Viewer::Person, view::Request::Why(entry))
+                })
+                .await
+                .map_err(|_| writer::Error::Offline)?;
             }
             Command::Watch { talk, .. } => {
                 return self
