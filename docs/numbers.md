@@ -42,28 +42,28 @@ On the same computer and day, with the release build. A small program stands in 
 
 | Measurement | Run 1 | Run 2 | Run 3 | Goal |
 |---|---|---|---|---|
-| CPU of other programs during the run: average, highest | 212%, 509% | 203%, 511% | 191%, 601% | average below 300% |
-| Engine alone, decision: average for one act | 0.13 ms | 0.13 ms | 0.13 ms | 0.5 ms |
-| The same: slowest act | 66 ms | 68 ms | 66 ms | 250 ms |
-| Engine alone, forecast: average for one act | 0.13 ms | 0.13 ms | 0.12 ms | 0.5 ms |
-| The same: slowest act | 67 ms | 69 ms | 64 ms | 250 ms |
-| Slowest print of a card of the last vote: decision | 0.32 ms | 0.36 ms | 0.34 ms | 20 ms |
-| The same: forecast | 0.48 ms | 0.27 ms | 0.27 ms | 20 ms |
-| 500 connections write into one talk: slowest write | 57 ms | 63 ms | 60 ms | 250 ms |
-| The same: slowest write in another talk | 54 ms | 59 ms | 38 ms | 300 ms |
-| All 500 write the same fact: last card after the last write | 70 ms | 68 ms | 75 ms | 1 s |
-| `hall run`, whole decision, width 50 | 28.1 s | 28.6 s | 29.3 s | **9.9 s, missed** |
-| The same: time that the hall adds to each round | 652 ms | 667 ms | 686 ms | **100 ms, missed** |
-| The same: time that the hall adds to each start | 14 ms | 14 ms | 15 ms | 100 ms |
-| `hall run`, whole decision, width 16 | 30.1 s | 30.9 s | 34.2 s | **29.7 s, missed** |
-| The same: time that the hall adds to each round | 104 ms | 112 ms | 146 ms | **100 ms, missed** |
-| Memory of the process and the runner together | 28 MB | 28 MB | 28 MB | 500 MB |
-| Most open files of the runner | 187 | 201 | 178 | 400 |
-| Check of the saved talk with `hall verify` | 46 ms | 46 ms | 44 ms | 2 s |
+| CPU of other programs during the run: average, highest | 288%, 579% | 158%, 339% | 196%, 356% | average below 300% |
+| Engine alone, decision: average for one act | 0.13 ms | 0.12 ms | 0.12 ms | 0.5 ms |
+| The same: slowest act | 60 ms | 59 ms | 57 ms | 250 ms |
+| Engine alone, forecast: average for one act | 0.12 ms | 0.12 ms | 0.12 ms | 0.5 ms |
+| The same: slowest act | 59 ms | 60 ms | 61 ms | 250 ms |
+| Slowest print of a card of the last vote: decision | 0.30 ms | 0.33 ms | 0.33 ms | 20 ms |
+| The same: forecast | 0.31 ms | 0.33 ms | 0.34 ms | 20 ms |
+| 500 connections write into one talk: slowest write | 54 ms | 59 ms | 74 ms | 250 ms |
+| The same: slowest write in another talk | 49 ms | 51 ms | 63 ms | 300 ms |
+| All 500 write the same fact: last card after the last write | 68 ms | 66 ms | 66 ms | 1 s |
+| `hall run`, whole decision, width 50 | 10.5 s | 10.3 s | 10.6 s | **9.9 s, missed** |
+| The same: time that the hall adds to each round | 118 ms | 113 ms | 121 ms | **100 ms, missed** |
+| The same: time that the hall adds to each start | 2.6 ms | 2.4 ms | 2.6 ms | 100 ms |
+| `hall run`, whole decision, width 16 | 26.6 s | 26.3 s | 26.1 s | 29.7 s |
+| The same: time that the hall adds to each round | 69 ms | 66 ms | 63 ms | 100 ms |
+| Memory of the process and the runner together | 40 MB | 41 MB | 41 MB | 500 MB |
+| Most open files of the runner | 359 | 360 | 359 | 400 |
+| Check of the saved talk with `hall verify` | 53 ms | 41 ms | 46 ms | 2 s |
 
-Each decision had 1,520 to 1,522 starts and came to its answer. In a fourth talk of each run, the runner was killed one time and the process two times. No act was lost, doubled or refused.
+Each decision had 1,521 or 1,522 starts and came to its answer. In a fourth talk of each run, the runner was killed one time and the process two times. No act was lost, doubled or refused.
 
-**The missed goals:** a width of 50 is hardly faster than 16 here. At most 19 of 50 places had an agent at the same time. The cause is not measured yet. The time of a run at width 50 can not be used to forecast the time at width 16: the difference was 61% to 64%, and the goal was 20%.
+**The missed goals:** at width 50 a decision takes 0.4 to 0.7 seconds more than the goal, and each round 13 to 21 ms more. The runner sends its calls in groups, but only one group at a time, and each group waits for the disk. In a run of 10.0 s with time stamps, the answers took 3.2 s, the cards 2.6 s and the count of the starts 1.1 s. One flush of the disk takes about 4.5 ms on this computer, and a group often needs two. The time of a run at width 50 forecasts the time at width 16 with a difference of 15% to 18%. The goal is 20%.
 
 Run it again:
 
