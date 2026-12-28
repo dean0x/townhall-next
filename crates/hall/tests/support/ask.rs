@@ -66,8 +66,10 @@ pub fn stand_ins(home: &Home) {
           fi
           touch "$HOME/stub/$seat-voted"
         fi
+        [ ! -f "$HOME/stub/same" ] || line="$line --same $(cat "$HOME/stub/same")"
         add "${line//NUMBER/3}" 1"#,
-    ).replace("wait\nprintf", &format!("wait\n{CODEX_ANSWER}printf"));
+    ).replace("wait\nprintf", &format!("wait\n{CODEX_ANSWER}printf"))
+    .replace("    option) add", "    finding) add \"$line\" 1 ;;\n    option) add");
     fs::write(&file, script).unwrap_or_else(|error| panic!("{error}"));
     fs::set_permissions(&file, fs::Permissions::from_mode(0o700))
         .unwrap_or_else(|error| panic!("{error}"));

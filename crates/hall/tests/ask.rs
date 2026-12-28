@@ -830,6 +830,52 @@ The agents collect facts.\n\
 }
 
 #[test]
+fn reviewers_that_call_their_findings_the_same_give_one_finding_with_all_agents() {
+    let home = Home::new();
+    ask::stand_ins(&home);
+    let _server = home.stop_on_drop();
+    fs::create_dir_all(home.dir().join("stub")).unwrap_or_else(|error| panic!("{error}"));
+    fs::write(home.dir().join("stub/same"), "A=B=C=D").unwrap_or_else(|error| panic!("{error}"));
+    let (exit, shown) = terminal(&home, &["ask", QUESTION, "--format", "review"]);
+    assert_eq!(exit, 0, "{shown}");
+    let count = "\n1 finding, from 4 texts. The heaviest: A=B=C=D 9.0.\nA=B=C=D (agents: ";
+    let names = shown
+        .split_once(count)
+        .and_then(|(_, rest)| rest.split_once("):\n> "))
+        .unwrap_or_else(|| panic!("{shown}"))
+        .0;
+    // The order of the entries is the order in which the agents answered.
+    let mut names: Vec<_> = names.split(", ").collect();
+    names.sort_unstable();
+    assert_eq!(names, ["s1", "s2", "s3", "s4"], "{shown}");
+    let said =
+        "\nMore than half of the votes say that joined texts are the same.\nDetails: hall result ";
+    let talk = shown
+        .split_once(said)
+        .and_then(|(_, rest)| rest.split_once(" --details\n"))
+        .unwrap_or_else(|| panic!("{shown}"))
+        .0;
+    let out = output(
+        home.command(&["result", talk, "--details"])
+            .stdin(Stdio::null()),
+    );
+    let details = text(&out.stdout);
+    let votes = "\nA=B=C=D: 4 of 4 votes say that these are the same.\n";
+    assert!(details.contains(votes), "{details}");
+    for letter in ["A", "B", "C", "D"] {
+        assert!(
+            details.contains(&format!("\nFINDING {letter}\n")),
+            "{details}"
+        );
+    }
+    assert_eq!(
+        details.matches("read page 1 of the plan").count(),
+        12,
+        "{details}"
+    );
+}
+
+#[test]
 fn the_log_shows_the_real_cap_and_the_folder_choice() {
     let home = Home::new();
     ask::stand_ins(&home);
