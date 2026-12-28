@@ -199,10 +199,17 @@ fn a_result_is_short_until_the_line_asks_for_the_details() {
     assert_eq!(details("result tabcd"), (false, false));
     assert_eq!(details("result tabcd --details"), (true, false));
     assert_eq!(details("result --details tabcd --json"), (true, true));
-    // The same word means less in another command.
-    let help = help();
-    assert!(help.contains("\nhall result shows the result for one minute. Add --details for all points and full texts. hall why shows each entry.\n"));
-    assert!(help.contains("\nWith hall run, --details only adds a line for each try.\n"));
+    assert!(help().contains("\nhall result shows the result for one minute. Add --details for all points and full texts. hall why shows each entry.\n"));
+}
+
+#[test]
+fn help_names_what_run_details_show() {
+    assert!(help().contains("\nWith hall run, --details lists each seat in the plan. It shows all faults and each saved, refused or late answer.\n"));
+}
+
+#[test]
+fn help_says_what_the_result_shows_for_each_group() {
+    assert!(help().contains("\nAdd --groups 2 or --groups 3 to hall open for blind groups. The result shows the top option or the middle number of each group.\n"));
 }
 
 #[test]

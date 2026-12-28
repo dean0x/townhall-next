@@ -742,7 +742,8 @@ fn opened(open: writer::Opened) -> Response {
     }
     if open.groups > 1 {
         text.push_str(&format!(
-            "The seats are in {} blind groups. The hall shows you their discussion only after the last vote ends.\n",
+            "The seats are in {} blind groups. The hall keeps discussions in their groups until the last vote ends.\n\
+             A seat word lets you read that seat's card, with its group's discussion. To stay blind, do not use the seat words yourself.\n",
             open.groups
         ));
     }

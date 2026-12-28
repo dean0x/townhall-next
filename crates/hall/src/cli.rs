@@ -204,13 +204,16 @@ fn help() -> String {
             .into(),
     );
     lines.push(
-        "Add --groups 2 or --groups 3 to hall open for blind groups. The result then shows the count of each group."
+        "Add --groups 2 or --groups 3 to hall open for blind groups. The result shows the top option or the middle number of each group."
             .into(),
     );
     lines.push(
         "Add --same C=D to read two options as one. No vote changes, and nothing is saved.".into(),
     );
-    lines.push("With hall run, --details only adds a line for each try.".into());
+    lines.push(
+        "With hall run, --details lists each seat in the plan. It shows all faults and each saved, refused or late answer."
+            .into(),
+    );
     lines.push("Add --json for one JSON answer.".into());
     lines.join("\n")
 }

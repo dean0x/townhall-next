@@ -117,7 +117,8 @@ fn a_repeated_open_gives_the_same_talk_with_its_groups() {
     let mut peer = Peer::new(&home);
     let call = |id: &str, groups: u16| json!({"op":"open","id":id,"format":"decision","question":"Where shall we meet?","seats":6,"width":1,"groups":groups});
     let first = peer.ok(call("open-one", 2));
-    let line = "The seats are in 2 blind groups. The hall shows you their discussion only after the last vote ends.\n";
+    let line = "The seats are in 2 blind groups. The hall keeps discussions in their groups until the last vote ends.\n\
+                A seat word lets you read that seat's card, with its group's discussion. To stay blind, do not use the seat words yourself.\n";
     assert_eq!(first["text"].as_str().unwrap().matches(line).count(), 1);
     // A client that lost the answer sends the same request on another connection.
     let again = Peer::new(&home).ok(call("open-one", 2));
