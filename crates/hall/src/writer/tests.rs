@@ -174,6 +174,73 @@ fn say(id: &TalkId, code: String, words: &str) -> Request {
     )
 }
 
+#[test]
+fn due_uses_awake_time_across_replay() {
+    let (_root, home) = home();
+    let (before_clock, before_time) = clock();
+    let mut before = session(home.clone(), before_clock);
+    let id = opened(submit(&mut before, opening("one", "Which road?"))).id;
+    let code = code(&before, &id, 1);
+    before_time.store(20, Ordering::SeqCst);
+    assert_eq!(
+        act(submit(&mut before, say(&id, code, "fact\nIt rained."))),
+        saved(5)
+    );
+    drop(before);
+
+    let (after_clock, after_time) = clock();
+    after_time.store(30_000, Ordering::SeqCst);
+    let after = session(home, after_clock);
+    let active = &after.state.open[&id];
+    let now = (after.clock.awake)();
+    assert_eq!(
+        active.remaining(now),
+        Some((Duration::from_secs(880), Ends::Step))
+    );
+    assert_eq!(
+        active.remaining(now + Duration::from_secs(3)),
+        Some((Duration::from_secs(877), Ends::Step))
+    );
+    let mut frozen = active.clone();
+    frozen.frozen = true;
+    assert_eq!(frozen.remaining(now), None);
+}
+
+#[test]
+fn the_earlier_talk_limit_bounds_due() {
+    let (_root, home) = home();
+    let (clock, _) = clock();
+    let mut session = session(home, clock);
+    let id = opened(submit(&mut session, opening("one", "Which road?"))).id;
+    let mut active = session.state.open[&id].clone();
+    let saved = &active.saved;
+    let mut talk = Talk::new(id, saved.talk.format().clone());
+    for entry in saved.talk.entries() {
+        let mut row = entry.row.clone();
+        if let Payload::Open(roster) = &mut row.data.value {
+            roster.run_limit = Duration::from_secs(30);
+        }
+        Planned {
+            n: entry.n,
+            draft: Draft {
+                row,
+                body: entry.body.clone(),
+            },
+        }
+        .apply(&mut talk)
+        .unwrap();
+    }
+    active.saved = Arc::new(Loaded {
+        talk,
+        key: saved.key,
+        ended: false,
+    });
+    assert_eq!(
+        active.remaining(active.anchor + Duration::from_secs(7)),
+        Some((Duration::from_secs(23), Ends::Talk))
+    );
+}
+
 fn saved(n: u64) -> Reply {
     Reply::Saved(EntryNo::new(n).unwrap())
 }

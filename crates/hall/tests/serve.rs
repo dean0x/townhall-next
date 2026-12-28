@@ -69,13 +69,21 @@ fn a_repeated_open_gives_the_same_talk_with_its_groups() {
     let _process = home.serve();
     let mut peer = Peer::new(&home);
     let call = |id: &str, groups: u16| json!({"op":"open","id":id,"format":"decision","question":"Where shall we meet?","seats":6,"width":1,"groups":groups});
-    let first = peer.ok(call("open-one", 2));
+    let mut first = peer.ok(call("open-one", 2));
     let line = "The seats are in 2 blind groups. The hall keeps discussions in their groups until the last vote ends.\n\
                 A seat word lets you read that seat's card, with its group's discussion. To stay blind, do not use the seat words yourself.\n";
     assert_eq!(first["text"].as_str().unwrap().matches(line).count(), 1);
     // A client that lost the answer sends the same request on another connection.
-    let again = Peer::new(&home).ok(call("open-one", 2));
-    assert!(first == again, "The repeat has another answer.");
+    let mut again = Peer::new(&home).ok(call("open-one", 2));
+    assert_eq!(
+        first["data"].as_object_mut().unwrap().remove("new"),
+        Some(json!(true))
+    );
+    assert_eq!(
+        again["data"].as_object_mut().unwrap().remove("new"),
+        Some(json!(false))
+    );
+    assert!(first == again, "Other fields of the repeat differ.");
     // Wrong numbers save nothing, and the process is the one that says so.
     for (n, groups) in (0..).zip([0, 4]) {
         let mut call = call(&format!("open-wrong-{n}"), groups);
@@ -92,6 +100,90 @@ fn a_repeated_open_gives_the_same_talk_with_its_groups() {
         open_talks.as_str().map(|text| text.lines().count()),
         Some(2)
     );
+}
+
+#[test]
+fn open_gives_the_start_count_and_names_an_existing_talk() {
+    let home = Home::new();
+    let process = home.serve();
+    let mut peer = Peer::new(&home);
+    let first = open(&mut peer, false, "first-open");
+    assert_eq!(first["starts"], 18);
+    assert_eq!(first["new"], true);
+    let talk = first["talk"].as_str().unwrap();
+    let duplicate = peer.call("agent", json!({"op":"open","id":"other-open","format":"decision","question":"Where shall we put the meeting room?","seats":3}));
+    assert_eq!(duplicate["exit"], 3);
+    assert_eq!(duplicate["data"]["talk"], talk);
+    assert_eq!(
+        duplicate["text"],
+        format!("This question is already open as {talk}. Run hall watch {talk} or use --again.")
+    );
+    drop(process);
+}
+
+#[test]
+fn only_the_terminal_can_repeat_its_open() {
+    let home = Home::new();
+    let process = home.serve();
+    let mut peer = Peer::new(&home);
+    let call = json!({"op":"open","id":"terminal-open","format":"decision","question":"Where shall we meet?","seats":3});
+    let first = peer.call("terminal", call.clone());
+    assert_eq!(first["exit"], 0);
+    let talk = first["data"]["talk"].as_str().unwrap();
+    for source in ["agent", "relay"] {
+        let response = Peer::new(&home).call(source, call.clone());
+        assert_eq!(response["exit"], 5);
+        assert!(response.get("data").is_none());
+        assert_eq!(
+            response["text"],
+            format!("Use a terminal or give the lead word for this talk. Talk: {talk}.")
+        );
+    }
+    let repeated = peer.call("terminal", call);
+    assert_eq!(repeated["data"]["new"], false);
+    assert_eq!(repeated["data"]["talk"], talk);
+    drop(process);
+}
+
+#[test]
+fn run_gives_the_original_inputs_only_to_an_authorized_caller() {
+    let home = Home::new();
+    let process = home.serve();
+    let mut peer = Peer::new(&home);
+    let data = open(&mut peer, false, "some-open");
+    let talk = &data["talk"];
+    let call = json!({"op":"run","talk":talk});
+    let refused = peer.call("agent", call.clone());
+    assert_eq!(refused["exit"], 5);
+    assert!(refused.get("data").is_none());
+    let expected = json!({"seats":3,"width":1,"format":"decision","question":"Where shall we put the meeting room?","options":["Use the east room", "Use the west room"]});
+    let terminal = peer.call("terminal", call.clone());
+    assert_eq!(terminal["data"], expected);
+    let authorized = peer.ok(json!({"op":"run","talk":talk,"lead":data["lead"]}));
+    assert_eq!(authorized["data"], expected);
+    drop(process);
+}
+
+#[test]
+fn due_json_names_the_limit_and_the_step() {
+    let home = Home::new();
+    let process = home.serve();
+    let mut peer = Peer::new(&home);
+    let data = open(&mut peer, false, "one-open");
+    let talk = &data["talk"];
+    let call = json!({"op":"due","talk":talk,"json":true});
+    let due = peer.ok(call.clone());
+    assert_eq!(due["data"]["asked"], 3);
+    assert_eq!(due["data"]["kind"], "collect");
+    assert_eq!(due["data"]["ends"], "step");
+    let left = due["data"]["left"].as_u64().unwrap();
+    assert!((890..=900).contains(&left));
+    let stopped = peer.call("terminal", json!({"op":"stop","id":"one-stop","talk":talk}));
+    assert_eq!(stopped["exit"], 0);
+    let ended = peer.ok(call);
+    let fields = ended["data"].as_object().unwrap();
+    assert!(!fields.contains_key("left") && !fields.contains_key("ends"));
+    drop(process);
 }
 
 #[test]
@@ -114,9 +206,12 @@ fn the_process_sets_the_width_of_an_open_that_names_none() {
         let opened = peer.ok(call.clone());
         let run = peer
             .ok(json!({"op":"run","talk":opened["data"]["talk"],"lead":opened["data"]["lead"]}));
-        assert_eq!(run["data"], json!({"seats":seats,"width":expected}));
+        assert_eq!(run["data"]["seats"], seats);
+        assert_eq!(run["data"]["width"], expected);
         // The same request after a lost answer opens no second talk.
-        assert!(opened == peer.ok(call), "The repeat has another answer.");
+        let repeated = peer.ok(call);
+        assert_eq!(repeated["data"]["new"], false);
+        assert_eq!(repeated["data"]["talk"], opened["data"]["talk"]);
     }
     for width in [0, 51] {
         let answer = peer.call(
@@ -2207,7 +2302,8 @@ mod waits {
         assert_eq!(order["exit"], 0, "{order}");
         let run = reserved.call("terminal", json!({"op":"run","talk":talk}));
         assert_eq!(run["exit"], 0, "{run}");
-        assert_eq!(run["data"], json!({"seats":3,"width":1}));
+        assert_eq!(run["data"]["seats"], 3);
+        assert_eq!(run["data"]["width"], 1);
         let stop = reserved.call(
             "terminal",
             json!({"op":"stop","talk":talk,"id":"reserve-stop"}),

@@ -401,6 +401,14 @@ impl Talk {
         self.open
     }
 
+    /// The options supplied at open, in the given order.
+    pub fn given_options(&self) -> Option<Vec<&str>> {
+        self.given
+            .iter()
+            .map(|&id| self.entry(id)?.body.as_deref())
+            .collect()
+    }
+
     pub fn orders(&self) -> impl Iterator<Item = (u32, EntryNo)> + '_ {
         self.in_force.iter().map(|(&ord, &id)| (ord, id))
     }

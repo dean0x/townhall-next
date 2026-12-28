@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use hall_core::engine::{Control, Extent, Refusal, Reply};
 use hall_core::entry::{Place, RequestId, SeatId, TalkId};
+use hall_core::format::StepKind;
 use hall_core::integrity::word;
 use hall_core::talk::MAIN;
 use hall_core::text::{self, Field, escape};
@@ -22,7 +23,6 @@ use crate::writer::{
 };
 
 const READERS: usize = 8;
-const CONTROL: &str = "Use a terminal or give the lead word for this talk.";
 const READER_WAIT: Duration = Duration::from_secs(3);
 const VERIFY_LINES: usize = 20;
 const VERIFY_ID_CHARS: usize = 160;
@@ -49,7 +49,13 @@ impl Refused {
 
     pub fn response(self) -> Response {
         match self {
-            Self::Writer(error) => Response::text(error.exit(), error.to_string()),
+            Self::Writer(error) => {
+                let mut response = Response::text(error.exit(), error.to_string());
+                if let writer::Error::Duplicate(id) = error {
+                    response.data = Some(json!({"talk":id.as_str()}));
+                }
+                response
+            }
             Self::Word => Response::text(2, WORD),
             Self::Code => Response::text(
                 2,
@@ -178,7 +184,7 @@ impl Dispatch {
             Access::Lead => Ok(Control::Lead(source.into())),
             Access::Source => Ok(Control::Terminal),
             Access::WrongWord => Err(Refused::Word),
-            Access::Refuse => Err(Refused::Door(format!("{CONTROL} Talk: {}.", id.as_str()))),
+            Access::Refuse => Err(writer::Error::NeedsControl(id.clone()).into()),
         }
     }
 
@@ -490,6 +496,27 @@ impl Dispatch {
             view::Request::Due(())
         };
         let mut answer = render(saved, Viewer::Person, request)?;
+        if let Some(serde_json::Value::Object(data)) = &mut answer.data {
+            let (place, plan) = saved.talk.current(MAIN).ok_or(writer::Error::Damaged)?;
+            let index = usize::from(place.step.checked_sub(1).ok_or(writer::Error::Damaged)?);
+            let step = saved
+                .talk
+                .format()
+                .steps()
+                .get(index)
+                .ok_or(writer::Error::Damaged)?;
+            let kind = match step.kind {
+                StepKind::Collect => "collect",
+                StepKind::Discuss => "discuss",
+                StepKind::Vote => "vote",
+            };
+            data.insert("asked".into(), json!(plan.eligible.len()));
+            data.insert("kind".into(), json!(kind));
+            if let Some((left, ends)) = active.remaining(Instant::now()) {
+                data.insert("left".into(), json!(left.as_secs()));
+                data.insert("ends".into(), json!(ends));
+            }
+        }
         if words {
             let mut entries = Vec::new();
             let due = saved.talk.due(MAIN).ok_or(writer::Error::Damaged)?;
@@ -697,7 +724,17 @@ fn can_run(saved: &Loaded) -> Result<Response> {
         ));
     }
     let mut response = Response::text(0, format!("{id} is open. Run hall due {id}."));
-    response.data = Some(json!({"seats":roster.seats.len(),"width":roster.width}));
+    let question = saved
+        .talk
+        .question()
+        .and_then(|id| saved.talk.entry(id))
+        .and_then(|entry| entry.body.as_deref())
+        .ok_or(writer::Error::Damaged)?;
+    let options = saved.talk.given_options().ok_or(writer::Error::Damaged)?;
+    response.data = Some(json!({
+        "seats":roster.seats.len(), "width":roster.width,
+        "format":saved.talk.format().name(), "question":question, "options":options
+    }));
     Ok(response)
 }
 
@@ -759,7 +796,8 @@ fn opened(open: writer::Opened) -> Response {
     }
     let mut answer = Response::text(0, text);
     answer.data = Some(
-        json!({"talk":talk,"entry":open.entry,"lead":open.lead,"seats":seats,"words_saved":open.words_saved}),
+        json!({"talk":talk,"entry":open.entry,"lead":open.lead,"seats":seats,"words_saved":open.words_saved,
+               "starts":open.extent.starts,"new":open.new}),
     );
     answer
 }
