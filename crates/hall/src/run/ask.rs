@@ -2,16 +2,17 @@
 
 pub(super) mod ready;
 
-use hall_core::engine::normal_form;
+use hall_core::engine::{normal_form, planned_starts};
 use hall_core::entry::{SeatId, TalkId};
 use hall_core::format::Format;
 use serde::Deserialize;
+use serde_json::{Map, Value};
 
 use super::{Options, Screen, Signals, Step, Work, offline, watch};
 use crate::client;
 use crate::host::Home;
 use crate::seat::Program;
-use crate::wire::{Command, Request, Response, Source};
+use crate::wire::{BAD_WORD, Command, Request, Response, Source};
 
 pub struct Ask {
     pub question: String,
@@ -19,16 +20,25 @@ pub struct Ask {
     pub options: Vec<String>,
     pub seats: u16,
     pub models: Vec<(Program, String, u16)>,
+    /// The command names a program with `--claude` or `--codex`.
+    pub named: bool,
     /// The command names no program, so the hall can take the one that is ready.
     pub choose: bool,
+    /// The lead word of an open talk, to go on with it.
+    pub lead: Option<String>,
     pub dir: Option<String>,
     pub starts: Option<u16>,
     pub details: bool,
 }
 
 pub fn run(door: Source, mut ask: Ask, person: bool, show: &mut dyn FnMut(&str)) -> Response {
-    if !matches!(door, Source::Terminal) {
-        return Response::text(2, "Run hall ask in your own terminal. No talk opened.");
+    let terminal = matches!(door, Source::Terminal);
+    // Nobody can see a choice of the hall here, so an agent starts only what its command names.
+    if !terminal && !ask.named {
+        return name_the_agents(&ask);
+    }
+    if terminal && ask.lead.is_some() {
+        return Response::text(2, "Use a terminal and leave out --lead.");
     }
     let home = match Home::discover() {
         Ok(home) => home,
@@ -50,19 +60,24 @@ pub fn run(door: Source, mut ask: Ask, person: bool, show: &mut dyn FnMut(&str))
         Ok(found) => found,
         Err(response) => return response,
     };
-    let (talk, about, resumed) = match prepare(&home, door, &ask, person) {
+    let Found {
+        talk,
+        about,
+        resumed,
+        new_word,
+    } = match prepare(&home, door, &ask, person, show) {
         Ok(found) => found,
         Err(response) => return response,
     };
     let Ok(format) = Format::builtin(&ask.format) else {
         return need_talk();
     };
-    super::run_with(
+    let response = super::run_with(
         &home,
         door,
         Options {
             talk: talk.as_str().to_owned(),
-            lead: None,
+            lead: new_word.clone().or(ask.lead),
             models: ask.models,
             dir: ask.dir,
             width: None,
@@ -81,16 +96,92 @@ pub fn run(door: Source, mut ask: Ask, person: bool, show: &mut dyn FnMut(&str))
         },
         signals,
         show,
+    );
+    with_word(response, new_word.as_deref())
+}
+
+/// The refusal for an agent whose command names no program.
+fn name_the_agents(ask: &Ask) -> Response {
+    let about = Format::builtin(&ask.format)
+        .ok()
+        .and_then(|format| planned_starts(&format, ask.seats, &ask.options));
+    let Some(about) = about else {
+        return Response::text(2, "Choose a format from hall format.");
+    };
+    let seats = ask.seats;
+    let cap = super::cap(ask.starts, seats.into());
+    Response::text(
+        2,
+        format!(
+            "The hall sees no person at a terminal, so name the agents: add --claude default={seats}.\n\
+             {seats} agents make about {about} starts, at most {cap}, on the account of the user. No talk opened."
+        ),
     )
 }
 
-fn prepare(home: &Home, door: Source, ask: &Ask, person: bool) -> Step<(TalkId, u64, bool)> {
+/// A caller with `--json` reads the word of its new talk only here.
+fn with_word(mut response: Response, word: Option<&str>) -> Response {
+    if let Some(word) = word {
+        let data = response
+            .data
+            .get_or_insert_with(|| Value::Object(Map::new()));
+        if let Some(data) = data.as_object_mut() {
+            data.insert("lead".into(), word.into());
+        }
+    }
+    response
+}
+
+/// The talk that the runner carries.
+struct Found {
+    talk: TalkId,
+    about: u64,
+    resumed: bool,
+    /// The lead word, if this command opened the talk for a caller that is not a terminal.
+    new_word: Option<String>,
+}
+
+fn prepare(
+    home: &Home,
+    door: Source,
+    ask: &Ask,
+    person: bool,
+    show: &mut dyn FnMut(&str),
+) -> Step<Found> {
     if let Some(dir) = &ask.dir {
         client::greet_apart(home).map_err(offline)?;
         Work::given(home, dir).map_err(|error| {
             Response::text(2, format!("{error} Run hall ask with another folder."))
         })?;
     }
+    match &ask.lead {
+        Some(word) => by_word(home, door, ask, word),
+        None => open(home, door, ask, person, show),
+    }
+}
+
+/// `--lead` only goes on. The word names its talk, and nothing opens.
+fn by_word(home: &Home, door: Source, ask: &Ask, word: &str) -> Step<Found> {
+    let talk = word
+        .split_once("-lead-")
+        .and_then(|(talk, _)| TalkId::parse(talk))
+        .ok_or_else(|| Response::text(2, BAD_WORD))?;
+    let about = resume(home, door, &talk, ask, false, Some(word))?;
+    Ok(Found {
+        talk,
+        about,
+        resumed: true,
+        new_word: None,
+    })
+}
+
+fn open(
+    home: &Home,
+    door: Source,
+    ask: &Ask,
+    person: bool,
+    show: &mut dyn FnMut(&str),
+) -> Step<Found> {
     let call = Command::Open {
         id: String::new(),
         format: ask.format.clone(),
@@ -105,6 +196,22 @@ fn prepare(home: &Home, door: Source, ask: &Ask, person: bool) -> Step<(TalkId, 
         families: Vec::new(),
     };
     let open = client::call_apart(home, Request { door, call });
+    let agent = !matches!(door, Source::Terminal);
+    let new = open.exit == 0 && open.data.as_ref().is_some_and(|data| data["new"] == true);
+    // Only the command that opened a talk can have its word. A repeat and a replay can not
+    // prove who asked first.
+    if agent
+        && !new
+        && let Some(talk) = named_talk(&open)
+    {
+        let talk = talk.as_str();
+        return Err(Response::text(
+            5,
+            format!(
+                "This question is open as {talk}. Give --lead, or type the command in your own terminal."
+            ),
+        ));
+    }
     if !matches!(open.exit, 0 | 3) {
         return Err(Response::text(open.exit, open.text));
     }
@@ -119,19 +226,51 @@ fn prepare(home: &Home, door: Source, ask: &Ask, person: bool) -> Step<(TalkId, 
         .as_str()
         .and_then(TalkId::parse)
         .ok_or_else(need_talk)?;
-    if open.exit == 0 && data["words_saved"] == false {
-        return Err(Response::text(
-            5,
-            "The question was saved, but the hall could not save its words. Run the same hall ask command again.",
+    // The word lives only here. No file and no later command gives it to an agent.
+    let new_word = if agent && new {
+        let word = data["lead"].as_str().ok_or_else(need_talk)?;
+        show(&format!(
+            "Lead word: {word}. To go on later, add --lead and this word to the same command."
         ));
-    }
-    let resumed = open.exit != 0 || data["new"] != true;
-    let about = if resumed {
-        resume(home, door, &talk, ask, person)?
+        Some(word.to_owned())
     } else {
-        data["starts"].as_u64().ok_or_else(need_talk)?
+        None
     };
-    Ok((talk, about, resumed))
+    if open.exit == 0 && data["words_saved"] == false {
+        let how = if new_word.is_some() {
+            " with --lead and the lead word"
+        } else {
+            ""
+        };
+        let end = Response::text(
+            5,
+            format!(
+                "The question was saved, but the hall could not save its words. Run the same hall ask command again{how}."
+            ),
+        );
+        return Err(with_word(end, new_word.as_deref()));
+    }
+    let about = if new {
+        data["starts"].as_u64().ok_or_else(need_talk)?
+    } else {
+        resume(home, door, &talk, ask, person, None)?
+    };
+    Ok(Found {
+        talk,
+        about,
+        resumed: !new,
+        new_word,
+    })
+}
+
+/// The talk of an open that made no new one. The refusal of a replay names it only in its text.
+fn named_talk(open: &Response) -> Option<TalkId> {
+    let data = open.data.as_ref().and_then(|data| data["talk"].as_str());
+    let id = data.or_else(|| {
+        let text = open.text.strip_suffix('.').filter(|_| open.exit == 5)?;
+        Some(text.rsplit_once(" Talk: ")?.1)
+    });
+    id.and_then(TalkId::parse)
 }
 
 #[derive(Deserialize)]
@@ -150,15 +289,40 @@ fn need_talk() -> Response {
     )
 }
 
-fn resume(home: &Home, door: Source, talk: &TalkId, ask: &Ask, person: bool) -> Step<u64> {
+/// Compare the command with the open talk, before any agent starts. Give its number of starts.
+fn resume(
+    home: &Home,
+    door: Source,
+    talk: &TalkId,
+    ask: &Ask,
+    person: bool,
+    word: Option<&str>,
+) -> Step<u64> {
     let talk = talk.as_str();
     let call = Command::Run {
         talk: talk.to_owned(),
-        lead: None,
+        lead: word.map(str::to_owned),
     };
-    let reply = client::call_open(home, Request { door, call });
+    let request = Request { door, call };
+    // With a word no open came before, so this call can have to start the process.
+    let reply = if word.is_some() {
+        client::call(home, request, |_| Ok(()))
+    } else {
+        client::call_open(home, request)
+    };
     if reply.exit == 0 && reply.data.is_none() && waits_for_ruling(home, door, talk) {
         return Err(ruling(talk, person));
+    }
+    if word.is_some() {
+        if reply.exit == 3 {
+            return Err(Response::text(
+                3,
+                format!("{talk} ended. Run hall result {talk}. For a new talk, leave out --lead."),
+            ));
+        }
+        if reply.exit != 0 {
+            return Err(reply);
+        }
     }
     let saved: Inputs = reply
         .data
@@ -167,7 +331,15 @@ fn resume(home: &Home, door: Source, talk: &TalkId, ask: &Ask, person: bool) -> 
         .filter(|saved: &Inputs| Format::names().any(|name| name == saved.format))
         .ok_or_else(need_talk)?;
     if normal_form(&saved.question) != normal_form(&ask.question) {
-        return Err(need_talk());
+        return Err(match word {
+            Some(_) => Response::text(
+                2,
+                format!(
+                    "The lead word is for {talk}, and its question is another one. No agent started."
+                ),
+            ),
+            None => need_talk(),
+        });
     }
     let reason = if saved.format != ask.format {
         Some("another format")

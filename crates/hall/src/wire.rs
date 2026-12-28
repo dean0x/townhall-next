@@ -12,6 +12,8 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 pub const PROTOCOL: u32 = 3;
 pub const LINE_CAP: usize = 1024 * 1024;
 const WHY_CAP: usize = 16 * LINE_CAP;
+pub const BAD_WORD: &str =
+    "Invalid seat or lead word. Check the word and run the same command again.";
 pub const INCOMPATIBLE: &str = "Another version of hall still runs in the background. It ends one minute after its last work.\n\
      An open question is work too. Wait, then run the same command again.\n\
      Or run hall serve --stop in your own terminal. It saves each open question, and you can go on with it later.";

@@ -17,7 +17,7 @@ use tokio::sync::Semaphore;
 
 use crate::door::{self, Access, Needs};
 use crate::store::{self, Loaded, Store};
-use crate::wire::{Command, Limit, ReadItem, Response, Source};
+use crate::wire::{BAD_WORD, Command, Limit, ReadItem, Response, Source};
 use crate::writer::{
     self, Active, Answer, Answered, Ask, Call, NewTalk, Request, Snapshot, Writer,
 };
@@ -26,8 +26,6 @@ const READERS: usize = 8;
 const READER_WAIT: Duration = Duration::from_secs(3);
 const VERIFY_LINES: usize = 20;
 const VERIFY_ID_CHARS: usize = 160;
-const WORD: &str = "Invalid seat or lead word. Check the word and run the same command again.";
-
 #[derive(Debug)]
 pub enum Refused {
     Writer(writer::Error),
@@ -56,7 +54,7 @@ impl Refused {
                 }
                 response
             }
-            Self::Word => Response::text(2, WORD),
+            Self::Word => Response::text(2, BAD_WORD),
             Self::Code => Response::text(
                 2,
                 "Not saved. Invalid act code. Get a new card with your seat word.",

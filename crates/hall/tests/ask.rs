@@ -6,12 +6,13 @@ mod support;
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixDatagram;
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use rustix::process::{Pid, Signal, kill_process, test_kill_process};
 use serde_json::Value;
-use support::{Capture, Home, text};
+use support::{Capture, Home, Process, text};
 
 fn output(cmd: &mut Command) -> Output {
     Capture::start(cmd, Stdio::piped()).wait()
@@ -20,7 +21,11 @@ fn output(cmd: &mut Command) -> Output {
 const QUESTION: &str = "Which shelf can hold the meter?";
 
 fn terminal(home: &Home, args: &[&str]) -> (i32, String) {
-    let out = output(&mut ask::terminal(home, args));
+    ran(&mut ask::terminal(home, args))
+}
+
+fn ran(cmd: &mut Command) -> (i32, String) {
+    let out = output(cmd);
     (
         out.status
             .code()
@@ -148,24 +153,363 @@ fn a_question_that_waits_for_a_ruling_names_the_next_command() {
     assert_eq!(talk_count(&home), 1);
 }
 
+/// The same terminal, with the mark of an agent session.
+fn agent(home: &Home, args: &[&str]) -> (i32, String) {
+    ran(ask::terminal(home, args).env("AI_AGENT", ""))
+}
+
+const FIVE: [&str; 2] = ["--claude", "default=5"];
+
 #[test]
-fn each_agent_call_refuses_before_a_home_exists() {
+fn an_agent_with_no_program_flag_starts_nothing_and_reads_the_command() {
     let home = Home::new();
     ask::stand_ins(&home);
     let _server = home.stop_on_drop();
-    for flags in [
-        &[][..],
-        &["--claude", "default=5"][..],
-        &["--codex", "default=5", "--json"][..],
+    for (flags, cap) in [
+        (&[][..], 60),
+        (&["--no-codex"][..], 60),
+        (&["--lead", "t2222-lead-abcdefgh"][..], 60),
+        (&["--starts", "40", "--details"][..], 40),
     ] {
         let mut args = vec!["ask", QUESTION];
         args.extend(flags);
-        let out = output(ask::terminal(&home, &args).env("AI_AGENT", ""));
-        assert_eq!(out.status.code(), Some(2));
-        assert!(!text(&out.stdout).contains(QUESTION));
-        assert!(text(&out.stdout).contains("No talk opened."));
+        let (exit, shown) = agent(&home, &args);
+        assert_eq!(exit, 2, "{shown}");
+        assert_eq!(
+            shown,
+            format!(
+                "The hall sees no person at a terminal, so name the agents: add --claude default=5.\n\
+5 agents make about 30 starts, at most {cap}, on the account of the user. No talk opened.\n"
+            )
+        );
     }
     assert!(!home.path.exists());
+    assert_eq!(starts(&home), 0);
+    assert!(calls(&home).is_empty());
+}
+
+#[test]
+fn the_refusal_counts_the_starts_as_the_talk_of_these_inputs_does() {
+    // So many options leave fewer agents to ask for more of them.
+    let many: Vec<String> = (1..=10)
+        .flat_map(|n| ["--option".into(), format!("Shelf {n} in the hall.")])
+        .collect();
+    let many: Vec<&str> = many.iter().map(String::as_str).collect();
+    for inputs in [&["--format", "review"][..], &many[..]] {
+        let home = Home::new();
+        ask::stand_ins(&home);
+        let _server = home.stop_on_drop();
+        let mut args = vec!["ask", QUESTION];
+        args.extend(inputs);
+        let (exit, refusal) = agent(&home, &args);
+        assert_eq!(exit, 2, "{refusal}");
+        args.extend(FIVE);
+        args.extend(["--starts", "1"]);
+        let (exit, shown) = agent(&home, &args);
+        assert_eq!(exit, 1, "{shown}");
+        let about = shown
+            .split_once("About ")
+            .and_then(|(_, rest)| rest.split_once(" starts"))
+            .unwrap_or_else(|| panic!("{shown}"))
+            .0;
+        assert!(
+            refusal.contains(&format!(
+                "\n5 agents make about {about} starts, at most 60,"
+            )),
+            "{about} {refusal}"
+        );
+    }
+}
+
+/// The word of the line that only the open of an agent shows.
+fn lead_word(shown: &str) -> String {
+    shown
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("Lead word: ")?
+                .strip_suffix(". To go on later, add --lead and this word to the same command.")
+        })
+        .unwrap_or_else(|| panic!("{shown}"))
+        .to_owned()
+}
+
+/// Open a talk as an agent, and stop its runner at the first start.
+fn agent_talk(home: &Home) -> (String, String) {
+    let (exit, shown) = agent(home, &["ask", QUESTION, FIVE[0], FIVE[1], "--starts", "1"]);
+    assert_eq!(exit, 1, "{shown}");
+    let word = lead_word(&shown);
+    let (talk, secret) = word
+        .split_once("-lead-")
+        .unwrap_or_else(|| panic!("{word}"));
+    assert_eq!(secret.len(), 8);
+    assert!(
+        shown.starts_with(&format!(
+            "Checking claude.\n\
+Lead word: {word}. To go on later, add --lead and this word to the same command.\n\
+Talk {talk}, decision: the agents choose one option. For other formats, run hall format.\n\
+5 agents (claude default). About 30 starts, at most 1. Ctrl-C stops them.\n"
+        )),
+        "{shown}"
+    );
+    assert_eq!(shown.matches(&word).count(), 1, "{shown}");
+    (talk.to_owned(), word)
+}
+
+fn needs_word(talk: &str) -> String {
+    format!(
+        "This question is open as {talk}. Give --lead, or type the command in your own terminal."
+    )
+}
+
+#[test]
+fn an_agent_goes_on_only_with_the_word_and_a_terminal_shows_none() {
+    let home = Home::new();
+    ask::stand_ins(&home);
+    let _server = home.stop_on_drop();
+    let (talk, word) = agent_talk(&home);
+    let again = ["ask", QUESTION, FIVE[0], FIVE[1]];
+    let (exit, shown) = agent(&home, &again);
+    assert_eq!(exit, 5, "{shown}");
+    assert_eq!(shown, format!("Checking claude.\n{}\n", needs_word(&talk)));
+    // The process ended. The word alone starts it again.
+    assert_eq!(terminal(&home, &["serve", "--stop"]).0, 0);
+    assert_eq!(starts(&home), 1);
+    let (exit, shown) = terminal(&home, &["ask", QUESTION, "--lead", &word]);
+    assert_eq!(exit, 2, "{shown}");
+    assert_eq!(shown, "Use a terminal and leave out --lead.\n");
+    assert_eq!(starts(&home), 1);
+    let (exit, shown) = agent(&home, &["ask", QUESTION, FIVE[0], FIVE[1], "--lead", &word]);
+    assert_eq!(exit, 0, "{shown}");
+    assert!(
+        shown.starts_with(&format!(
+            "Checking claude.\n\
+This question is open as {talk} (decision, 5 seats). The hall goes on with it.\n\
+5 agents (claude default). At most 60 starts, 1 used. Ctrl-C stops them.\n"
+        )),
+        "{shown}"
+    );
+    assert!(shown.contains(&format!("hall result {talk}")), "{shown}");
+    assert!(!shown.contains("-lead-"), "{shown}");
+    assert!(starts(&home) > 5);
+    assert_eq!(talk_count(&home), 1);
+}
+
+#[test]
+fn a_word_that_does_not_fit_starts_and_opens_nothing() {
+    let home = Home::new();
+    ask::stand_ins(&home);
+    let _server = home.stop_on_drop();
+    let (talk, word) = agent_talk(&home);
+    let invalid =
+        "Invalid seat or lead word. Check the word and run the same command again.".to_owned();
+    let other_question =
+        format!("The lead word is for {talk}, and its question is another one. No agent started.");
+    let mismatch = |difference: &str| {
+        format!(
+            "This question is open as {talk} (decision, 5 seats). {difference}\n\
+No agent started. Use the same format, seats and options as before."
+        )
+    };
+    let wrong = format!("{talk}-lead-22222222");
+    assert_ne!(wrong, word);
+    let none = "t2222-lead-abcdefgh";
+    assert!(!word.starts_with("t2222-"));
+    let seat = format!("{talk}-s1-abcdefgh");
+    let changed = "Which shelf can hold the clock?";
+    let refused = |question: &str, flags: &[&str], word: &str, exit: i32, text: &str| {
+        let mut args = vec!["ask", question, "--lead", word];
+        args.extend(flags);
+        if !flags.contains(&"--claude") {
+            args.extend(FIVE);
+        }
+        let before = (talk_count(&home), starts(&home));
+        let (got, shown) = agent(&home, &args);
+        assert_eq!(got, exit, "{flags:?} {shown}");
+        assert_eq!(shown, format!("Checking claude.\n{text}\n"), "{flags:?}");
+        assert_eq!((talk_count(&home), starts(&home)), before, "{flags:?}");
+    };
+    refused(QUESTION, &[], &wrong, 2, &invalid);
+    refused(QUESTION, &[], none, 2, &invalid);
+    refused(QUESTION, &[], "not-a-word", 2, &invalid);
+    refused(QUESTION, &[], &seat, 2, &invalid);
+    refused(changed, &[], &word, 2, &other_question);
+    refused(
+        QUESTION,
+        &["--format", "review"],
+        &word,
+        2,
+        &mismatch("Your command asks for review, 5 seats."),
+    );
+    refused(
+        QUESTION,
+        &["--claude", "default=3"],
+        &word,
+        2,
+        &mismatch("Your command asks for decision, 3 seats."),
+    );
+    refused(
+        QUESTION,
+        &["--option", "A shelf at the door."],
+        &word,
+        2,
+        &mismatch("Your command has other options."),
+    );
+    let (exit, shown) = agent(&home, &["ask", QUESTION, FIVE[0], FIVE[1], "--lead", &word]);
+    assert_eq!(exit, 0, "{shown}");
+    let ended = format!("{talk} ended. Run hall result {talk}. For a new talk, leave out --lead.");
+    refused(QUESTION, &[], &word, 3, &ended);
+    refused(changed, &[], &word, 3, &ended);
+}
+
+#[test]
+fn an_agent_reads_no_word_of_the_talk_of_a_terminal() {
+    let home = Home::new();
+    ask::stand_ins(&home);
+    let _server = home.stop_on_drop();
+    let first = json(&home, &["ask", QUESTION, "--starts", "1", "--json"]);
+    let talk = first["data"]["talk"].as_str().unwrap();
+    let text = needs_word(talk);
+    for flags in [
+        &FIVE[..],
+        &["--codex", "default=5"][..],
+        &["--claude", "default=3", "--format", "review"][..],
+    ] {
+        let mut args = vec!["ask", QUESTION];
+        args.extend(flags);
+        let (exit, shown) = agent(&home, &args);
+        assert_eq!(exit, 5, "{shown}");
+        assert!(shown.ends_with(&format!("\n{text}\n")), "{shown}");
+        assert!(!shown.contains("-lead-"), "{shown}");
+        args.push("--json");
+        let (exit, shown) = agent(&home, &args);
+        assert_eq!(exit, 5, "{shown}");
+        assert!(shown.contains(&text), "{shown}");
+        assert!(!shown.contains("lead-"), "{shown}");
+        assert!(!shown.contains("\"lead\""), "{shown}");
+    }
+    assert_eq!(starts(&home), 1);
+    assert_eq!(talk_count(&home), 1);
+}
+
+/// Run this command against a process that holds at one stage of its first save.
+fn held(home: &Home, mut cmd: Command, stage: &str, at_stage: impl FnOnce()) -> (i32, String) {
+    let path = home.dir().join("events");
+    let events = UnixDatagram::bind(&path).unwrap_or_else(|error| panic!("{error}"));
+    events
+        .set_read_timeout(Some(Duration::from_secs(8)))
+        .unwrap_or_else(|error| panic!("{error}"));
+    let _process = Process(
+        home.command(&["serve", "--detached"])
+            .env("HALL_TEST_EVENTS", &path)
+            .env("HALL_TEST_HOLD", stage)
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap_or_else(|error| panic!("{error}")),
+    );
+    assert!(home.wait_for_answer());
+    let run = Capture::start(&mut cmd, Stdio::piped());
+    let mut bytes = [0; 64];
+    let writer = (0..50).find_map(|_| {
+        let (n, from) = events
+            .recv_from(&mut bytes)
+            .unwrap_or_else(|error| panic!("{error}"));
+        let path = from.as_pathname().map(std::path::Path::to_path_buf);
+        path.filter(|_| &bytes[..n] == stage.as_bytes())
+    });
+    let writer = writer.unwrap_or_else(|| panic!("The process did not hold at {stage}."));
+    at_stage();
+    events
+        .send_to(b"c", writer)
+        .unwrap_or_else(|error| panic!("{error}"));
+    let out = run.wait();
+    // The next command starts a process with no hold.
+    assert_eq!(terminal(home, &["serve", "--stop"]).0, 0);
+    (
+        out.status.code().unwrap_or(-1),
+        text(&out.stdout).replace('\r', ""),
+    )
+}
+
+/// The command is gone before the answer comes.
+fn lose_answer(home: &Home) {
+    let pid =
+        fs::read_to_string(home.dir().join("ask.pid")).unwrap_or_else(|error| panic!("{error}"));
+    let pid = pid
+        .trim()
+        .parse()
+        .ok()
+        .and_then(Pid::from_raw)
+        .unwrap_or_else(|| panic!("No process id: {pid}"));
+    kill_process(pid, Signal::KILL).unwrap_or_else(|error| panic!("{error}"));
+}
+
+/// A folder in the place of the words file, so the process can not save the file.
+fn block_words(home: &Home) {
+    let db = rusqlite::Connection::open(home.path.join("hall.db"))
+        .unwrap_or_else(|error| panic!("{error}"));
+    let talk: String = db
+        .query_row("SELECT id FROM talk", [], |row| row.get(0))
+        .unwrap_or_else(|error| panic!("{error}"));
+    fs::create_dir(home.path.join(format!("{talk}.words")))
+        .unwrap_or_else(|error| panic!("{error}"));
+}
+
+const NOT_SAVED: &str = "The question was saved, but the hall could not save its words. Run the same hall ask command again";
+
+#[test]
+fn a_replay_gives_an_agent_no_word() {
+    for (opener, lost) in [("terminal", true), ("terminal", false), ("agent", true)] {
+        let home = Home::new();
+        ask::stand_ins(&home);
+        let _server = home.stop_on_drop();
+        let args = ["ask", QUESTION, FIVE[0], FIVE[1]];
+        let mut first = ask::terminal(&home, &args);
+        if opener == "agent" {
+            first.env("AI_AGENT", "");
+        }
+        if lost {
+            let (exit, shown) = held(&home, first, "before_answer", || lose_answer(&home));
+            assert_ne!(exit, 0, "{shown}");
+        } else {
+            let (exit, shown) = held(&home, first, "after_commit", || block_words(&home));
+            assert_eq!(exit, 5, "{shown}");
+            assert!(shown.ends_with(&format!("\n{NOT_SAVED}.\n")), "{shown}");
+        }
+        assert_eq!(talk_count(&home), 1, "{opener} {lost}");
+        let (exit, shown) = agent(&home, &args);
+        assert_eq!(exit, 5, "{opener} {lost} {shown}");
+        assert!(
+            shown.starts_with("Checking claude.\nThis question is open as t"),
+            "{shown}"
+        );
+        assert!(
+            shown.ends_with(". Give --lead, or type the command in your own terminal.\n"),
+            "{shown}"
+        );
+        assert!(!shown.contains("-lead-"), "{shown}");
+        assert_eq!(starts(&home), 0);
+        assert_eq!(talk_count(&home), 1);
+    }
+}
+
+#[test]
+fn an_agent_that_opened_a_talk_reads_its_word_also_if_the_words_file_failed() {
+    let home = Home::new();
+    ask::stand_ins(&home);
+    let _server = home.stop_on_drop();
+    let mut first = ask::terminal(&home, &["ask", QUESTION, FIVE[0], FIVE[1], "--json"]);
+    first.env("AI_AGENT", "");
+    let (exit, shown) = held(&home, first, "after_commit", || block_words(&home));
+    assert_eq!(exit, 5, "{shown}");
+    let reply: Value = serde_json::from_str(&shown).unwrap_or_else(|_| panic!("{shown}"));
+    assert_eq!(
+        reply["text"],
+        format!("{NOT_SAVED} with --lead and the lead word.")
+    );
+    let word = reply["data"]["lead"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{shown}"));
+    assert!(word.contains("-lead-"), "{shown}");
     assert_eq!(starts(&home), 0);
 }
 

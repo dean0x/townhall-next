@@ -623,7 +623,7 @@ fn prepare<'a>(
         work,
         count,
         used,
-        cap: options.starts.map_or(12 * all as u64, u64::from),
+        cap: cap(options.starts, all),
         all,
         width: options.width.unwrap_or(width).into(),
         retries: options.retries,
@@ -640,6 +640,11 @@ fn prepare<'a>(
         stopped: None,
         show,
     })
+}
+
+/// The most starts of one talk, for all its runners.
+fn cap(starts: Option<u16>, seats: usize) -> u64 {
+    starts.map_or(12 * seats as u64, u64::from)
 }
 
 fn find(program: Program) -> Step<Tool> {

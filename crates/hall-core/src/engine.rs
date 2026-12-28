@@ -1003,6 +1003,24 @@ fn extent(format: &Format, numbers: &Numbers) -> Option<Extent> {
     Some(extent)
 }
 
+/// The starts of a talk with these options, before it exists. Groups and a ruling add none.
+pub fn planned_starts(format: &Format, seats: u16, options: &[String]) -> Option<u32> {
+    let numbers = Numbers {
+        seats,
+        // The width changes only the time.
+        width: 1,
+        options: options.len(),
+        distinct: options
+            .iter()
+            .map(|text| normal_form(text))
+            .collect::<BTreeSet<_>>()
+            .len(),
+        ruling: false,
+        groups: 1,
+    };
+    Some(extent(format, &numbers)?.starts)
+}
+
 impl Talk {
     pub fn extent(&self) -> Option<Extent> {
         let roster = self.roster()?;

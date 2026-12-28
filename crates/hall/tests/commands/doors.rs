@@ -92,7 +92,7 @@ fn each_command_uses_the_expected_door() {
         (vec!["why", talk], 0),
         (vec!["serve"], 0),
         (vec!["verify", talk], 0),
-        // An agent can not use it, so no program starts.
+        // With no program flag an agent starts nothing.
         (vec!["ask", "Which lamp is on?"], 2),
     ];
     let control = controls(talk, &ruling);

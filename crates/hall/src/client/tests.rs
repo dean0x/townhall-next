@@ -591,6 +591,54 @@ fn an_open_keeps_its_request_file_when_the_words_file_is_missing() {
 }
 
 #[test]
+fn an_agent_command_sends_the_request_id_that_a_terminal_command_kept() {
+    let (_dir, home) = home();
+    let path = home.dir().to_path_buf();
+    checked(runtime()).block_on(async {
+        let listener = checked(UnixListener::bind(path.join("hall.sock")));
+        let mut ids = Vec::new();
+        // The first answer says that the words file was not saved.
+        for (door, saved) in [(Source::Terminal, false), (Source::Agent, true)] {
+            let home = checked(Home::new(&path, geteuid().as_raw()));
+            let call = Command::Open {
+                id: String::new(),
+                format: "decision".into(),
+                question: "Which room?".into(),
+                options: Vec::new(),
+                seats: 3,
+                width: None,
+                groups: None,
+                ruling: false,
+                stay: false,
+                again: false,
+                families: Vec::new(),
+            };
+            let worker = tokio::task::spawn_blocking(move || {
+                super::call(&home, Request { door, call }, |_| Ok(()))
+            });
+            let id = checked(
+                timeout(Duration::from_secs(4), async {
+                    let (peer, _) = checked(listener.accept().await);
+                    let (mut peer, sent) = read_call(peer).await;
+                    let decoded: Request = checked(serde_json::from_slice(&sent));
+                    let Command::Open { id, .. } = decoded.call else {
+                        panic!("No open call");
+                    };
+                    let mut response = Response::text(0, "Opened tabcd.");
+                    response.data = Some(serde_json::json!({"words_saved": saved}));
+                    checked(wire::write(peer.get_mut(), &response).await);
+                    checked(worker.await);
+                    id
+                })
+                .await,
+            );
+            ids.push(id);
+        }
+        assert_eq!(ids[0], ids[1]);
+    });
+}
+
+#[test]
 fn a_lost_silent_act_goes_out_again_only_with_its_place() {
     let place = wire::At {
         run: 0,

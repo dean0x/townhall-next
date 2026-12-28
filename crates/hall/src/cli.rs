@@ -795,9 +795,6 @@ fn ask_options(
     input: &mut impl Read,
     terminal: bool,
 ) -> Result<run::ask::Ask, String> {
-    if args.has("--lead") {
-        return Err("Use a terminal and leave out --lead.".into());
-    }
     let raw = args.position(0, "question")?;
     let question = if raw == "-" {
         if terminal {
@@ -821,7 +818,8 @@ fn ask_options(
         .and_then(|name| Format::builtin(name).ok())
         .ok_or("Choose a format from hall format.")?;
     let mut models = models(args)?;
-    let choose = models.is_empty() && !args.has("--no-codex");
+    let named = !models.is_empty();
+    let choose = !named && !args.has("--no-codex");
     if models.is_empty() {
         models.push((Program::Claude, "default".into(), 5));
     }
@@ -840,7 +838,9 @@ fn ask_options(
         options: args.values("--option").map(str::to_owned).collect(),
         seats,
         models,
+        named,
         choose,
+        lead: args.string("--lead"),
         dir: args.string("--dir"),
         starts: starts(args)?,
         details: args.has("--details"),
