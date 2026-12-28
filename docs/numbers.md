@@ -13,20 +13,21 @@ Each time starts at one common signal and ends at the complete answer. A saved a
 
 | Measurement | Run 1 | Run 2 | Run 3 | Goal |
 |---|---|---|---|---|
-| CPU of other programs before the run | 132% | 127% | 252% | below 300% |
-| CPU of other programs during the run: average, highest | 163%, 262% | 207%, 355% | 331%, 600% | |
+| CPU of other programs during the run: average, highest | 178%, 308% | 169%, 325% | 226%, 461% | average below 300% |
 | 1,000 open connections write one act each: answers below 100 ms | 1,000 | 1,000 | 1,000 | 990 |
-| The same: middle, 99 of 100, slowest | 52, 55, 55 ms | 58, 62, 62 ms | 51, 54, 54 ms | |
-| 1,000 cards with `next`: slowest | 14 ms | 13 ms | 16 ms | |
-| 1,000 writes and 1,000 cards together: slowest write | 100 ms | 88 ms | 78 ms | |
-| 1,000 `hall say` programs: last exit after the signal | 0.22 s | 0.20 s | 0.23 s | 10 s |
-| 1,000 waits, 50 writers close the step: slowest write | 23 ms | 21 ms | 18 ms | 100 ms |
-| The same: last card after the last write | 67 ms | 64 ms | 64 ms | 1 s |
-| 25 talks with 1,000 waits stop together: last wait answer | 53 ms | 50 ms | 51 ms | 1 s |
-| The same: slowest write in another talk | 40 ms | 37 ms | 38 ms | 100 ms |
-| Engine alone, 50 seats: average for one act | 0.009 ms | 0.010 ms | 0.008 ms | 0.05 ms |
+| The same: middle, 99 of 100, slowest | 64, 67, 67 ms | 60, 63, 63 ms | 88, 91, 91 ms | |
+| 1,000 cards with `next`: slowest | 15 ms | 14 ms | 13 ms | |
+| 1,000 writes and 1,000 cards together: slowest write | 81 ms | 91 ms | 77 ms | |
+| 1,000 `hall say` programs: last exit after the signal | 0.23 s | 0.20 s | 0.21 s | 10 s |
+| 1,000 waits, 50 writers close the step: slowest write | 32 ms | 31 ms | 20 ms | 100 ms |
+| The same: last card after the last write | 56 ms | 61 ms | 62 ms | 1 s |
+| 25 talks with 1,000 waits stop together: last wait answer | 66 ms | 54 ms | 52 ms | 1 s |
+| The same: slowest write in another talk | 57 ms | 40 ms | 39 ms | 100 ms |
+| Engine alone, 50 seats: average for one act | 0.008 ms | 0.008 ms | 0.008 ms | 0.05 ms |
 
-All three runs met each goal, and no act was lost, doubled or refused. The row with writes and cards together has no goal. In run 1, 950 of its 1,000 writes were below 100 ms, and the slowest was 100.5 ms.
+All three runs met each goal, and no act was lost, doubled or refused. The row with writes and cards together has no goal.
+
+In an earlier try on the same day, one of the 1,000 `hall say` programs ended with an error, and the other programs used 302% CPU on average. Probably the queue of the process had no place for it: a Mac keeps 128 clients there. A client now tries again for up to 2 seconds. The three runs above have this change.
 
 In the test with the programs, all 1,000 are started before the signal. The signal gives each one its text.
 
@@ -34,6 +35,37 @@ Run it again:
 
 ```
 cargo test --release --locked -p hall --test load one_thousand_clients_report_load_times -- --ignored --exact --nocapture
+```
+
+## One talk with 500 seats
+On the same computer and day, with the release build. A small program stands in for each agent. It works 0.2 seconds and writes as many texts as the step permits.
+
+| Measurement | Run 1 | Run 2 | Run 3 | Goal |
+|---|---|---|---|---|
+| CPU of other programs during the run: average, highest | 212%, 509% | 203%, 511% | 191%, 601% | average below 300% |
+| Engine alone, decision: average for one act | 0.13 ms | 0.13 ms | 0.13 ms | 0.5 ms |
+| The same: slowest act | 66 ms | 68 ms | 66 ms | 250 ms |
+| Engine alone, forecast: slowest act | 67 ms | 69 ms | 64 ms | 250 ms |
+| 500 connections write into one talk: slowest write | 57 ms | 63 ms | 60 ms | 250 ms |
+| The same: slowest write in another talk | 54 ms | 59 ms | 38 ms | 300 ms |
+| All 500 write the same fact: last card after the last write | 70 ms | 68 ms | 75 ms | 1 s |
+| `hall run`, whole decision, width 50 | 28.1 s | 28.6 s | 29.3 s | **9.9 s, missed** |
+| The same: time that the hall adds to each round | 652 ms | 667 ms | 686 ms | **100 ms, missed** |
+| The same: time that the hall adds to each start | 14 ms | 14 ms | 15 ms | 100 ms |
+| `hall run`, whole decision, width 16 | 30.1 s | 30.9 s | 34.2 s | **29.7 s, missed** |
+| The same: time that the hall adds to each round | 104 ms | 112 ms | 146 ms | **100 ms, missed** |
+| Memory of the process and the runner together | 28 MB | 28 MB | 28 MB | 500 MB |
+| Most open files of the runner | 187 | 201 | 178 | 400 |
+| Check of the saved talk with `hall verify` | 46 ms | 46 ms | 44 ms | 2 s |
+
+Each decision had 1,520 to 1,522 starts and came to its answer. In a fourth talk of each run, the runner was killed one time and the process two times. No act was lost, doubled or refused.
+
+**The missed goals:** a width of 50 is hardly faster than 16 here. At most 19 of 50 places had an agent at the same time. The probable cause is that the runner starts its agents one after the other, and the first ones end before the last ones start. An agent that works longer than 0.2 seconds fills more places. The time of a run at width 50 can not be used to forecast the time at width 16: the difference was 61% to 64%, and the goal was 20%.
+
+Run it again:
+
+```
+cargo test --release --locked -p hall --test load five_hundred_seats_ -- --ignored --nocapture --test-threads=1
 ```
 
 ## Kills and repeats
