@@ -369,12 +369,12 @@ fn only_the_right_door_or_the_lead_of_this_talk_can_control_it() {
 #[cfg(debug_assertions)]
 mod waits {
     use super::*;
-    use rustix::process::{Resource, getrlimit, setrlimit};
+    use rustix::process::{Resource, getrlimit, setrlimit, test_kill_process};
     use std::cell::RefCell;
     use std::io::{ErrorKind, Read};
     use std::os::unix::net::UnixDatagram;
     use std::path::PathBuf;
-    use support::Process;
+    use support::{Process, wait_until};
 
     struct Probe {
         sink: UnixDatagram,
@@ -1553,12 +1553,19 @@ mod waits {
                 answer
             }
 
+            /// Stop the process and wait until it is gone. A client can have started it, and until
+            /// its end it holds the lock, so a new process would end at once.
             fn quit(&mut self) {
+                let server = self
+                    .home
+                    .server_pid()
+                    .unwrap_or_else(|| panic!("no process"));
                 let mut peer = Peer::raw(&self.home);
                 assert_eq!(peer.receive()["protocol"], PROTOCOL);
                 peer.send(json!({"protocol":PROTOCOL,"stop":{"door":"terminal"}}));
                 assert_eq!(peer.receive()["exit"], 0);
                 assert!(self.process.wait().success());
+                assert!(wait_until(|| test_kill_process(server).is_err()));
             }
 
             fn start(&mut self, hold: &str) -> Probe {
