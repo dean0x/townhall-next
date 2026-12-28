@@ -1135,6 +1135,7 @@ If too few other seats answered, hall silent ends the talk."
                 None => self.line(i, "Codex reported an error."),
             }
         }
+        self.check_tool(i, &report);
         if running.act != act {
             return Ok(());
         }
@@ -1162,20 +1163,23 @@ If too few other seats answered, hall silent ends the talk."
                 }
                 self.refuse(i, AnswerError::TooBig.to_string());
             }
-            Err(Failure::Event(kind)) => {
-                self.seats[i].barred = true;
-                // The limit of lines does not hold here: a person must see each of these seats.
-                self.seat_line(
-                    i,
-                    &format!(
-                        "The hall ended this agent, because it reported{}. The hall does not permit that. This seat gets no more start in this run.",
-                        label(kind)
-                    ),
-                );
-            }
             Err(_) => (),
         }
         Ok(())
+    }
+
+    /// Show every such seat, even after the step ends or the runner gets a stop.
+    fn check_tool(&mut self, i: usize, report: &Report) {
+        if let Err(Failure::Event(kind)) = &report.result {
+            self.seats[i].barred = true;
+            self.seat_line(
+                i,
+                &format!(
+                    "The hall ended this agent, because it reported{}. The hall does not permit that. This seat gets no more start in this run.",
+                    label(kind)
+                ),
+            );
+        }
     }
 
     fn say(&mut self, i: usize, code: &str, answer: &str, report: &Report, old: bool) -> Step<()> {
@@ -1334,6 +1338,7 @@ If too few other seats answered, hall silent ends the talk."
             let time = end.saturating_duration_since(Instant::now());
             match self.receive.recv_timeout(time) {
                 Ok(Event::Ended(i, report)) => {
+                    self.check_tool(i, &report);
                     self.totals[self.seats[i].model].add(&report);
                     self.seats[i].running = None;
                     left -= 1;

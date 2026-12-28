@@ -2038,6 +2038,21 @@ fn a_tool_that_the_hall_does_not_permit_has_a_line_for_each_seat_on_the_short_sc
 }
 
 #[test]
+fn a_stop_keeps_the_line_about_a_tool_that_the_hall_does_not_permit() {
+    let play = Play::new(3);
+    // The version check of s2 holds the runner while the report of s1 waits in the queue.
+    fs::write(play.stub("slow"), "2\n").unwrap();
+    play.mode("s1", "raw\n{\"type\":\"web_search\"}");
+    let runner = Runner::new(&mut play.short(&["--codex", "default=3"]), &play.dir);
+    assert!(wait_until(|| play.stub("version-3/ready").exists()));
+    assert!(wait_until(|| play.stub("s1-1").exists()));
+    assert!(is_gone(play.pid(1, "pid")));
+    let shown = runner.stop();
+    let line = "s1 codex default: The hall ended this agent, because it reported 'web_search'.";
+    assert_eq!(shown.matches(line).count(), 1, "{shown}");
+}
+
+#[test]
 fn a_fault_of_a_program_has_lines_for_only_five_seats_on_the_short_screen() {
     let play = Play::new(7);
     play.mode("all", "fail\nNo login for this program.");

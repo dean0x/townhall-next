@@ -55,7 +55,7 @@ Add `--groups 2` or `--groups 3` to `hall open` for a decision, a forecast or a 
    ```
    hall run t4kc --claude opus=2 --claude sonnet=2 --claude haiku=2 --codex default=1 --dir ./notes
    ```
-   First you see the largest number of starts, the vendors that get the text, and the folder. Then you see one line for each step, with the seats that it waits for. A step that takes more than 30 seconds can get more lines. A try with no answer gets a line too, but only for 5 seats in each step. With `--details`, each seat gets its lines. Add `--details` for a line for each saved, refused or late answer. At the end you see the number of starts, the tokens and the price that the programs reported, and then the short result.
+   First you see the largest number of starts, the vendors that get the text, and the folder. Then you see one line for each step, with the seats that it waits for. A step that takes more than 30 seconds can get more lines. Only the first 5 seats with a fault in each step get lines. If an agent reports a tool that the hall does not permit, you always see a line for that seat. Add `--details` for all faults and a line for each saved, refused or late answer. At the end you see the number of starts, the tokens and the price that the programs reported, and then the short result.
 3. **Watch it.** In the second window, type `hall watch t4kc --follow`. You see the steps, but no votes. Ctrl-C ends only this view.
 4. **Change its direction, if you want.** Type this in the second window:
    ```

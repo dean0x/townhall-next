@@ -32,7 +32,7 @@ hall run t4kc --claude opus=2 --codex default=1 --dir ./notes
 
 - The seats take the models in their order: first each `--claude`, then each `--codex`. The word `default` means the model that Codex selects itself.
 - Before the first start you see the seats, the largest number of starts, the vendors that get the text, and the folder.
-- Then you see one line for each step, with the seats that it waits for, and at the end the total and the short result. Add `--details` for a line for each saved, refused or late answer. A try with no answer gets a line too, but only for 5 seats in each step. With `--details`, each seat gets its lines.
+- Then you see one line for each step, with the seats that it waits for, and at the end the total and the short result. Add `--details` for a line for each saved, refused or late answer. Without `--details`, only the first 5 seats with a fault in each step get lines. If an agent reports a tool that the hall does not permit, you always see a line for that seat.
 - Without `--dir`, the agents get no folder. With it, they can read the files of that folder.
 - Use a terminal or the lead word. Press Ctrl-C to end the agents. The same command goes on later.
 - If you close the window, the runner and its agents end, also with `nohup`. To go on without a window, start the runner inside `tmux` or a similar program.
