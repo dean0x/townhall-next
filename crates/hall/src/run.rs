@@ -27,7 +27,7 @@ use crate::host::{self, Error, Home};
 use crate::seat::{self, Failure, Form, Halt, Launch, Program, Report, Tool};
 use crate::wire::{At, Command, Limit, Request, Response, Source};
 use check::Unchecked;
-use files::{Count, Words, Work, full_seat, save_full_seat, seat_lock, words};
+use files::{Count, Words, Work, seat_lock, words};
 
 const ROUND: Duration = Duration::from_secs(1);
 // Far above the 74 hours of a talk. Most rounds take a second.
@@ -798,7 +798,7 @@ impl Runner<'_> {
                     // The first round finds a talk that ended.
                     0 | 3 | 6 => (),
                     2 => return Err(words_damaged(&self.talk)),
-                    5 if reply.limit() == Some(Limit::Seat) => self.save_full(i)?,
+                    5 if reply.limit() == Some(Limit::Seat) => self.bar_full(i),
                     _ => return Err(reply),
                 }
             }
@@ -1010,10 +1010,6 @@ If too few other seats answered, hall silent ends the talk."
             let Some(lock) = self.lock(i, Some(text))? else {
                 continue;
             };
-            if full_seat(self.home, &self.talk, &self.seats[i].name).map_err(offline)? {
-                self.bar_full(i);
-                continue;
-            }
             if alone {
                 match self.check_seat(i, &mut hang)? {
                     Checked::Passed => (),
@@ -1100,7 +1096,7 @@ If too few other seats answered, hall silent ends the talk."
         for ((i, lock), reply) in group.into_iter().zip(replies) {
             let reply = reply?;
             if reply.limit() == Some(Limit::Seat) {
-                self.save_full(i)?;
+                self.bar_full(i);
                 continue;
             }
             tasks.extend(self.task(reply)?.map(|task| (i, lock, task)));
@@ -1372,17 +1368,11 @@ If too few other seats answered, hall silent ends the talk."
             }
             2 | 4 => self.detail(i, OUTDATED),
             _ => match reply.limit() {
-                Some(Limit::Seat) => self.save_full(i)?,
+                Some(Limit::Seat) => self.bar_full(i),
                 Some(Limit::Talk) => return Err(reply),
                 None => return Err(Response::text(5, LOST)),
             },
         }
-        Ok(())
-    }
-
-    fn save_full(&mut self, i: usize) -> Step<()> {
-        save_full_seat(self.home, &self.talk, &self.seats[i].name).map_err(offline)?;
-        self.bar_full(i);
         Ok(())
     }
 

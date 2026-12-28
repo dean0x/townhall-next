@@ -1295,16 +1295,37 @@ fn a_full_card_refuses_only_one_seat_and_a_new_run_starts_no_agent_for_it() {
     let shown = runner.stop();
     assert_eq!(shown.matches(FULL_SEAT_LINE).count(), 1, "{shown}");
 
-    // This restart is still in step 1. In step 2 the seat has room for a smaller answer.
+    // On restart in step 1 the hall refuses the card again. The runner bars it for this run.
     play.mode("all", "auto");
     let out = play.run(&["--claude", "opus=3"]);
     let shown = exit(&out, 0);
+    assert_eq!(shown.matches(FULL_SEAT_LINE).count(), 1, "{shown}");
     assert!(!shown.contains("Not known if saved"), "{shown}");
     assert!(play.starts() > 2);
     assert_eq!(play.saved_starts(), play.starts() as u64);
     for n in 1..=play.starts() {
         assert_ne!(play.started(n, "seat").trim(), "s1");
     }
+}
+
+#[test]
+fn a_new_run_starts_a_seat_that_has_room_for_a_ballot_but_not_three_facts() {
+    let play = Play::new(3);
+    fill_with_cards(&play, 197);
+    let first = play.run(&["--claude", "opus=3", "--starts", "4"]);
+    assert!(exit(&first, 1).contains("reached its cap of starts (4)"));
+    assert!(why(&play).contains("silent: s1 gives no answer in step 1"));
+
+    let next = play.run(&["--claude", "opus=3"]);
+    let shown = exit(&next, 0);
+    assert!(shown.contains("s1 claude opus: Saved as e"), "{shown}");
+    let start = (5..=play.starts())
+        .find(|&n| play.started(n, "seat").trim() == "s1")
+        .expect("The seat must start for its ballot.");
+    assert!(
+        play.started(start, "card")
+            .contains("score A=NUMBER B=NUMBER")
+    );
 }
 
 #[test]
@@ -1344,6 +1365,9 @@ fn a_full_answer_refuses_only_one_seat_and_the_other_agents_save_their_work() {
     assert!(late["data"]["entry"].is_number(), "{late}");
     fs::write(play.stub("first"), "").unwrap();
     runner.says(FULL_SEAT_LINE);
+    let card = call(&play, json!({"op":"next", "word":play.words[0]}));
+    assert_eq!(card["exit"], 5, "{card}");
+    assert_eq!(card["data"]["limit"], "seat", "{card}");
     play.go();
     let (code, shown) = runner.end();
     assert_eq!(code, Some(0), "{shown}");

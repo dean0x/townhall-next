@@ -134,19 +134,6 @@ pub fn seat_lock(home: &Home, talk: &str, seat: &str) -> Result<Option<File>, Er
     }
 }
 
-/// The hall refused this seat. Another run must not pay for it again.
-pub fn full_seat(home: &Home, talk: &str, seat: &str) -> Result<bool, Error> {
-    Ok(home.read(&format!("{talk}-{seat}.full"), 1)?.is_some())
-}
-
-pub fn save_full_seat(home: &Home, talk: &str, seat: &str) -> Result<(), Error> {
-    let name = format!("{talk}-{seat}.full");
-    home.file(&name)?
-        .sync_all()
-        .map_err(io(&home.dir().join(name)))?;
-    home.sync()
-}
-
 /// The folder in which the agents work.
 pub struct Work {
     pub path: PathBuf,
