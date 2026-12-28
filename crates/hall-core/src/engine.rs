@@ -394,6 +394,18 @@ impl Talk {
         })
     }
 
+    /// Whether this seat owes an answer now. A wait asks it after each change.
+    pub fn is_due(&self, track: TrackId, seat: SeatId) -> Option<bool> {
+        let lap = self.lap(track)?;
+        let plan = self.start(lap)?;
+        let is_active = lap.close.is_none() && self.result(track).is_none();
+        Some(
+            is_active
+                && plan.eligible.contains(&seat)
+                && !lap.latest.contains_key(&(seat, SLOT.into())),
+        )
+    }
+
     pub fn due(&self, track: TrackId) -> Option<Due> {
         let lap = self.lap(track)?;
         let plan = self.start(lap)?;
@@ -467,6 +479,10 @@ impl Talk {
     }
 
     pub fn close_for(&self, place: Place) -> Option<&Close> {
+        if let Some(lap) = self.round(place) {
+            return self.closed(lap);
+        }
+        // A restart takes a round out of the state, so only its rows are left.
         self.entries().rev().find_map(|entry| {
             if entry.row.place == place
                 && let Payload::Close(close) = &entry.row.data.value
@@ -479,10 +495,13 @@ impl Talk {
     }
 
     pub fn in_force(&self, place: Place) -> bool {
-        self.tracks
-            .get(&place.track)
-            .and_then(|t| t.laps.get(&(place.step, place.lap)))
-            .is_some_and(|l| l.place == place)
+        self.round(place).is_some()
+    }
+
+    fn round(&self, place: Place) -> Option<&Lap> {
+        let laps = &self.tracks.get(&place.track)?.laps;
+        let lap = laps.get(&(place.step, place.lap))?;
+        (lap.place == place).then_some(lap)
     }
 
     pub fn ballots_released(&self, track: TrackId) -> bool {

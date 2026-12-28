@@ -11,7 +11,7 @@ use crate::engine::{Card, NoAnswer, Refusal, Reply};
 use crate::entry::{Action, Arrival, Author, EntryNo, Place, SeatId, TrackId};
 use crate::format::{Count, Form, Format, ResultList, Role, Say, Scope, Step, StepKind, Use};
 use crate::pick::ALL_FACTS_UP_TO;
-use crate::talk::{Debt, Order, Outcome, Payload, Roster, SLOT, Saved, Shown, Start, Talk};
+use crate::talk::{Deal, Debt, Order, Outcome, Payload, Roster, SLOT, Saved, Shown, Start, Talk};
 use crate::text::{AnswerError, Join, MOST_NUMBER, OptionId};
 
 const PAGE_LIMIT: usize = 6_000;
@@ -24,6 +24,8 @@ const SHORT_MARKS: &str =
 const FEW: usize = 5;
 /// What a ruling is. The runner shows it too.
 pub const RULING: &str = "A ruling is the final decision. A person, or an agent with the lead word, can choose each option, also one that is not at the top, or none.";
+/// With many seats, one text can come hundreds of times. A page takes 200 entries.
+const MOST_EQUAL: usize = 3;
 const SEAT_FULL: &str = "Not saved. The seat has reached its limit.";
 const RELAY_START: &str = "You are one seat in a group decision. Read all of this. Then give one answer.\nYou have no command to run. The program that started you sends your answer.\n\n";
 
@@ -1132,18 +1134,49 @@ impl View<'_> {
 
     /// The material that the deal gives to this seat.
     fn facts(&self, blocks: &mut Vec<Block>, card: &Card<'_>, kind: &str) -> Result<(), ViewError> {
+        let facts = self.dealt_facts(card.deal, card.facts, kind)?;
+        let name = kind.to_uppercase();
+        for (first, tail) in [(true, ", read first"), (false, "")] {
+            let mut heading = format!("{name}S{tail}\n");
+            for fact in facts.iter().filter(|fact| fact.is_first == first) {
+                if fact.entry.target().is_some() {
+                    writeln!(heading, "{}", numbered(card.plan, fact.entry))?;
+                }
+                let mut block = Block::entry(&heading, fact.entry)?;
+                if fact.equal > 1 {
+                    let ids = list(&fact.ids, ", ");
+                    let more = match fact.equal - fact.ids.len() {
+                        0 => String::new(),
+                        rest => format!(" and {rest} more"),
+                    };
+                    writeln!(block.text, "{} equal {kind}s: {ids}{more}.", fact.equal)?;
+                }
+                block.ids.clone_from(&fact.ids);
+                blocks.push(block);
+                heading.clear();
+            }
+        }
+        if !facts.is_empty() {
+            blocks.push(Block::text("\n"));
+        }
+        Ok(())
+    }
+
+    /// Each text of the deal one time, with the equal ones. The texts to read first stand first.
+    fn dealt_facts(
+        &self,
+        deal: &Deal,
+        ids: &[EntryNo],
+        kind: &str,
+    ) -> Result<Vec<Fact<'_>>, ViewError> {
         let roster = self.talk.roster().ok_or(ViewError::Row)?;
-        let exclude_author = match self.viewer {
-            Viewer::Seat(seat) if roster.seats.len() > ALL_FACTS_UP_TO => Some(seat),
-            _ => None,
+        let is_own = |entry: Visible<'_>| {
+            entry
+                .seat()
+                .is_some_and(|seat| self.viewer == Viewer::Seat(seat))
         };
-        let priority: BTreeSet<_> = card
-            .deal
-            .named
-            .iter()
-            .chain(&card.deal.common)
-            .copied()
-            .collect();
+        let has_own = roster.seats.len() <= ALL_FACTS_UP_TO;
+        let priority: BTreeSet<_> = deal.named.iter().chain(&deal.common).collect();
         let groups: Vec<_> = self
             .talk
             .tracks
@@ -1153,52 +1186,63 @@ impl View<'_> {
             .filter_map(|lap| self.talk.closed(lap))
             .flat_map(|close| &close.joined)
             .collect();
-        let mut shown = BTreeSet::new();
-        let name = kind.to_uppercase();
-        for (first, tail) in [(true, ", read first"), (false, "")] {
-            let mut heading = format!("{name}S{tail}\n");
-            for &id in card
-                .facts
-                .iter()
-                .filter(|id| priority.contains(id) == first)
-            {
-                if shown.contains(&id) {
-                    continue;
-                }
-                let Some(entry) = self.entry(id).filter(|entry| entry.kind() == kind) else {
+        let of_kind = |id: &EntryNo| self.entry(*id).filter(|entry| entry.kind() == kind);
+        let mut seen = BTreeSet::new();
+        let mut facts = Vec::new();
+        for is_first in [true, false] {
+            for id in ids.iter().filter(|id| priority.contains(id) == is_first) {
+                let Some(entry) = of_kind(id).filter(|_| seen.insert(*id)) else {
                     continue;
                 };
-                if entry.target().is_some() {
-                    writeln!(heading, "{}", numbered(card.plan, entry))?;
+                let group = groups.iter().find(|group| group.contains(id));
+                let group = group.map_or(&[][..], |group| group.as_slice());
+                seen.extend(group);
+                let mut others: Vec<_> = group
+                    .iter()
+                    .filter(|other| *other != id)
+                    .filter_map(of_kind)
+                    .filter(|other| has_own || !is_own(*other))
+                    .collect();
+                let equal = others.len() + 1;
+                if equal > MOST_EQUAL {
+                    // The texts that the discussion names come first, and the own ones last.
+                    others.sort_by_key(|other| (!priority.contains(&other.id()), is_own(*other)));
+                    others.truncate(MOST_EQUAL - 1);
                 }
-                let mut block = Block::entry(&heading, entry)?;
-                if let Some(group) = groups.iter().find(|group| group.contains(&id)) {
-                    block.ids.extend(group.iter().copied().filter(|&other| {
-                        other != id
-                            && self.entry(other).is_some_and(|entry| {
-                                entry.kind() == kind
-                                    && exclude_author.is_none_or(|seat| entry.seat() != Some(seat))
-                            })
-                    }));
-                    if block.ids.len() > 1 {
-                        writeln!(
-                            block.text,
-                            "{} equal {kind}s: {}.",
-                            block.ids.len(),
-                            list(&block.ids, ", ")
-                        )?;
-                    }
-                }
-                shown.extend(block.ids.iter().copied());
-                blocks.push(block);
-                heading.clear();
+                facts.push(Fact {
+                    entry,
+                    is_first,
+                    ids: [entry].into_iter().chain(others).map(Visible::id).collect(),
+                    equal,
+                });
             }
         }
-        if !shown.is_empty() {
-            blocks.push(Block::text("\n"));
-        }
-        Ok(())
+        Ok(facts)
     }
+
+    /// The texts of the deal that the card prints. An example names one of these.
+    fn printed_facts(
+        &self,
+        deal: &Deal,
+        ids: &[EntryNo],
+        kind: &str,
+    ) -> Result<Vec<Visible<'_>>, ViewError> {
+        let facts = self.dealt_facts(deal, ids, kind)?;
+        let printed: BTreeSet<_> = facts.iter().flat_map(|fact| &fact.ids).collect();
+        let printed = ids.iter().filter(|id| printed.contains(id));
+        Ok(printed.filter_map(|&id| self.entry(id)).collect())
+    }
+}
+
+/// A text of the material on a card.
+struct Fact<'a> {
+    entry: Visible<'a>,
+    /// The discussion names it, or each member of the group reads it.
+    is_first: bool,
+    /// The text and the equal ones that the card names.
+    ids: Vec<EntryNo>,
+    /// The number of equal texts, with this one.
+    equal: usize,
 }
 
 fn say_rule(def: &Step, lap: u16) -> Option<&Say> {
@@ -1226,17 +1270,23 @@ struct Example {
 impl View<'_> {
     /// A text on the card that an answer can name, and that this seat did not write. A seat with a
     /// position gets a text for another one.
-    fn target(&self, plan: &Start, facts: &[EntryNo], kind: &str) -> Option<EntryNo> {
+    fn target(
+        &self,
+        plan: &Start,
+        deal: &Deal,
+        ids: &[EntryNo],
+        kind: &str,
+    ) -> Result<Option<EntryNo>, ViewError> {
         let Viewer::Seat(seat) = self.viewer else {
-            return None;
+            return Ok(None);
         };
         let side = self.talk.side(seat);
-        facts.iter().copied().find(|&id| {
-            self.entry(id).is_some_and(|entry| {
-                let to = entry.target().and_then(|to| label(plan, to));
-                entry.kind() == kind && entry.seat() != Some(seat) && (side.is_none() || to != side)
-            })
-        })
+        let facts = self.printed_facts(deal, ids, kind)?;
+        let other = facts.into_iter().find(|entry| {
+            let to = entry.target().and_then(|to| label(plan, to));
+            entry.seat() != Some(seat) && (side.is_none() || to != side)
+        });
+        Ok(other.map(Visible::id))
     }
 
     fn is_item(&self, kind: &str) -> bool {
@@ -1285,8 +1335,10 @@ impl View<'_> {
                     }
                     Some(to) => {
                         let group = self.talk.roster()?.group(seat);
-                        let facts = plan.deal(group)?.by_seat.get(&seat)?;
-                        format!("{kind} --to {}", self.target(plan, facts, to)?)
+                        let deal = plan.deal(group)?;
+                        let ids = deal.by_seat.get(&seat)?;
+                        let target = self.target(plan, deal, ids, to).ok()?;
+                        format!("{kind} --to {}", target?)
                     }
                     None => kind.clone(),
                 };
@@ -1360,10 +1412,8 @@ fn template(view: &View<'_>, card: &Card<'_>, def: &Step) -> Result<Template, Vi
     let mut cite = "";
     // A card with nothing to name does not ask for it.
     if let Some(because) = &rule.because
-        && let Some(id) = card.facts.iter().find(|id| {
-            let entry = view.entry(**id);
-            entry.is_some_and(|entry| entry.kind() == because.kind)
-        })
+        && let facts = view.printed_facts(card.deal, card.facts, &because.kind)?
+        && let Some(id) = facts.first().map(|entry| entry.id())
     {
         cite = " --because ID";
         let kind = &because.kind;
@@ -1419,7 +1469,7 @@ fn template(view: &View<'_>, card: &Card<'_>, def: &Step) -> Result<Template, Vi
                     }
                     Some(to) => {
                         let example = view
-                            .target(card.plan, card.facts, to)
+                            .target(card.plan, card.deal, card.facts, to)?
                             .map(|id| format!(", for example {id}"))
                             .unwrap_or_default();
                         hint.insert_str(0, &format!("The ID after --to is one {to}{example}.\n"));

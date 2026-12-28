@@ -4,9 +4,9 @@ mod support;
 
 use std::time::Duration;
 
-use hall_core::engine::{Control, GiveOrder, Input, NoAnswer, Refusal, Reply, Say};
-use hall_core::entry::{Arrival, Door, EntryNo};
-use hall_core::talk::{MAIN, Outcome};
+use hall_core::engine::{Control, GiveOrder, Input, NoAnswer, Refusal, Reply, Say, Stop};
+use hall_core::entry::{Action, Arrival, Door, EntryNo};
+use hall_core::talk::{MAIN, Outcome, Payload};
 use hall_core::text::AnswerInput;
 use hall_core::view::{Data, Receipt, Request, Viewer, render};
 use support::{KEY, Play, replay, rid, seat};
@@ -639,4 +639,91 @@ fn a_restart_drops_only_the_lines_of_the_steps_that_start_again() {
     play.send_at(Input::Limit(MAIN), 600);
     shows(&play, &[fact, no_answer(1, 3, 1, "first vote", &[3])]);
     replay(&play.talk);
+}
+
+/// Compare each round of the rows with the state, before and after a replay.
+fn check_rounds(play: &Play) {
+    let saved = replay(&play.talk);
+    for talk in [&play.talk, &saved] {
+        let mut closed = 0;
+        for start in talk.entries() {
+            if !matches!(start.row.data.value, Payload::Start(_)) {
+                continue;
+            }
+            let place = start.row.place;
+            let row = talk
+                .entries()
+                .find(|row| row.row.place == place && matches!(row.row.action, Action::Close));
+            let expected = row.map(|row| match &row.row.data.value {
+                Payload::Close(close) => close,
+                _ => panic!("No close in {}", row.n),
+            });
+            assert!(
+                talk.close_for(place) == expected,
+                "The close of {} differs",
+                start.n
+            );
+            closed += usize::from(expected.is_some());
+        }
+        let rows = talk
+            .entries()
+            .filter(|row| matches!(row.row.action, Action::Close));
+        assert_eq!(closed, rows.count());
+        let due = talk.due(MAIN).unwrap();
+        for n in 1..=4 {
+            let is_due = (n <= 3).then(|| due.seats.contains(&seat(n)));
+            assert_eq!(
+                talk.is_due(MAIN, seat(n)),
+                Some(is_due == Some(true)),
+                "s{n}"
+            );
+        }
+    }
+}
+
+#[test]
+fn each_round_keeps_its_close_and_its_texts_after_a_restart() {
+    let mut play = Play::open(3, true, 1);
+    check_rounds(&play);
+    let old = play.cast(1, FACT);
+    let open = render(&play.talk, MAIN, Viewer::Person, Request::Why(None)).unwrap();
+    assert!(!open.text.contains("The map shows a bridge."));
+    play.pass_due();
+    assert!(matches!(
+        order(&mut play, "again", Some("facts")),
+        Reply::Ordered { .. }
+    ));
+    let new = play.cast(1, "fact\nThe guide shows a gate.");
+    check_rounds(&play);
+
+    // The first round of facts is closed, and the second one is not.
+    let hidden = render(&play.talk, MAIN, Viewer::Person, Request::Why(None)).unwrap();
+    assert!(
+        hidden
+            .text
+            .contains(&format!("{old} fact (does not count)"))
+    );
+    assert!(hidden.text.contains("The map shows a bridge."));
+    assert!(!hidden.text.contains(&new.to_string()));
+
+    while play.talk.result(MAIN).is_none() {
+        let is_vote = matches!(step(&play).0, 3 | 5);
+        for n in play.talk.due(MAIN).unwrap().seats {
+            play.cast(n.get(), if is_vote { NORTH } else { "pass" });
+            check_rounds(&play);
+        }
+    }
+    let mut stopped = Play::open(3, false, 1);
+    stopped.cast(1, FACT);
+    let stop = Stop {
+        id: rid("stop"),
+        track: MAIN,
+        actor: Control::Terminal,
+        reason: None,
+    };
+    assert!(matches!(stopped.send(Input::Stop(stop)), Reply::Saved(_)));
+    check_rounds(&stopped);
+    let shown = render(&play.talk, MAIN, Viewer::Person, Request::Why(None)).unwrap();
+    assert!(shown.text.contains("The map shows a bridge."));
+    assert!(shown.text.contains("The guide shows a gate."));
 }

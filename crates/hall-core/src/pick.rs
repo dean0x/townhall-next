@@ -120,7 +120,7 @@ pub(crate) fn deal(
                 .filter_map(|id| by_id.get(id).copied())
                 .filter(|f| f.author != seat)
                 .collect::<Vec<_>>();
-            pool.sort_by_key(|f| loads.get(&f.joined).copied().unwrap_or_default());
+            pool.sort_by_cached_key(|f| loads.get(&f.joined).copied().unwrap_or_default());
             for f in pool {
                 if card.len() == FACTS_PER_CARD {
                     break;
