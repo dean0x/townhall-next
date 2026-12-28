@@ -1900,21 +1900,7 @@ fn make_start(
     let discussion = texts(talk, place.track, |kind| {
         matches!(talk.format().use_of(kind), Some(Use::Against | Use::Answer))
     });
-    // The facts on a card can show what a discussion names, so each group has a deal of its own.
-    let mut deals = (1..=roster.groups)
-        .map(|group| {
-            let is_member = |seat: &SeatId| roster.group(*seat) == group;
-            let readers: Vec<_> = eligible.iter().copied().filter(is_member).collect();
-            let wrote = |id: &EntryNo| {
-                talk.entry(*id)
-                    .and_then(row_seat)
-                    .is_some_and(|s| is_member(&s))
-            };
-            let texts: Vec<_> = discussion.iter().copied().filter(wrote).collect();
-            make_deal(talk, place, def, &readers, &texts, seed)
-        })
-        .collect::<Result<Vec<_>, _>>()?
-        .into_iter();
+    let mut deals = group_deals(talk, place, &eligible, &discussion, seed)?.into_iter();
     let facts = deals.next().ok_or(ApplyError::Row)?;
     Ok(Start {
         lot,
@@ -1927,6 +1913,31 @@ fn make_start(
         discussion,
         more: deals.collect(),
     })
+}
+
+/// The facts on a card can show what a discussion names, so each group has a deal of its own.
+fn group_deals(
+    talk: &Talk,
+    place: Place,
+    eligible: &[SeatId],
+    discussion: &[EntryNo],
+    seed: &[u8; 32],
+) -> Result<Vec<Deal>, ApplyError> {
+    let def = step(talk, place.step).ok_or(ApplyError::Rules)?;
+    let roster = talk.roster().ok_or(ApplyError::Row)?;
+    (1..=roster.groups)
+        .map(|group| {
+            let is_member = |seat: &SeatId| roster.group(*seat) == group;
+            let readers: Vec<_> = eligible.iter().copied().filter(is_member).collect();
+            let wrote = |id: &EntryNo| {
+                talk.entry(*id)
+                    .and_then(row_seat)
+                    .is_some_and(|s| is_member(&s))
+            };
+            let texts: Vec<_> = discussion.iter().copied().filter(wrote).collect();
+            make_deal(talk, place, def, &readers, &texts, seed)
+        })
+        .collect()
 }
 
 /// The lot of all seats of the role, and the seats that the first round of a step asks.
