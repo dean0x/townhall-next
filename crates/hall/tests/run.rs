@@ -13,6 +13,8 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
+#[cfg(debug_assertions)]
+use std::time::Instant;
 
 use rustix::process::{
     Pid, Resource, Signal, getpgid, getrlimit, kill_process, kill_process_group, test_kill_process,
@@ -208,18 +210,30 @@ impl Commits {
     fn together(&self, calls: usize) {
         let mut open = 0;
         let mut held = false;
+        let mut end = Instant::now() + support::WAIT;
         while open < calls {
-            match self.next().as_str() {
-                "queued" => open += 1,
+            let left = end.saturating_duration_since(Instant::now());
+            assert!(!left.is_zero(), "{calls} calls did not come together.");
+            self.sink.set_read_timeout(Some(left)).unwrap();
+            let mut event = [0; 64];
+            let size = self.sink.recv(&mut event).unwrap_or_else(|error| {
+                panic!("{calls} calls did not come together. Only {open} queued: {error}")
+            });
+            assert!(Instant::now() < end, "{calls} calls did not come together.");
+            match &event[..size] {
+                b"queued" => open += 1,
                 // The rest of an earlier group.
-                "before_commit" if open == 0 => self.release(),
-                "before_commit" => {
+                b"before_commit" if open == 0 => self.release(),
+                b"before_commit" => {
                     assert!(!held, "{calls} calls did not come together.");
                     held = true;
+                    // The writer holds for 3 s. Do not let a repeat count as another call.
+                    end = end.min(Instant::now() + Duration::from_secs(1));
                 }
                 _ => (),
             }
         }
+        self.sink.set_read_timeout(Some(support::WAIT)).unwrap();
         if held {
             self.release();
         }
@@ -1312,14 +1326,30 @@ fn a_full_card_refuses_only_one_seat_and_a_new_run_starts_no_agent_for_it() {
 fn a_new_run_starts_a_seat_that_has_room_for_a_ballot_but_not_three_facts() {
     let play = Play::new(3);
     fill_with_cards(&play, 197);
-    let first = play.run(&["--claude", "opus=3", "--starts", "4"]);
-    assert!(exit(&first, 1).contains("reached its cap of starts (4)"));
+    let first = play.run(&["--claude", "opus=3", "--starts", "2"]);
+    assert!(exit(&first, 1).contains("reached its cap of starts (2)"));
     assert!(why(&play).contains("silent: s1 gives no answer in step 1"));
 
-    let next = play.run(&["--claude", "opus=3"]);
-    let shown = exit(&next, 0);
-    assert!(shown.contains("s1 claude opus: Saved as e"), "{shown}");
-    let start = (5..=play.starts())
+    // Close options after the first runner ends. It must not mark s1 silent in the vote.
+    ok(
+        &play,
+        json!({"op":"silent", "talk":play.talk, "lead":play.lead, "seat":1}),
+    );
+    for i in 1..3 {
+        ok(
+            &play,
+            json!({"op":"say", "code":next(&play, i), "body":"pass"}),
+        );
+    }
+
+    play.mode("s2.2", "on\nfirst-vote");
+    play.mode("s3.2", "on\nfirst-vote");
+    let runner = play.start(&["--claude", "opus=3"]);
+    runner.says("s1 claude opus: Saved as e");
+    fs::write(play.stub("first-vote"), "").unwrap();
+    let (code, shown) = runner.end();
+    assert_eq!(code, Some(0), "{shown}");
+    let start = (3..=play.starts())
         .find(|&n| play.started(n, "seat").trim() == "s1")
         .expect("The seat must start for its ballot.");
     assert!(
@@ -1462,6 +1492,76 @@ fn a_stop_during_a_group_starts_nothing_more_and_ends_each_agent() {
     // The starts that the group saved and did not make are not in the number.
     assert!(shown.contains("\nStarts: 1 of 36.\n"), "{shown}");
     assert_eq!((play.starts(), play.saved_starts()), (1, 1));
+    assert!(is_reaped(play.pid(1, "pid")) && is_gone(play.pid(1, "child")));
+}
+
+#[cfg(debug_assertions)]
+const GROUP_START: &[&str] = &["--claude", "opus=50", "--width", "50"];
+
+#[cfg(debug_assertions)]
+fn hold_first_start(play: &Play) -> Runner {
+    let mut command = play.command(GROUP_START);
+    command.env("HALL_TEST_HOLD_FIRST_START_MS", "10000");
+    let runner = Runner::new(&mut command, &play.dir);
+    play.ready(1);
+    assert_eq!(play.starts(), 1, "{}", runner.text());
+    runner
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_runner_crash_in_a_group_keeps_the_saved_starts_for_the_next_run() {
+    let play = Play::new(50);
+    play.mode("all", "hold");
+    let runner = hold_first_start(&play);
+    runner.signal(Signal::KILL);
+    let (code, shown) = runner.end();
+    assert_eq!(code, None, "{shown}");
+    let saved = play.saved_starts();
+    let actual = play.starts() as u64;
+    assert!((1..50).contains(&actual), "{actual} agents started.");
+    assert!(
+        (actual..=actual + 50).contains(&saved),
+        "{saved} starts are saved, and {actual} agents started."
+    );
+
+    play.go();
+    let lock = play.file("-s1.lock");
+    assert!(
+        wait_until(|| is_free(&lock)),
+        "The first agent is still alive."
+    );
+    let cap = saved + 1;
+    let runner = play.start(&[GROUP_START, &["--starts", &cap.to_string()]].concat());
+    let (code, shown) = runner.end();
+    assert_eq!(code, Some(1), "{shown}");
+    assert!(
+        shown.contains(&format!("Starts: at most {cap}, {saved} used.")),
+        "{shown}"
+    );
+    assert!(
+        shown.contains(&format!("The runner reached its cap of starts ({cap}).")),
+        "{shown}"
+    );
+    assert_eq!(
+        (play.starts() as u64, play.saved_starts()),
+        (actual + 1, cap)
+    );
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_stop_after_the_first_of_fifty_reserved_starts_starts_no_other_agent() {
+    let play = Play::new(50);
+    play.mode("all", "child");
+    let runner = hold_first_start(&play);
+    assert_eq!(play.saved_starts(), 50, "{}", runner.text());
+    runner.signal(Signal::TERM);
+    let (code, shown) = runner.end_within(Duration::from_secs(10));
+    assert_eq!(code, Some(1), "{shown}");
+    assert_eq!(play.saved_starts(), 1, "{shown}");
+    assert_eq!(play.starts(), 1, "{shown}");
+    assert!(shown.contains("Stopped. 1 agent ended."), "{shown}");
     assert!(is_reaped(play.pid(1, "pid")) && is_gone(play.pid(1, "child")));
 }
 

@@ -1120,8 +1120,23 @@ If too few other seats answered, hall silent ends the talk."
                 self.seats[i].start = self.used - (saved - n - 1) as u64;
             }
             self.launch(i, lock, task)?;
+            #[cfg(debug_assertions)]
+            if n == 0 && saved > 1 {
+                self.hold_first_start();
+            }
         }
         Ok(saved == wanted)
+    }
+
+    /// Let a test stop or kill this runner after the first launch of a group.
+    #[cfg(debug_assertions)]
+    fn hold_first_start(&self) {
+        if let Some(time) = test_time("HALL_TEST_HOLD_FIRST_START_MS") {
+            let end = Instant::now() + time.min(END_TIME);
+            while !self.is_stopped() && Instant::now() < end {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
     }
 
     /// Read the card of a seat. Nothing if the seat has nothing to do.
