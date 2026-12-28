@@ -99,8 +99,8 @@ const SPECS: &[Spec] = &[
     Spec::new(
         Name::Say,
         "say",
-        "<act-code> <kind> [A=5 B=8] [--to <id>] [--because <id,id>]",
-        &[("--to", Value), ("--because", List)],
+        "<act-code> <kind> [A=5 B=8] [--to <id>] [--because <id,id>] [--same <A=C>]",
+        &[("--to", Value), ("--because", List), ("--same", List)],
     ),
     Spec::new(
         Name::Ask,
@@ -854,7 +854,7 @@ fn say(args: &Args<'_>, input: &mut impl Read, terminal: bool) -> Result<Command
     if head.iter().any(|word| word.starts_with("--")) {
         return Err("Put answer flags before --.".into());
     }
-    for flag in ["--to", "--because"] {
+    for flag in ["--to", "--because", "--same"] {
         if args.has(flag) {
             head.push(flag);
             head.extend(args.values(flag));

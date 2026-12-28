@@ -74,6 +74,18 @@ fn a_list_of_facts_can_have_spaces_after_its_commas() {
 }
 
 #[test]
+fn the_groups_of_the_same_go_with_the_numbers() {
+    let line = "say code score A=8 B=3 C=1 D=2 --same A=C, B=D";
+    let args: Vec<_> = line.split(' ').map(OsString::from).collect();
+    let (result, _) = parse(&args, &mut io::empty(), false);
+    let Ok(Action::Send(Command::Say { head, .. })) = result else {
+        panic!("The command is refused.");
+    };
+    let right = ["score", "A=8", "B=3", "C=1", "D=2", "--same", "A=C,", "B=D"];
+    assert_eq!(head, right);
+}
+
+#[test]
 fn a_pipe_is_read_for_a_score_but_not_for_a_pass() {
     let mut input = Cursor::new(b"This option costs less.");
     for pass in ["pass", "Pass.", "PASS", "**pass**"] {

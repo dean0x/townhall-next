@@ -497,6 +497,29 @@ fn a_review_keeps_its_weights_sealed_until_release() {
     released(&play, "result", &["5.5", finding]);
 }
 
+#[test]
+fn a_review_shows_no_one_before_the_release_that_a_vote_names_findings_as_the_same() {
+    let home = Home::new();
+    let _stop = home.stop_on_drop();
+    let opened = open_format(&home, "review");
+    let play = Talk::new(&home, &opened);
+    play.act(0, &["finding"], "Quartz page 2 has a fault");
+    play.act(1, &["finding"], "Quartz page 3 has a fault");
+    play.pass(&[2]);
+    // The card of each reviewer asks for `--same A=C`, so the vote names another pair.
+    let marks = ["Quartz same reason", ", same A=B"];
+    let head = ["score", "A=7", "B=2", "--same", "A=B"];
+    let ballot = play.act(0, &head, marks[0]);
+    play.inspect(&ballot, marks[0], Some(marks[1]));
+    for (args, exit) in play.open_views(&ballot) {
+        both(&home, &args, exit, &["same", "joined"]);
+    }
+    play.log_lacks(&marks);
+    play.act(1, &head, "");
+    released(&play, "why", &marks);
+    released(&play, "result", &["are the same"]);
+}
+
 #[cfg(debug_assertions)]
 #[test]
 fn a_follow_and_wait_start_while_ballots_are_sealed() {
