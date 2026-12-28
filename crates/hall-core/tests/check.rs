@@ -412,6 +412,7 @@ fn numbers(seats: u16, options: usize) -> Numbers {
         options,
         distinct: options,
         ruling: false,
+        groups: 1,
     }
 }
 
@@ -426,6 +427,14 @@ fn open_takes_only_numbers_that_fit_the_format() {
     let no_deal = changed(ROUTES, &[("deal  = \"route\"\n", "")]);
     let at = |seats, options| numbers(seats, options);
     let width = |width| Numbers { width, ..at(3, 0) };
+    let groups = |seats, groups| Numbers {
+        groups,
+        ..at(seats, 0)
+    };
+    // A second collect step comes after the discussion.
+    let collect = step("more", "more").replace("walker", "member");
+    let last_vote = "[[step]]\nname  = \"last_vote\"";
+    let late = changed(DECISION, &[(last_vote, &(collect + last_vote))]);
     let ruling = |seats, options| Numbers {
         ruling: true,
         ..at(seats, options)
@@ -449,6 +458,16 @@ fn open_takes_only_numbers_that_fit_the_format() {
         (&decision, width(1), Ok(())),
         (&decision, width(50), Ok(())),
         (&decision, width(51), Err(OpenFault::Width)),
+        (&decision, groups(5, 2), Err(OpenFault::Groups)),
+        (&decision, groups(6, 2), Ok(())),
+        (&decision, groups(8, 3), Err(OpenFault::Groups)),
+        (&decision, groups(9, 3), Ok(())),
+        (&decision, groups(50, 0), Err(OpenFault::Groups)),
+        (&decision, groups(50, 4), Err(OpenFault::Groups)),
+        // One seat discusses for all.
+        (&survey, groups(7, 2), Err(OpenFault::NoGroups)),
+        (&late, groups(9, 2), Err(OpenFault::NoGroups)),
+        (&late, groups(9, 1), Ok(())),
         (&survey, ruling(3, 0), Err(OpenFault::NoRuling)),
         (&survey, at(3, 1), Err(OpenFault::NoOptions)),
         (&length, at(3, 1), Err(OpenFault::NoOptions)),
@@ -496,8 +515,29 @@ fn open_takes_only_numbers_that_fit_the_format() {
 }
 
 #[test]
+fn only_a_format_with_a_panel_that_discusses_takes_groups() {
+    let takes_groups = |name: &&str| {
+        let two = Numbers {
+            groups: 2,
+            ..numbers(12, if *name == "debate" { 2 } else { 0 })
+        };
+        open(&Format::builtin(name).unwrap(), &two) == Ok(())
+    };
+    let names: Vec<_> = Format::names().filter(takes_groups).collect();
+    assert_eq!(names, ["decision", "forecast", "cause"]);
+}
+
+#[test]
 fn a_refusal_of_open_says_what_to_change() {
     for (fault, text) in [
+        (
+            OpenFault::NoGroups,
+            "This format takes no groups. Run hall open again without --groups.",
+        ),
+        (
+            OpenFault::Groups,
+            "A talk has 1 to 3 groups, with at least 3 seats in each. Run hall open again with other numbers after --seats and --groups.",
+        ),
         (
             OpenFault::Seats { low: 3, high: 14 },
             "This format takes 3 to 14 seats. Run hall open again with a number from 3 to 14 after --seats.",

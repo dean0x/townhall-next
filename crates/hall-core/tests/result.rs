@@ -51,6 +51,7 @@ fn open(name: &str, seats: u16, ruling: bool, question: &str, options: &[&str]) 
         seats,
         width: 5,
         ruling,
+        groups: 1,
         stay: false,
         again: false,
         door: Door::Terminal,

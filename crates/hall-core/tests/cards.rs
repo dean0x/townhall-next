@@ -648,6 +648,7 @@ fn open_long(source: &str, seats: u16, options: &[&str]) -> Play {
         seats,
         width: 5,
         ruling: false,
+        groups: 1,
         stay: false,
         again: false,
         door: Door::Terminal,

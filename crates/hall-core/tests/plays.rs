@@ -198,6 +198,7 @@ fn under_rules(number: u32) -> Play {
         seats: 3,
         width: 3,
         ruling: false,
+        groups: 1,
         stay: false,
         again: false,
         door: Door::Terminal,
@@ -243,8 +244,8 @@ fn an_open_row_with_an_unknown_field_is_refused() {
         [0; 32]
     );
     assert!(toml::from_str::<Saved<Payload>>(&row).is_ok());
-    let error = toml::from_str::<Saved<Payload>>(&format!("{row}groups = 2\n"));
-    assert!(error.unwrap_err().message().contains("`groups`"));
+    let error = toml::from_str::<Saved<Payload>>(&format!("{row}teams = 2\n"));
+    assert!(error.unwrap_err().message().contains("`teams`"));
 }
 
 #[test]

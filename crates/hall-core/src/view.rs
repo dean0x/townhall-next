@@ -1075,11 +1075,10 @@ impl View<'_> {
             _ => None,
         };
         let priority: BTreeSet<_> = card
-            .plan
-            .facts
+            .deal
             .named
             .iter()
-            .chain(&card.plan.facts.common)
+            .chain(&card.deal.common)
             .copied()
             .collect();
         let groups: Vec<_> = self
@@ -1222,7 +1221,8 @@ impl View<'_> {
                         format!("{kind} --to {}", self.dealt(def).or_else(first)?)
                     }
                     Some(to) => {
-                        let facts = plan.facts.by_seat.get(&seat)?;
+                        let group = self.talk.roster()?.group(seat);
+                        let facts = plan.deal(group)?.by_seat.get(&seat)?;
                         format!("{kind} --to {}", self.target(plan, facts, to)?)
                     }
                     None => kind.clone(),

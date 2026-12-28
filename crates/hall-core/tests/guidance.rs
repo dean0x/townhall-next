@@ -179,6 +179,7 @@ fn a_saved_cli_answer_says_to_stop_or_wait_as_requested_at_open() {
                 options: &["North", "South"],
                 seats: 3,
                 width: 5,
+                groups: 1,
                 ruling: false,
                 stay,
                 again: false,

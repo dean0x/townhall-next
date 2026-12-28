@@ -450,6 +450,7 @@ fn engine(report: bool) {
             seats: 50,
             width: 5,
             ruling: false,
+            groups: 1,
             stay: false,
             again: false,
             door: Door::Relay,

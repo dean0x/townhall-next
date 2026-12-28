@@ -12,7 +12,7 @@ use crate::entry::{
     TrackId,
 };
 use crate::format::{
-    Count, Effect, Form, Format, Maximum, Role, Say as SayRule, Short, Step, StepKind, Use,
+    Count, Effect, Form, Format, Maximum, Role, Say as SayRule, Scope, Short, Step, StepKind, Use,
 };
 use crate::pick::{self, Fact};
 use crate::talk::{
@@ -37,6 +37,8 @@ pub struct Open<'a> {
     pub options: &'a [&'a str],
     pub seats: u16,
     pub width: u16,
+    /// The number of blind groups, or 1.
+    pub groups: u16,
     pub ruling: bool,
     pub stay: bool,
     pub again: bool,
@@ -284,6 +286,8 @@ pub struct Card<'a> {
     pub place: Place,
     pub order: u32,
     pub plan: &'a Start,
+    /// The deal of the group of this seat.
+    pub deal: &'a Deal,
     pub facts: &'a [EntryNo],
     pub debts: Vec<&'a Debt>,
     pub code: Option<String>,
@@ -332,6 +336,7 @@ impl Talk {
         let log = self.seats.get(&seat)?;
         let lap = self.lap(track)?;
         let plan = self.start(lap)?;
+        let deal = plan.deal(self.roster()?.group(seat))?;
         let step = step(self, lap.place.step)?;
         let current = lap.latest.get(&(seat, SLOT.into()));
         let previous = current.and_then(|act| self.entry(act.first));
@@ -378,7 +383,8 @@ impl Talk {
             place: lap.place,
             order: self.order,
             plan,
-            facts: plan.facts.by_seat.get(&seat).map_or(&[], Vec::as_slice),
+            deal,
+            facts: deal.by_seat.get(&seat).map_or(&[], Vec::as_slice),
             debts: plan.debts.iter().filter(|debt| debt.seat == seat).collect(),
             code: if step.is_ruling() { None } else { code },
             due,
@@ -712,12 +718,12 @@ impl Tx<'_> {
             options: options.len(),
             distinct,
             ruling: open.ruling,
+            groups: open.groups,
         };
         if let Err(fault) = check::open(f, &numbers) {
             return Ok(Refusal::Numbers(fault).into());
         }
-        let extent =
-            extent(f, open.seats, distinct, open.width, open.ruling).ok_or(ApplyError::Rules)?;
+        let extent = extent(f, &numbers).ok_or(ApplyError::Rules)?;
         let limits = extent
             .time
             .checked_add(extent.ruling)
@@ -731,6 +737,7 @@ impl Tx<'_> {
             run_limit: f.limit().max(limits),
             format_sum: crate::integrity::format_sum(f.source().as_bytes()),
             sides: BTreeMap::new(),
+            groups: open.groups,
         };
         let place = Place {
             track: MAIN,
@@ -890,10 +897,18 @@ pub struct Extent {
     pub ruling: Duration,
 }
 
-fn extent(format: &Format, seats: u16, given: usize, width: u16, ruling: bool) -> Option<Extent> {
+fn extent(format: &Format, numbers: &Numbers) -> Option<Extent> {
+    let &Numbers {
+        seats,
+        width,
+        distinct,
+        ruling,
+        groups,
+        ..
+    } = numbers;
     let mut extent = Extent::default();
     for step in format.steps() {
-        let asked = format.asked(step, seats, given)?;
+        let asked = format.asked(step, seats, distinct, groups)?;
         let rounds = u32::from(format.rounds(step));
         let limit = step_limit(step, asked, width).checked_mul(rounds)?;
         if !step.is_ruling() {
@@ -910,13 +925,15 @@ impl Talk {
     pub fn extent(&self) -> Option<Extent> {
         let roster = self.roster()?;
         let seats = u16::try_from(roster.seats.len()).ok()?;
-        extent(
-            self.format(),
+        let numbers = Numbers {
             seats,
-            distinct_given(self),
-            roster.width,
-            roster.ruling,
-        )
+            width: roster.width,
+            options: self.given.len(),
+            distinct: distinct_given(self),
+            ruling: roster.ruling,
+            groups: roster.groups,
+        };
+        extent(self.format(), &numbers)
     }
 
     /// The role with one seat, and this seat.
@@ -1761,7 +1778,22 @@ fn make_start(
     let discussion = texts(talk, place.track, |kind| {
         matches!(talk.format().use_of(kind), Some(Use::Against | Use::Answer))
     });
-    let facts = make_deal(talk, place, def, &eligible, &discussion, seed)?;
+    // The facts on a card can show what a discussion names, so each group has a deal of its own.
+    let mut deals = (1..=roster.groups)
+        .map(|group| {
+            let is_member = |seat: &SeatId| roster.group(*seat) == group;
+            let readers: Vec<_> = eligible.iter().copied().filter(is_member).collect();
+            let wrote = |id: &EntryNo| {
+                talk.entry(*id)
+                    .and_then(row_seat)
+                    .is_some_and(|s| is_member(&s))
+            };
+            let texts: Vec<_> = discussion.iter().copied().filter(wrote).collect();
+            make_deal(talk, place, def, &readers, &texts, seed)
+        })
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter();
+    let facts = deals.next().ok_or(ApplyError::Row)?;
     Ok(Start {
         lot,
         eligible,
@@ -1771,6 +1803,7 @@ fn make_start(
         facts,
         debts,
         discussion,
+        more: deals.collect(),
     })
 }
 
@@ -1783,17 +1816,35 @@ fn asked_seats(
 ) -> Result<(Vec<SeatId>, Vec<SeatId>), ApplyError> {
     let roster = talk.roster().ok_or(ApplyError::Row)?;
     let n = u16::try_from(roster.seats.len()).map_err(|_| ApplyError::Rules)?;
-    let take = talk
-        .format()
-        .asked(def, n, distinct_given(talk))
-        .ok_or(ApplyError::Rules)?;
     let lot = pick::lot(
         seed,
         &domain("seats", place, None),
         roster.role_seats(talk.format(), def).iter().copied(),
         |s| u64::from(SeatId::get(s)),
     );
-    let asked = lot.iter().take(usize::from(take)).copied().collect();
+    if def.who.scope != Scope::Panel {
+        let take = talk
+            .format()
+            .asked(def, n, distinct_given(talk), roster.groups)
+            .ok_or(ApplyError::Rules)?;
+        let asked = lot.iter().take(usize::from(take)).copied().collect();
+        return Ok((lot, asked));
+    }
+    // There is one lot, and each group takes its own panel from it.
+    let role = talk.format().role(def).ok_or(ApplyError::Rules)?;
+    let mut asked = Vec::new();
+    for group in 1..=roster.groups {
+        let members = || {
+            lot.iter()
+                .copied()
+                .filter(|&seat| roster.group(seat) == group)
+        };
+        let size = u16::try_from(members().count())
+            .ok()
+            .and_then(|n| role.panel_size(n))
+            .ok_or(ApplyError::Rules)?;
+        asked.extend(members().take(usize::from(size)));
+    }
     Ok((lot, asked))
 }
 
@@ -2177,8 +2228,8 @@ fn texts(talk: &Talk, track: TrackId, is_wanted: impl Fn(&str) -> bool) -> Vec<E
         .collect()
 }
 
-/// Each text that the next round answers gets one seat of that round: the author of its target, or
-/// one by lot. With no such seat the text stays open.
+/// Each text that the next round answers gets one seat of that round, from the group of its writer:
+/// the author of its target, or one by lot. With no such seat the text stays open.
 fn assign_debts(
     talk: &Talk,
     place: Place,
@@ -2193,6 +2244,7 @@ fn assign_debts(
     let Some(kind) = def.rules(next.lap).find_map(SayRule::answers) else {
         return Ok(Vec::new());
     };
+    let roster = talk.roster().ok_or(ApplyError::Row)?;
     let seats = if next.step == place.step {
         plan.eligible.clone()
     } else {
@@ -2204,7 +2256,13 @@ fn assign_debts(
         if row_kind(row) != Some(kind) {
             continue;
         }
-        let writer = row_seat(row);
+        let writer = row_seat(row).ok_or(ApplyError::Row)?;
+        // The other groups do not see this text, so none of their seats can answer it.
+        let seats = seats
+            .iter()
+            .copied()
+            .filter(|&seat| roster.group(seat) == roster.group(writer))
+            .collect::<Vec<_>>();
         let author = row_target(row)
             .and_then(|target| talk.entry(target))
             .and_then(row_seat)
@@ -2213,7 +2271,7 @@ fn assign_debts(
             pick::lot(
                 seed,
                 &domain("debt", place, Some(id)),
-                seats.iter().copied().filter(|&seat| Some(seat) != writer),
+                seats.into_iter().filter(|&seat| seat != writer),
                 |s| u64::from(s.get()),
             )
         } else {

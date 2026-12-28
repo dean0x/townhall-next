@@ -276,6 +276,7 @@ fn save_open(db: &mut Connection, talk: &Talk, request: &str) -> TalkId {
             seats: 3,
             width: 3,
             ruling: false,
+            groups: 1,
             stay: false,
             again: true,
             door: Door::Cli,
@@ -318,7 +319,7 @@ fn a_new_talk_has_rules_number_2_and_an_old_one_keeps_1() {
 }
 
 /// Change the data of one row, and make each checksum of the talk again.
-fn rewrite(db: &Connection, id: &TalkId, n: i64, change: fn(&mut serde_json::Value)) {
+fn rewrite(db: &Connection, id: &TalkId, n: i64, change: impl Fn(&mut serde_json::Value)) {
     let (format, key, rules): ([u8; 32], [u8; 32], u32) = db
         .query_row(
             "SELECT format_sum, key, rules FROM talk WHERE id=?1",
@@ -360,15 +361,27 @@ fn a_row_that_this_build_does_not_know_closes_the_talk() {
     let id = sample(&mut store.db, "tgrps", "call");
     rewrite(&store.db, &id, 1, |_| ());
     assert!(store.replay(&id).unwrap().is_some());
+    // A talk with one group has the rows of a talk that knows no groups.
+    let sql = "SELECT CAST(data AS TEXT) FROM entry WHERE talk=?1";
+    let mut rows = store.db.prepare(sql).unwrap();
+    let rows = rows.query_map([id.as_str()], |row| row.get::<_, String>(0));
+    let rows: Vec<_> = rows.unwrap().collect::<Result<_, _>>().unwrap();
+    assert!(rows.iter().any(|row| row.contains("\"discussion\":[")));
+    let has_groups = |row: &String| row.contains("\"groups\"") || row.contains("\"more\"");
+    assert!(!rows.iter().any(has_groups));
 
-    let groups = |data: &mut serde_json::Value| data["value"]["Open"]["groups"] = 2.into();
-    rewrite(&store.db, &id, 1, groups);
-    assert!(matches!(store.replay(&id), Err(Error::Damage)));
-    rewrite(&store.db, &id, 1, |data| {
-        let open = data["value"]["Open"].as_object_mut().unwrap();
-        open.remove("groups").unwrap();
-    });
-    assert!(store.replay(&id).unwrap().is_some());
+    // The start row has the deal of one group.
+    for field in ["teams", "groups"] {
+        rewrite(&store.db, &id, 1, |data| {
+            data["value"]["Open"][field] = 2.into();
+        });
+        assert!(matches!(store.replay(&id), Err(Error::Damage)), "{field}");
+        rewrite(&store.db, &id, 1, |data| {
+            let open = data["value"]["Open"].as_object_mut().unwrap();
+            open.remove(field).unwrap();
+        });
+        assert!(store.replay(&id).unwrap().is_some());
+    }
 
     for n in [1, 4] {
         rewrite(&store.db, &id, n, |data| data["rules"] = 3.into());

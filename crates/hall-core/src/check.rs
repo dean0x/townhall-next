@@ -5,16 +5,18 @@ use std::collections::BTreeSet;
 use std::fmt;
 
 use crate::format::{
-    Count, Form, Format, Maximum, Need, ResultList, Role, Say, Step, StepKind, Use,
+    Count, Form, Format, Maximum, Need, ResultList, Role, Say, Scope, Step, StepKind, Use,
 };
 use crate::pick::{ALL_FACTS_UP_TO, FACTS_PER_CARD};
-use crate::talk::MOST_WIDTH;
+use crate::talk::{MOST_GROUPS, MOST_WIDTH};
 use crate::text::MOST_LINES;
 
 pub(crate) const MOST_ITEMS: usize = 40;
 const MOST_OPTIONS: usize = 12;
 pub(crate) const OPTION_CHARS: usize = 400;
 const MOST_IN_DISCUSSION: u16 = 14;
+/// With fewer seats, an objection can find no other seat in its group.
+const LEAST_IN_GROUP: u16 = 3;
 /// The largest card of `review`, with 78 texts of eight lines.
 const CARD_CHARS: usize = 46_000;
 const TITLE_CHARS: usize = 50;
@@ -91,12 +93,15 @@ pub struct Numbers {
     /// Equal options count as one.
     pub distinct: usize,
     pub ruling: bool,
+    pub groups: u16,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OpenFault {
     Seats { low: u16, high: u16 },
     Width,
+    NoGroups,
+    Groups,
     NoRuling,
     NoOptions,
     FewOptions,
@@ -115,6 +120,13 @@ impl fmt::Display for OpenFault {
             Self::Width => write!(
                 f,
                 "The width is a number from 1 to {MOST_WIDTH}. Run hall open again with such a number after --width."
+            ),
+            Self::NoGroups => {
+                f.write_str("This format takes no groups. Run hall open again without --groups.")
+            }
+            Self::Groups => write!(
+                f,
+                "A talk has 1 to {MOST_GROUPS} groups, with at least {LEAST_IN_GROUP} seats in each. Run hall open again with other numbers after --seats and --groups."
             ),
             Self::NoRuling => {
                 f.write_str("This format has no ruling. Run hall open again without --ruling.")
@@ -149,6 +161,7 @@ pub fn open(format: &Format, numbers: &Numbers) -> Result<(), OpenFault> {
         options,
         distinct,
         ruling,
+        groups,
     } = numbers;
     let (low, high) = format.seat_range();
     if !(low..=high).contains(&seats) {
@@ -156,6 +169,14 @@ pub fn open(format: &Format, numbers: &Numbers) -> Result<(), OpenFault> {
     }
     if !(1..=MOST_WIDTH).contains(&width) {
         return Err(OpenFault::Width);
+    }
+    if groups != 1 && !takes_groups(format) {
+        return Err(OpenFault::NoGroups);
+    }
+    if !(1..=MOST_GROUPS).contains(&groups)
+        || groups > 1 && (seats - format.single_seats()) / groups < LEAST_IN_GROUP
+    {
+        return Err(OpenFault::Groups);
     }
     if ruling && !format.steps().iter().any(Step::is_ruling) {
         return Err(OpenFault::NoRuling);
@@ -170,9 +191,10 @@ pub fn open(format: &Format, numbers: &Numbers) -> Result<(), OpenFault> {
     if options > MOST_OPTIONS || distinct > most {
         return Err(OpenFault::ManyOptions { seats, most });
     }
-    let items = items(format, seats, distinct).ok_or(OpenFault::Need { seats })?;
+    let items = items(format, seats, distinct, groups).ok_or(OpenFault::Need { seats })?;
     let has_enough = |step: &Step| {
-        format.asked(step, seats, distinct).is_some_and(|asked| {
+        let asked = format.asked(step, seats, distinct, groups);
+        asked.is_some_and(|asked| {
             // Given options count for the need of the step that collects more of them.
             let answers = if step.close.given {
                 items
@@ -193,6 +215,19 @@ pub fn open(format: &Format, numbers: &Numbers) -> Result<(), OpenFault> {
         return Err(OpenFault::Items { seats, items });
     }
     Ok(())
+}
+
+/// Only a panel can discuss in groups. A text of a later collect step would carry the discussion of
+/// a group to the others.
+fn takes_groups(format: &Format) -> bool {
+    let is_discuss = |step: &&Step| step.kind == StepKind::Discuss;
+    let steps = || format.steps().iter();
+    steps()
+        .filter(is_discuss)
+        .any(|step| step.who.scope == Scope::Panel)
+        && !steps()
+            .skip_while(|step| !is_discuss(step))
+            .any(|step| step.kind == StepKind::Collect)
 }
 
 fn uses_kind_too_early(format: &Format) -> bool {
@@ -347,7 +382,7 @@ fn has_large_discussion(format: &Format) -> bool {
             .filter(|step| step.kind == StepKind::Discuss)
             .any(|step| {
                 format
-                    .asked(step, seats, 0)
+                    .asked(step, seats, 0, 1)
                     .is_none_or(|n| n > MOST_IN_DISCUSSION)
             })
     })
@@ -430,20 +465,21 @@ fn option_range(format: &Format, seats: u16) -> (usize, usize) {
     }
 }
 
-fn items(format: &Format, seats: u16, given: usize) -> Option<usize> {
+fn items(format: &Format, seats: u16, given: usize, groups: u16) -> Option<usize> {
     let Some(item) = format.item() else {
         return Some(0);
     };
     makers(format, item).try_fold(given, |sum, (index, say)| {
         let step = format.steps().get(index)?;
-        Some(sum + most_texts(say)? * usize::from(format.asked(step, seats, given)?))
+        let asked = format.asked(step, seats, given, groups)?;
+        Some(sum + most_texts(say)? * usize::from(asked))
     })
 }
 
 fn most_items(format: &Format, seats: u16) -> Option<usize> {
     let (least, most) = option_range(format, seats);
     (least..=most)
-        .map(|given| items(format, seats, given))
+        .map(|given| items(format, seats, given, 1))
         .try_fold(0, |most, n| Some(most.max(n?)))
 }
 
@@ -505,7 +541,7 @@ fn texts_of(format: &Format, index: usize, say: &Say, seats: u16) -> Option<usiz
     let rounds = say.lap.map_or_else(|| format.rounds(step), |_| 1);
     Some(
         most_texts(say)?
-            .saturating_mul(usize::from(format.asked(step, seats, 0)?))
+            .saturating_mul(usize::from(format.asked(step, seats, 0, 1)?))
             .saturating_mul(usize::from(rounds)),
     )
 }

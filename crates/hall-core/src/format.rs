@@ -171,8 +171,9 @@ impl Format {
             })
     }
 
-    /// How many seats a step asks, in a talk of `seats` seats with `given` options.
-    pub(crate) fn asked(&self, step: &Step, seats: u16, given: usize) -> Option<u16> {
+    /// How many seats a step asks, in a talk of `seats` seats with `given` options. Each group has
+    /// its own panel.
+    pub(crate) fn asked(&self, step: &Step, seats: u16, given: usize, groups: u16) -> Option<u16> {
         let role = self.role(step)?;
         if role.seats.1 == 1 {
             return Some(1);
@@ -181,7 +182,9 @@ impl Format {
         match step.who.scope {
             Scope::All => Some(many),
             Scope::Draw(n) => Some(n.saturating_sub(u16::try_from(given).ok()?).min(many)),
-            Scope::Panel => role.panel_size(many),
+            Scope::Panel => (0..groups)
+                .map(|group| role.panel_size(many / groups + u16::from(group < many % groups)))
+                .sum(),
         }
     }
 }

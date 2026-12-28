@@ -27,6 +27,7 @@ fn open(seats: u16, width: u16, options: &'static [&'static str]) -> Open<'stati
         seats,
         width,
         ruling: false,
+        groups: 1,
         stay: false,
         again: false,
         door: Door::Terminal,

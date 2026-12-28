@@ -18,6 +18,7 @@ pub const RULES: u32 = 2;
 pub const MAIN: TrackId = TrackId { panel: 0, grp: 0 };
 pub const SLOT: &str = "";
 pub(crate) const MOST_WIDTH: u16 = 50;
+pub(crate) const MOST_GROUPS: u16 = 3;
 const CHUNK: usize = 64;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -57,9 +58,25 @@ pub struct Roster {
     /// The item that each seat defends, if a step of the format deals them.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub sides: BTreeMap<SeatId, OptionId>,
+    /// The number of blind groups. A row that does not name it has one.
+    #[serde(default = "one", skip_serializing_if = "is_one")]
+    pub groups: u16,
+}
+
+fn one() -> u16 {
+    1
+}
+
+fn is_one(n: &u16) -> bool {
+    *n == 1
 }
 
 impl Roster {
+    /// The group of a seat, from 1. No row can change it later.
+    pub fn group(&self, seat: SeatId) -> u16 {
+        (seat.get() - 1) % self.groups + 1
+    }
+
     /// A role with one seat has the last seat.
     pub(crate) fn role_seats(&self, format: &Format, step: &Step) -> &[SeatId] {
         let single = usize::from(format.single_seats());
@@ -126,6 +143,19 @@ pub struct Start {
     pub facts: Deal,
     pub debts: Vec<Debt>,
     pub discussion: Vec<EntryNo>,
+    /// The deals of the groups after the first one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub more: Vec<Deal>,
+}
+
+impl Start {
+    /// The deal of a group. The first group has `facts`.
+    pub fn deal(&self, group: u16) -> Option<&Deal> {
+        match usize::from(group).checked_sub(2) {
+            None => Some(&self.facts),
+            Some(index) => self.more.get(index),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -479,6 +509,7 @@ fn check_start(talk: &Talk, place: Place, plan: &Start) -> Result<(), ApplyError
             .iter()
             .any(|seat| !talk.seats.contains_key(seat))
         || plan.holds.iter().any(|seat| !plan.eligible.contains(seat))
+        || plan.more.len() + 1 != usize::from(roster.groups)
     {
         return Err(ApplyError::Row);
     }
@@ -667,6 +698,7 @@ pub(crate) fn apply_saved(talk: &mut Talk, entry: Saved) -> Result<(), ApplyErro
             if (row.place.run, row.place.step, row.place.lap) != (0, 1, 1)
                 || !(low..=high).contains(&count)
                 || !(1..=MOST_WIDTH).contains(&roster.width)
+                || !(1..=MOST_GROUPS).contains(&roster.groups)
                 || roster.seats.iter().collect::<BTreeSet<_>>().len() != usize::from(count)
                 || !roster.sides_fit(&talk.format)
                 || roster.format_sum

@@ -1081,6 +1081,7 @@ impl Session {
                 options: &options,
                 seats: open.seats,
                 width: open.width,
+                groups: 1,
                 ruling: open.ruling,
                 stay: open.stay,
                 again: open.again,
