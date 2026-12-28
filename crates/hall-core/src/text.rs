@@ -391,10 +391,14 @@ pub struct Join(Vec<OptionId>);
 impl Join {
     /// The order of the letters plays no role.
     pub fn parse(text: &str) -> Option<Self> {
-        let mut options: Vec<_> = text
-            .split('=')
-            .map(OptionId::parse)
-            .collect::<Option<_>>()?;
+        Self::new(
+            text.split('=')
+                .map(OptionId::parse)
+                .collect::<Option<_>>()?,
+        )
+    }
+
+    pub(crate) fn new(mut options: Vec<OptionId>) -> Option<Self> {
         options.sort_unstable();
         (options.len() > 1).then_some(Self(options))
     }
