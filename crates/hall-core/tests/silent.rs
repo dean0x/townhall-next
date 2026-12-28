@@ -203,8 +203,8 @@ fn a_talk_with_only_silent_seats_ends_with_too_few() {
     let mut option = Play::open(3, false, 1);
     option.pass_due();
     for (mut play, step, name) in [
-        (Play::open(3, false, 1), 1, "fact"),
-        (option, 2, "option"),
+        (Play::open(3, false, 1), 1, "facts"),
+        (option, 2, "options"),
         (vote(), 3, "first vote"),
         (objections(), 4, "objections, round 1 of 2"),
     ] {
@@ -215,7 +215,7 @@ fn a_talk_with_only_silent_seats_ends_with_too_few() {
         silent(&mut play, 3);
         assert_eq!(outcome(&play), Some(Outcome::TooFew), "{name}");
         let line = format!("No answer in step {step} ({name}): s1, s2, s3.");
-        assert!(show(&play, Request::Result(())).contains(&line));
+        assert!(show(&play, Request::ResultDetails(())).contains(&line));
         replay(&play.talk);
         let text = "Ask each seat again.";
         let again = play.send(Input::Order(GiveOrder {
@@ -223,7 +223,7 @@ fn a_talk_with_only_silent_seats_ends_with_too_few() {
             track: MAIN,
             actor: Control::Terminal,
             text,
-            from: Some(["fact", "option", "first", "object"][usize::from(step) - 1]),
+            from: Some(["facts", "options", "first_vote", "objections"][usize::from(step) - 1]),
             retire: None,
         }));
         assert_eq!(again.exit(), 0);
@@ -322,13 +322,13 @@ fn the_views_name_who_saved_the_act() {
         run: 0,
         step: 1,
         lap: 1,
-        name: "fact".into(),
+        name: "facts".into(),
         seats: vec![seat(3), seat(4), seat(5)],
         by_lead: vec![seat(4)],
         by_person: vec![seat(5)],
     };
     assert_eq!(play.talk.no_answers(MAIN), [expected]);
-    let line = "No answer in step 1 (fact): s3, s4, s5. The lead saved this for s4. A person saved this for s5.\n";
+    let line = "No answer in step 1 (facts): s3, s4, s5. The lead saved this for s4. A person saved this for s5.\n";
     assert!(show(&play, Request::Due(())).contains(line));
     let why = show(&play, Request::Why(None));
     for (id, n, who) in [
@@ -336,7 +336,7 @@ fn the_views_name_who_saved_the_act() {
         (by_person, 5, "person, terminal"),
     ] {
         let line =
-            format!("{id} silent: s{n} gives no answer in step 1 (fact). Saved by: {who}.\n");
+            format!("{id} silent: s{n} gives no answer in step 1 (facts). Saved by: {who}.\n");
         assert!(why.contains(&line), "{why}");
     }
 }

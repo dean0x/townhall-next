@@ -3,14 +3,16 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use rustix::process::{Pid, Signal, getpgid, kill_process, kill_process_group, test_kill_process};
 
-// It needs lsof, and not each Linux system has it.
+// They need lsof, and not each Linux system has it.
+#[cfg(target_os = "macos")]
+pub mod killed;
 #[cfg(target_os = "macos")]
 mod second_agent;
 
@@ -22,7 +24,7 @@ const QUESTION: &str =
     "How do we water the office plants in summer: with a weekly list, or by one person?";
 const OPTIONS: [&str; 2] = ["Use a weekly list.", "One person does it."];
 const ORDER: &str = "The plan must also work in a week with a public holiday.";
-const MODELS: [&str; 8] = [
+const ALL_SEATS: [&str; 10] = [
     "--claude",
     "opus=1",
     "--claude",
@@ -31,6 +33,8 @@ const MODELS: [&str; 8] = [
     "haiku=1",
     "--codex",
     "default=1",
+    "--width",
+    "4",
 ];
 const SEATS: usize = 4;
 const FIRST_VOTE: u64 = 3;
@@ -57,7 +61,10 @@ const REPORTS: [&str; 5] = [
     "An order came before this answer.",
     "The hall ended this agent,",
 ];
+const PAUSE: &str = "HALL_TEST_PAUSE_MS";
 const WAITS: &str = "An agent of the earlier runner still works on ";
+/// The most starts that one launcher records.
+const LAUNCHES: usize = 100;
 /// The folder of the refused answers, in the output folder. They can have words of seats.
 const REFUSED: &str = "refused";
 
@@ -65,10 +72,19 @@ const REFUSED: &str = "refused";
 struct Runner {
     process: Process,
     out: PathBuf,
+    /// The folder in which a launcher records each agent, if the test put one before the program.
+    launches: Option<PathBuf>,
 }
 
 impl Runner {
-    fn start(permit: &Permit, stage: &Stage, talk: &Talk, name: &str) -> Run<Self> {
+    fn start(
+        permit: &Permit,
+        stage: &Stage,
+        talk: &Talk,
+        name: &str,
+        seats: &[&str],
+        launches: Option<&Path>,
+    ) -> Run<Self> {
         let out = permit.out.join(name);
         let file = private(&out).unwrap();
         let cap = permit.cap.to_string();
@@ -76,21 +92,17 @@ impl Runner {
         stage.environment(&mut command);
         command
             .args(["run", &talk.id])
-            .args(MODELS)
-            .args([
-                "--width",
-                "4",
-                "--starts",
-                &cap,
-                "--details",
-                "--lead",
-                &talk.lead,
-            ])
+            .args(seats)
+            .args(["--starts", &cap, "--details", "--lead", &talk.lead])
             .env("HALL_TEST_REFUSED", permit.out.join(REFUSED))
             .process_group(0)
             .stdin(Stdio::null())
             .stdout(file.try_clone().unwrap())
             .stderr(file);
+        // A stand-in that fails needs no long pause before its next start.
+        if let Some(time) = std::env::var_os(PAUSE) {
+            command.env(PAUSE, time);
+        }
         go_on()?;
         let child = command
             .spawn()
@@ -98,6 +110,7 @@ impl Runner {
         Ok(Self {
             process: Process(child),
             out,
+            launches: launches.map(Path::to_path_buf),
         })
     }
 
@@ -109,7 +122,12 @@ impl Runner {
         self.process.0.try_wait().unwrap().is_some()
     }
 
+    /// The programs that this runner started and that still live. With a launcher these are the
+    /// agents of each runner that used it.
     fn children(&self) -> HashSet<Pid> {
+        if let Some(folder) = &self.launches {
+            return launched(folder);
+        }
         let out = tool("pgrep", &["-P", &self.pid().as_raw_nonzero().to_string()]);
         text(&out.unwrap().stdout).lines().filter_map(pid).collect()
     }
@@ -131,6 +149,18 @@ impl Drop for Runner {
             agents.into_iter().for_each(end_group);
         }
     }
+}
+
+/// The agents that a launcher recorded and that still work. The memory of one that ended by itself
+/// is in its file.
+fn launched(folder: &Path) -> HashSet<Pid> {
+    let file = |n: usize, end: &str| fs::read_to_string(folder.join(format!("{n}.{end}")));
+    (1..=LAUNCHES)
+        .map_while(|n| Some((n, file(n, "pid").ok()?)))
+        .filter(|(n, _)| !file(*n, "memory").is_ok_and(|text| !text.is_empty()))
+        .filter_map(|(_, text)| pid(&text))
+        .filter(|&pid| is_alive(pid))
+        .collect()
 }
 
 /// Run a program of the system.
@@ -263,19 +293,24 @@ struct Orphans {
 }
 
 impl Orphans {
-    /// Kill a runner alone. Nothing if it has no child at this moment.
-    fn of(runner: &mut Runner, talk: &Talk) -> Option<Self> {
+    /// Kill a runner alone. Nothing if it has no child at this moment. With `needs_lock`, a child
+    /// must also hold the lock of a seat: a check of the program holds none.
+    fn of(runner: &mut Runner, talk: &Talk, needs_lock: bool) -> Option<Self> {
         // A runner that stands still starts no agent that this list does not have.
         let _ = kill_process(runner.pid(), Signal::STOP);
         let children = runner.children();
-        if children.is_empty() {
+        let mut held = locks(talk, &children);
+        if children.is_empty() || needs_lock && held.is_empty() {
             let _ = kill_process(runner.pid(), Signal::CONT);
             return None;
         }
-        let mut held = locks(talk, &children);
+        let name = |pid| match &runner.launches {
+            Some(_) => "codex".into(),
+            None => command(pid),
+        };
         let all = children
             .into_iter()
-            .map(|pid| Orphan::new(pid, command(pid), held.remove(&pid)))
+            .map(|pid| Orphan::new(pid, name(pid), held.remove(&pid)))
             .collect();
         runner.process.kill();
         Some(Self {
@@ -324,7 +359,7 @@ impl Orphans {
             if orphan.bare >= 2 && age >= HELPER {
                 return Err(format!(
                     "Safety: the program {} of the killed runner, {}, still lives {:.1} s after the kill and has no lock.",
-                    command(orphan.pid),
+                    orphan.command,
                     orphan.name(),
                     age.as_secs_f64()
                 ));
@@ -386,7 +421,7 @@ impl Rehearsal<'_> {
             return Err("Safety: the runner went above the cap of starts.".into());
         }
         if Instant::now() > self.end {
-            return Err("The rehearsal reached its time limit.".into());
+            return Err("The test reached its time limit.".into());
         }
         sleep(time);
         Ok(())
@@ -406,7 +441,7 @@ impl Rehearsal<'_> {
             if self.step().0 != FIRST_VOTE {
                 continue;
             }
-            if let Some(orphans) = Orphans::of(runner, &self.talk) {
+            if let Some(orphans) = Orphans::of(runner, &self.talk, false) {
                 self.course.is_killed = true;
                 return Ok(Some(orphans));
             }
@@ -472,7 +507,10 @@ pub fn run(permit: &mut Permit) -> Run<()> {
         end: Instant::now() + LIMIT,
         course: Course::default(),
     };
-    let mut first = Runner::start(permit, &play.stage, &play.talk, "runner-1.txt")?;
+    let start = |play: &Rehearsal<'_>, name: &str| {
+        Runner::start(permit, &play.stage, &play.talk, name, &ALL_SEATS, None)
+    };
+    let mut first = start(&play, "runner-1.txt")?;
     let mut outputs = vec![first.out.clone()];
     let mut result = Ok(());
     match play.first_part(&mut first) {
@@ -483,8 +521,7 @@ pub fn run(permit: &mut Permit) -> Run<()> {
                 "The test killed the first runner in the first vote, with {} living children.",
                 orphans.all.len()
             );
-            let second = Runner::start(permit, &play.stage, &play.talk, "runner-2.txt");
-            result = second.and_then(|mut second| {
+            result = start(&play, "runner-2.txt").and_then(|mut second| {
                 outputs.push(second.out.clone());
                 play.second_part(&mut second, &mut orphans)
             });
@@ -503,40 +540,9 @@ pub fn run(permit: &mut Permit) -> Run<()> {
 /// Print the summary. Then fail if an output has a text that it must not have.
 fn show(play: &Rehearsal<'_>, texts: &[String]) -> Run<()> {
     let id = &play.talk.id;
-    let mut models: BTreeMap<String, (u64, Option<f64>)> = BTreeMap::new();
-    for (i, text) in texts.iter().enumerate() {
-        println!("Runner {}:", i + 1);
-        for line in text.lines().filter(|line| is_event(line)) {
-            println!("  {}", hide(public(line), id));
-        }
-        // A killed runner prints no totals. Then only its saved answers have numbers.
-        let is_total = |line: &&str| line.starts_with("claude ") || line.starts_with("codex ");
-        let totals: Vec<_> = text.lines().filter(is_total).collect();
-        let saved = text.lines().filter(|line| line.contains(": Saved as e"));
-        let lines: Vec<_> = if totals.is_empty() {
-            saved.collect()
-        } else {
-            totals
-        };
-        for line in lines {
-            let model = line.split(':').next().unwrap_or_default();
-            let model = model.split_once(' ').map_or(model, |(seat, rest)| {
-                if seat.starts_with('s') { rest } else { model }
-            });
-            let sum = models.entry(model.to_owned()).or_default();
-            let (tokens, price) = usage(line);
-            sum.0 += tokens.unwrap_or(0);
-            if let Some(price) = price {
-                *sum.1.get_or_insert(0.0) += price;
-            }
-        }
-    }
+    let models = show_events(texts, id);
     let all = texts.concat();
     let count = |part: &str| all.lines().filter(|line| line.contains(part)).count();
-    let waits = texts.last().map_or(0, |text| {
-        text.lines().filter(|line| line.contains(WAITS)).count()
-    });
-    println!("Lines about an agent of the earlier runner: {waits}.");
     match play.course.order {
         Some((starts, ballots)) => println!(
             "The order came in the last vote after {starts} starts, with {ballots} saved ballots. {} starts followed.",
@@ -566,7 +572,55 @@ fn show(play: &Rehearsal<'_>, texts: &[String]) -> Run<()> {
         "Starts with no line (ended by the kill, the order or a close, or a check of Codex): {}.",
         play.starts().saturating_sub(reported)
     );
-    for (model, (tokens, price)) in &models {
+    show_totals(play, texts, &models);
+    let result = play.stage.view(&["result", id]);
+    println!("{}", hide(result.lines().next().unwrap_or_default(), id));
+    check(play, &all, &result)
+}
+
+/// The tokens and the price of each model.
+type Models = BTreeMap<String, (u64, Option<f64>)>;
+
+/// Print the lines about seats of each runner, and add up its numbers.
+fn show_events(texts: &[String], id: &str) -> Models {
+    let mut models = Models::new();
+    for (i, text) in texts.iter().enumerate() {
+        println!("Runner {}:", i + 1);
+        for line in text.lines().filter(|line| is_event(line)) {
+            println!("  {}", hide(public(line), id));
+        }
+        // A killed runner prints no totals. Then only its saved answers have numbers.
+        let is_total = |line: &&str| line.starts_with("claude ") || line.starts_with("codex ");
+        let totals: Vec<_> = text.lines().filter(is_total).collect();
+        let saved = text.lines().filter(|line| line.contains(": Saved as e"));
+        let lines: Vec<_> = if totals.is_empty() {
+            saved.collect()
+        } else {
+            totals
+        };
+        for line in lines {
+            let model = line.split(':').next().unwrap_or_default();
+            let model = model.split_once(' ').map_or(model, |(seat, rest)| {
+                if seat.starts_with('s') { rest } else { model }
+            });
+            let sum = models.entry(model.to_owned()).or_default();
+            let (tokens, price) = usage(line);
+            sum.0 += tokens.unwrap_or(0);
+            if let Some(price) = price {
+                *sum.1.get_or_insert(0.0) += price;
+            }
+        }
+    }
+    let waits = texts.last().map_or(0, |text| {
+        text.lines().filter(|line| line.contains(WAITS)).count()
+    });
+    println!("Lines about an agent of the earlier runner: {waits}.");
+    models
+}
+
+/// Print the numbers of each model, and the number of starts.
+fn show_totals(play: &Rehearsal<'_>, texts: &[String], models: &Models) {
+    for (model, (tokens, price)) in models {
         let price = price.map_or("no cost reported".into(), |price| {
             format!("${price:.4} as reported")
         });
@@ -582,12 +636,14 @@ fn show(play: &Rehearsal<'_>, texts: &[String]) -> Run<()> {
         play.starts(),
         play.permit.cap
     );
-    let result = play.stage.view(&["result", id]);
-    println!("{}", hide(result.lines().next().unwrap_or_default(), id));
+}
 
+/// Fail if the output of a runner or a view has a text that it must not have.
+fn check(play: &Rehearsal<'_>, all: &str, result: &str) -> Run<()> {
+    let id = &play.talk.id;
     let log = Log::read(&play.stage.keep_log(play.permit, "log"), id);
     println!("Saved kinds: {:?}.", log.kinds());
-    if log.shown_in(&all).is_some() || all.contains(&format!("{id}-")) {
+    if log.shown_in(all, result).is_some() || all.contains(&format!("{id}-")) {
         return Err("Safety: the output of a runner has a word or a text of the talk.".into());
     }
     if log.shows_ballot(&play.course.views) {

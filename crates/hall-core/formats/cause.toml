@@ -1,0 +1,64 @@
+format  = "cause"
+version = 1
+purpose = "Find the most likely cause of a failure, and the test that can show it wrong."
+limit   = "4h"
+laps    = 2
+
+[roles.member]
+seats     = [3, 50]
+panel     = 5
+all_up_to = 7
+
+[[step]]
+name  = "events"
+kind  = "collect"
+who   = "member"
+brief = "Write what happened, with the time and the source. One event in each text. Do not write a cause yet."
+say   = [{ kind = "event", max = 3, chars = 300 }]
+close = { when = "all", need = 2, limit = "15m", short = "stop" }
+
+[[step]]
+name  = "causes"
+kind  = "collect"
+who   = "member:12"
+brief = "Name one cause that explains the events. Then name a test that can show it wrong. If your cause is in the list, pass."
+show  = ["cause", "event"]
+say   = [{ kind = "cause", max = 1, chars = 400 }]
+close = { when = "all", need = 1, given = true, limit = "15m", short = "stop" }
+
+[[step]]
+name  = "first_vote"
+kind  = "vote"
+who   = "member"
+brief = "Give each cause a number from 0 to 10. 10 = it explains all events. Give your reason."
+show  = ["cause", "event"]
+say   = [{ kind = "score", form = "score", on = "cause", range = [0, 10], because = { kind = "event", max = 3 }, reason = 300 }]
+close = { when = "all", need = 2, limit = "10m", short = "stop" }
+
+[[step]]
+name  = "objections"
+kind  = "discuss"
+who   = "member:panel"
+brief = [
+  "Name an event that a cause does not explain, or a test that it already failed. Or pass.",
+  "Answer the objections that are given to you. Say it if an objection is right.",
+]
+show  = ["objection", "answer", "cause", "event"]
+say   = [
+  { lap = 1, kind = "objection", effect = "against", to = "cause", max = 2, chars = 300, because = { kind = "event", max = 1 } },
+  { lap = 2, kind = "answer", effect = "answer", to = "objection", max = "debts", chars = 300, because = { kind = "event", max = 1 } },
+]
+close = { when = "all", need = 0, limit = "10m", short = "go_on" }
+again = { to = "objections", while = "new" }
+
+[[step]]
+name  = "last_vote"
+same  = "first_vote"
+brief = "Read the objections and the answers. Then give each cause a number from 0 to 10 again. You can keep your vote or change it."
+show  = ["objection", "answer", "cause", "event"]
+close = { when = "all", need = "half", limit = "10m", short = "stop" }
+
+[result]
+count = "points"
+shift = ["first_vote", "last_vote"]
+lists = ["against", "open_objections", "facts_not_shown"]

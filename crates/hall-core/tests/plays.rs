@@ -5,13 +5,14 @@ mod support;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
-use hall_core::engine::{Control, Input, Planned, Refusal, Reply, Rule, Say};
+use hall_core::engine::{Control, Input, Open, Planned, Refusal, Reply, Rule, Say};
 use hall_core::entry::{
-    Action, Arrival, Door, Draft, Entry, EntryNo, PartKey, Place, SeatId, TrackId,
+    Action, Arrival, Data as Saved, Door, Draft, Entry, EntryNo, PartKey, Place, SeatId, TrackId,
 };
+use hall_core::format::Format;
 use hall_core::talk::{Act, ApplyError, MAIN, Outcome, Payload, Talk, apply};
 use hall_core::text::{AnswerInput, OptionId};
-use hall_core::view::{CliCard, Data, Output, Request, SeatCard, Viewer, render};
+use hall_core::view::{CliCard, Data, Output, ReadEntry, Request, SeatCard, Viewer, render};
 use support::{KEY, Play, replay, rid, seat};
 
 fn first(seats: u16, ruling: bool) -> Play {
@@ -162,25 +163,98 @@ fn saved_tracks_and_slots_keep_distinct_acts_and_closes() {
 }
 
 #[test]
-fn replay_refuses_an_unknown_rules_number_without_a_change() {
+fn replay_refuses_a_row_with_another_rules_number_without_a_change() {
+    for (number, other) in [(1, 0), (1, 2), (2, 1), (2, 3)] {
+        let play = under_rules(number);
+        let format = play.talk.format().clone();
+        let mut target = Talk::saved(play.talk.id().clone(), format, number).unwrap();
+        let before = target.clone();
+        let open = play.talk.entries().next().unwrap();
+        let mut row = open.row.clone();
+        row.data.rules = other;
+        let entry = Entry {
+            row,
+            n: open.n,
+            hash: Some([1; 32]),
+            sum: [2; 32],
+        };
+        assert_eq!(
+            apply(&mut target, entry, open.body.clone()),
+            Err(ApplyError::Rules)
+        );
+        assert!(target == before, "A row with {other} changed the state");
+    }
+}
+
+/// An open talk with a saved rules number.
+fn under_rules(number: u32) -> Play {
+    let mut play = Play::open(3, false, 3);
+    let format = play.talk.format().clone();
+    play.talk = Talk::saved(play.talk.id().clone(), format, number).unwrap();
+    let reply = play.send(Input::Open(Open {
+        id: rid("open"),
+        question: "Where does the path go?",
+        options: &["North", "South"],
+        seats: 3,
+        width: 3,
+        ruling: false,
+        stay: false,
+        again: false,
+        door: Door::Terminal,
+    }));
+    assert_eq!(reply.exit(), 0);
+    play
+}
+
+#[test]
+fn a_talk_keeps_its_rules_number_in_each_row_and_page() {
+    for number in [1, 2] {
+        let mut play = under_rules(number);
+        let question = Request::ReadEntry(ReadEntry {
+            id: play.talk.question().unwrap(),
+            word: "seat",
+        });
+        let entry = render(&play.talk, MAIN, Viewer::Seat(seat(1)), question).unwrap();
+        for page in [entry.page, relay(&play, seat(2), Duration::ZERO).page] {
+            assert_eq!(page.unwrap().shown.version, number);
+        }
+        play.show(2, vec![]);
+        for (step, lap) in [(1, 1), (2, 1), (3, 1), (4, 1), (4, 2), (5, 1)] {
+            advance(&mut play, step, lap);
+        }
+        end(&play, Outcome::Answered);
+        let mut rows = play.talk.entries();
+        assert!(rows.all(|row| row.row.data.rules == number));
+    }
+}
+
+#[test]
+fn a_new_talk_has_rules_number_2() {
     let play = Play::open(3, false, 3);
-    let mut target = Talk::new(play.talk.id().clone(), play.talk.format().clone());
-    let before = target.clone();
-    let open = play.talk.entries().next().unwrap();
-    let mut row = open.row.clone();
-    row.data.rules = 0;
-    let entry = Entry {
-        row,
-        n: open.n,
-        hash: Some([1; 32]),
-        sum: [2; 32],
-    };
-    assert_eq!(
-        apply(&mut target, entry, open.body.clone()),
-        Err(ApplyError::Rules)
+    let mut rows = play.talk.entries();
+    assert!(rows.all(|row| row.row.data.rules == 2));
+}
+
+#[test]
+fn an_open_row_with_an_unknown_field_is_refused() {
+    let row = format!(
+        "rules = 2\n[value.Open]\nseats = [1, 2, 3]\nwidth = 3\nruling = false\nstay = false\n\
+        run_limit = {{ secs = 60, nanos = 0 }}\nformat_sum = {:?}\n",
+        [0; 32]
     );
-    assert!(target == before, "An old rules number changed the state");
-    replay(&play.talk);
+    assert!(toml::from_str::<Saved<Payload>>(&row).is_ok());
+    let error = toml::from_str::<Saved<Payload>>(&format!("{row}groups = 2\n"));
+    assert!(error.unwrap_err().message().contains("`groups`"));
+}
+
+#[test]
+fn a_talk_with_an_unknown_rules_number_does_not_begin() {
+    let play = Play::open(3, false, 3);
+    for number in [0, 3, u32::MAX] {
+        let format = play.talk.format().clone();
+        let talk = Talk::saved(play.talk.id().clone(), format, number);
+        assert_eq!(talk.err(), Some(ApplyError::Rules), "{number}");
+    }
 }
 
 const NORTH: &str = "score A=8 B=3\nNorth is level.";
@@ -209,13 +283,13 @@ fn end(play: &Play, outcome: Outcome) {
     replay(&play.talk);
 }
 
-fn rule(play: &mut Play, run: u32, choice: u8) -> Reply {
+fn rule(play: &mut Play, run: u32, choice: &str) -> Reply {
     play.send(Input::Rule(Rule {
         id: rid("pick"),
         track: MAIN,
         actor: Control::Terminal,
         run,
-        choice: OptionId::new(choice),
+        choice: OptionId::parse(choice),
         reason: "Use the route on public land.",
     }))
 }
@@ -223,7 +297,7 @@ fn rule(play: &mut Play, run: u32, choice: u8) -> Reply {
 #[test]
 fn late_rulings_and_orders_for_the_wrong_step_do_not_change_the_talk() {
     let mut play = first(3, true);
-    assert_eq!(play.order(Some("last")), Refusal::OrderStep.into());
+    assert_eq!(play.order(Some("last_vote")), Refusal::OrderStep.into());
     ballots(&mut play, 3, NORTH);
     play.pass_due();
     let used = play.code(1);
@@ -242,7 +316,7 @@ fn late_rulings_and_orders_for_the_wrong_step_do_not_change_the_talk() {
     ));
     let before = play.talk.clone();
     assert_eq!(
-        rule(&mut play, 0, b'A'),
+        rule(&mut play, 0, "A"),
         Refusal::WrongRun { current: 1 }.into()
     );
     assert_eq!(play.say(&unused, NORTH).exit(), 4);
@@ -250,7 +324,7 @@ fn late_rulings_and_orders_for_the_wrong_step_do_not_change_the_talk() {
     assert!(play.talk == before, "A stale request changed the talk");
     assert_eq!(play.talk.due(MAIN).unwrap().seats.len(), 3);
     let current = ballots(&mut play, 3, NORTH);
-    assert_eq!(rule(&mut play, 1, b'B').exit(), 0);
+    assert_eq!(rule(&mut play, 1, "B").exit(), 0);
     assert_eq!(
         play.talk
             .result(MAIN)
@@ -695,7 +769,7 @@ fn a_ruling_can_differ_without_altering_either_count() {
     play.pass_due();
     let last = scores(&mut play, &[(10, 2), (8, 4), (9, 3)]);
     assert!(result(&play).text.contains("no ruling yet"));
-    assert_eq!(rule(&mut play, 0, b'B').exit(), 0);
+    assert_eq!(rule(&mut play, 0, "B").exit(), 0);
     // First: (8+7+6, 3+4+5). Last: (10+8+9, 2+4+3). Divide each sum by three.
     count_by_hand(
         &play,
@@ -821,13 +895,13 @@ fn the_minority_keeps_its_fact_and_the_unanswered_objection() {
     };
     let minority = data.last.as_ref().unwrap().against.as_ref().unwrap();
     assert_eq!(minority.ballots, last[3..]);
-    assert_eq!(minority.option, OptionId::new(b'B').unwrap());
+    assert_eq!(minority.option, OptionId::parse("B").unwrap());
     assert_eq!(minority.fact, Some(fact));
     assert_eq!(data.open_objections, [debt]);
     // Five facts; the group saw one of them.
-    assert_eq!(data.facts_not_shown, 4);
+    assert_eq!(data.facts_not_shown, Some(4));
     let objection = &data.open_objection_texts[0];
-    assert_eq!(objection.option, OptionId::new(b'A').unwrap());
+    assert_eq!(objection.option, OptionId::parse("A"));
     assert_eq!(objection.text, format!("{debt} s1 | The gate has no ramp."));
     for part in [
         "Top of the last vote: A. 3 of 5 ballots give no option more points than A.\nView against: 2 prefer B.\n".into(),
@@ -845,4 +919,42 @@ fn the_minority_keeps_its_fact_and_the_unanswered_objection() {
     assert!(history.contains("The gate has no ramp."));
     assert!(history.contains("No seat changed its top options."));
     end(&play, Outcome::Answered);
+}
+
+fn vote_in(changes: &[(&str, &str)]) -> Play {
+    let mut source = Format::builtin("decision").unwrap().source().to_owned();
+    for (from, to) in changes {
+        assert!(source.contains(from), "{from}");
+        source = source.replace(from, to);
+    }
+    let format = Format::parse(&source).unwrap();
+    let mut play = Play::open_in(format, 3, false, 1, &["North", "South"]);
+    for n in 1..=3 {
+        play.cast(n, &format!("fact\nSource {n} has a map."));
+    }
+    play.pass_due();
+    play
+}
+
+#[test]
+fn a_talk_with_one_counted_vote_has_no_first_vote_to_compare() {
+    let mut play = vote_in(&[(
+        "shift = [\"first_vote\", \"last_vote\"]",
+        "shift = [\"last_vote\"]",
+    )]);
+    for n in 1..=3 {
+        play.cast(n, "score A=2 B=7\nSouth is dry.");
+    }
+    play.pass_due();
+    let card = play.talk.card(MAIN, seat(1), &KEY, false).unwrap();
+    assert_eq!(play.talk.current(MAIN).unwrap().0.step, 5);
+    assert_eq!((card.own_first, card.first_superseded), (None, false));
+    for n in 1..=3 {
+        play.cast(n, "score A=9 B=1\nNorth is near.");
+    }
+    let result = play.talk.result(MAIN).unwrap();
+    assert_eq!(result.outcome, Some(Outcome::Answered));
+    assert!(result.first.is_none());
+    assert!(result.last.is_some());
+    replay(&play.talk);
 }

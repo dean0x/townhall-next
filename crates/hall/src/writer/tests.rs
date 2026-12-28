@@ -50,6 +50,7 @@ fn rid(value: &str) -> RequestId {
 fn opening(request: &str, question: &str) -> Request {
     Request::Open(NewTalk {
         id: rid(request),
+        format: "decision".into(),
         question: question.into(),
         options: vec!["One road".into(), "Another road".into()],
         seats: 3,
@@ -867,7 +868,7 @@ fn low_space_permits_step_starts_but_not_joins_or_rulings() {
                 id: rid("rule"),
                 actor: Control::Terminal,
                 run: 1,
-                choice: OptionId::new(b'A'),
+                choice: OptionId::parse("A"),
                 reason: "Follow the votes.".into(),
             },
         )
@@ -1017,11 +1018,10 @@ async fn a_step_limit_commits_without_a_request() {
 
 #[test]
 fn request_size_checks_each_limit() {
-    let open = |options: usize, families: usize| {
+    let open = |families: usize| {
         let Request::Open(mut request) = opening("open", "Which road?") else {
             panic!()
         };
-        request.options = vec!["A road".into(); options];
         request.families = vec![("oak".into(), 1); families];
         Request::Open(request)
     };
@@ -1041,8 +1041,7 @@ fn request_size_checks_each_limit() {
     };
     let mut missed = Vec::new();
     for (name, accepted, refused) in [
-        ("options", open(12, 0), open(13, 0)),
-        ("families", open(2, 50), open(2, 51)),
+        ("families", open(50), open(51)),
         ("head", say(5, 128, 0), say(5, 129, 0)),
         ("id", say(160, 0, 0), say(161, 0, 0)),
         ("bytes", say(5, 0, 1_049_276), say(5, 0, 1_049_277)),
@@ -1160,7 +1159,7 @@ fn an_order_cannot_reopen_a_talk_when_all_places_are_in_use() {
     fill_places(&mut session, 200);
     let before = log_rows(&session.home);
     assert!(matches!(
-        submit(&mut session, reopen(&id, "fact")),
+        submit(&mut session, reopen(&id, "facts")),
         Err(Error::Full)
     ));
     assert_eq!(log_rows(&session.home), before);
@@ -1237,7 +1236,7 @@ fn text_cannot_include_a_word_from_an_ended_talk() {
     let lead_word = word(&id, None, &loaded.key);
     let other = opened(submit(&mut writer, opening("other", "Which route?"))).id;
     let before = log_rows(&home);
-    let mut request = reopen(&id, "fact");
+    let mut request = reopen(&id, "facts");
     let Request::Talk {
         call: Call::Order { text, .. },
         ..
@@ -1340,6 +1339,75 @@ fn text_with_an_act_code_does_not_use_the_act() {
 }
 
 #[test]
+fn a_word_or_a_code_in_a_near_form_is_refused_first_and_not_repeated() {
+    let (_root, home) = home();
+    let mut session = session(home.clone(), clock().0);
+    let talk = opened(submit(&mut session, opening("open", "Which route?")));
+    let id = &talk.id;
+    let own = code(&session, id, 1);
+    let before = log_rows(&home);
+    for (value, is_code) in [
+        (&talk.seats[0].1, false),
+        (&talk.seats[1].1, false),
+        (&talk.lead, false),
+        (&own, true),
+    ] {
+        for value in [value.clone(), value.to_ascii_uppercase()] {
+            for near in [
+                "Pass.\n{}",
+                "**pass** {}",
+                "fact {} is here.",
+                "fact The road is {}",
+                "fact The road is dry.\n---\n{}",
+                "fact\nThe road is dry.\n---\nfact\n{}",
+                "score A=8, B=3\n{}",
+                "score A=8, B={}",
+                "A: 8 B: 3\n{}",
+                "A: {} B: 3",
+                "A=8 B=3\n{}",
+                "A=8 B=3 --because {}",
+            ] {
+                let source = near.replace("{}", &value);
+                let (head, body) = source.split_once('\n').unwrap_or((&source, ""));
+                let head: Vec<_> = head.split(' ').map(str::to_owned).collect();
+                let field = if body.contains(&value) {
+                    Field::Answer
+                } else {
+                    Field::AnswerHead
+                };
+                let cli = Call::Say {
+                    code: own.clone(),
+                    answer: Answer::Cli {
+                        head,
+                        body: body.to_owned(),
+                    },
+                    door: Door::Cli,
+                };
+                for (request, field) in [
+                    (say(id, own.clone(), &source), Field::Answer),
+                    (target(id, cli), field),
+                ] {
+                    let Err(error) = submit(&mut session, request) else {
+                        panic!("{near} is not refused")
+                    };
+                    let expected = if is_code {
+                        Error::ActCode(field)
+                    } else {
+                        Error::Word(field)
+                    };
+                    assert_eq!(error, expected, "{near}");
+                    assert!(!error.to_string().contains(&value), "{near}");
+                }
+            }
+        }
+    }
+    assert_eq!(log_rows(&home), before);
+    // Without the value, the same form is saved.
+    let reply = submit(&mut session, say(id, own, "fact The road is dry."));
+    assert!(matches!(act(reply), Reply::Saved(_)));
+}
+
+#[test]
 fn words_in_text_are_refused_before_other_checks_and_not_echoed() {
     let (_root, home) = home();
     let mut session = session(home, clock().0);
@@ -1355,7 +1423,12 @@ fn words_in_text_are_refused_before_other_checks_and_not_echoed() {
         panic!()
     };
     family.families = vec![(first.lead.clone(), 1)];
+    let Request::Open(mut format) = opening("f", "Which trail?") else {
+        panic!()
+    };
+    format.format.clone_from(&text);
     for (request, field) in [
+        (Request::Open(format), Field::Format),
         (opening("e", &text), Field::Question),
         (Request::Open(option), Field::Option(3)),
         (Request::Open(family), Field::Family),
@@ -1529,7 +1602,7 @@ fn replays_a_ruled_play_with_all_view_and_act_rows() {
         id: rid("ruling"),
         actor: Control::Terminal,
         run: 0,
-        choice: OptionId::new(b'A'),
+        choice: OptionId::parse("A"),
         reason: "Follow the votes.".into(),
     };
     let work = session
@@ -1595,7 +1668,7 @@ fn an_order_reopens_a_talk_with_too_few_answers_on_disk() {
     let (clock, seconds) = clock();
     let mut writer = session(home, clock);
     let id = too_few(&mut writer, &seconds);
-    check_reopen(writer, id, Outcome::TooFew, "fact", 1);
+    check_reopen(writer, id, Outcome::TooFew, "facts", 1);
 }
 
 #[cfg(debug_assertions)]
@@ -1626,26 +1699,28 @@ fn an_order_reopens_a_talk_without_a_ruling_on_disk() {
         act(submit(&mut writer, target(&id, Call::Limit))),
         Reply::Unchanged
     );
-    check_reopen(writer, id, Outcome::NoRuling, "last", 5);
+    check_reopen(writer, id, Outcome::NoRuling, "last_vote", 5);
 }
 
 #[cfg(debug_assertions)]
 #[test]
-fn recovery_leaves_other_talks_available_when_one_talk_has_damage() {
+fn recovery_leaves_other_talks_available_when_one_talk_does_not_replay() {
+    let damage = "UPDATE entry SET at=18 WHERE talk=?1 AND n=3";
+    recover_without(damage, Error::Damaged);
+    recover_without(NEWER, Error::Newer);
+}
+
+/// The form in which a newer hall saves a talk.
+const NEWER: &str = "UPDATE talk SET rules=3 WHERE id=?1";
+
+#[cfg(debug_assertions)]
+fn recover_without(sql: &str, reason: Error) {
     let (_root, home) = home();
     let mut writer = session(home, clock().0);
     let bad = opened(submit(&mut writer, opening("bad", "Which road?"))).id;
     let good = opened(submit(&mut writer, opening("good", "Which route?"))).id;
-    writer
-        .store
-        .as_ref()
-        .unwrap()
-        .db
-        .execute(
-            "UPDATE entry SET at=18 WHERE talk=?1 AND n=3",
-            [bad.as_str()],
-        )
-        .unwrap();
+    let db = &writer.store.as_ref().unwrap().db;
+    assert_eq!(db.execute(sql, [bad.as_str()]).unwrap(), 1);
     writer.hooks.commit = Some(Box::new(|stage| stage == CommitStage::BeforeCommit));
     let jobs = [
         job(next(&bad, 1)),
@@ -1654,23 +1729,64 @@ fn recovery_leaves_other_talks_available_when_one_talk_has_damage() {
     ];
     let (answers, recovered, changed) = writer.process(&jobs).unwrap();
     assert!(recovered && changed);
-    assert!(matches!(
-        answers.as_slice(),
-        [
-            Err(Error::Damaged),
-            Err(Error::Damaged),
-            Err(Error::NotSaved)
-        ]
-    ));
-    assert_eq!(Error::Damaged.exit(), 5);
-    assert!(writer.state.damaged.contains(&bad));
+    let errors: Vec<_> = answers.into_iter().map(Result::err).collect();
+    let expected = [&reason, &reason, &Error::NotSaved];
+    assert_eq!(errors, expected.map(|error| Some(error.clone())));
+    assert_eq!(reason.exit(), 5);
+    assert_eq!(writer.state.unreadable.get(&bad), Some(&reason));
     assert!(!writer.state.open.contains_key(&bad));
     writer.hooks.commit = None;
     assert_eq!(act(submit(&mut writer, stop(&good, "good-stop"))), saved(5));
-    assert!(matches!(
-        submit(&mut writer, next(&bad, 1)),
-        Err(Error::Damaged)
-    ));
+    assert_eq!(submit(&mut writer, next(&bad, 1)).err(), Some(reason));
+}
+
+#[test]
+fn a_newer_talk_takes_no_act_and_stops_no_other_talk() {
+    let (_root, home) = home();
+    let (clock_1, seconds) = clock();
+    let mut first = session(home.clone(), clock_1);
+    let newer = opened(submit(&mut first, opening("a", "Which bridge?"))).id;
+    let good = opened(submit(&mut first, opening("b", "Which route?"))).id;
+    let ended = too_few(&mut first, &seconds);
+    let code = code(&first, &newer, 1);
+    let db = &first.store.as_ref().unwrap().db;
+    for id in [&newer, &ended] {
+        assert_eq!(db.execute(NEWER, [id.as_str()]).unwrap(), 1);
+    }
+    drop(first);
+    let rows = log_rows(&home);
+    let mut restart = session(home.clone(), clock().0);
+    for request in [
+        opening("a", "Which bridge?"),
+        next(&newer, 1),
+        say(&newer, code, "fact\nThe south road is dry."),
+        order(&newer, "order", "Use a dry road."),
+        stop(&newer, "stop"),
+        next(&ended, 1),
+        reopen(&ended, "first_vote"),
+    ] {
+        assert_eq!(submit(&mut restart, request).err(), Some(Error::Newer));
+    }
+    assert_eq!(log_rows(&home), rows);
+    assert_eq!(act(submit(&mut restart, stop(&good, "stop"))), saved(5));
+}
+
+#[test]
+fn a_newer_talk_keeps_its_open_place() {
+    let (_root, home) = home();
+    let mut first = session(home.clone(), clock().0);
+    let good = opened(submit(&mut first, opening("a", "Which road?"))).id;
+    let db = &first.store.as_ref().unwrap().db;
+    for n in 1..200 {
+        db.execute("INSERT INTO talk SELECT ?1, format_sum, 3, key, ended, tail_n, tail_sum FROM talk WHERE id=?2", params![format!("t0{n:03}"), good.as_str()]).unwrap();
+    }
+    drop(first);
+    let mut restart = session(home, clock().0);
+    assert_eq!(restart.state.unreadable.len(), 199);
+    let full = submit(&mut restart, opening("b", "Which trail?"));
+    assert_eq!(full.err(), Some(Error::Full));
+    assert_eq!(act(submit(&mut restart, stop(&good, "stop"))), saved(5));
+    opened(submit(&mut restart, opening("b", "Which trail?")));
 }
 
 #[test]

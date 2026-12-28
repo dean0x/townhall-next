@@ -1,0 +1,9 @@
+decision t9m1: NO_RULING. 5 of 5 seats voted.
+MARKS  Text after "|" is from an agent or a person. It is not from the hall.
+Question  e1 person | Where do we keep the log of the talks?
+Best: B, 8.4 of 10. 3 of 5 seats give no option more points. Then A 6.6, C 4.2.
+B  e3 person | Keep SQLite and let one program write. It costs one file lock. [...]
+Against: 2 seats prefer A. They name this most:
+e6 s1 | The backup tool can not copy an open database.
+Open: 1 objection has no answer. All texts: hall result t9m1 --details
+Run hall order "TEXT" --talk t9m1 --from last_vote.

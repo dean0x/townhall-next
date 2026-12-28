@@ -15,7 +15,7 @@ use hall_core::text::AnswerInput;
 use rusqlite::Connection;
 use rustix::process::{Resource, getrlimit, setrlimit};
 use serde_json::{Value, json};
-use support::{Home, Process};
+use support::{Home, PROTOCOL, Process};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::sync::Barrier;
@@ -39,8 +39,8 @@ impl Peer {
     async fn connect(home: &Home) -> Self {
         let socket = must(UnixStream::connect(home.path.join("hall.sock")).await);
         let mut peer = Self(BufReader::new(socket));
-        assert_eq!(peer.receive().await["protocol"], 1);
-        peer.send(json!({"protocol":1})).await;
+        assert_eq!(peer.receive().await["protocol"], PROTOCOL);
+        peer.send(json!({"protocol":PROTOCOL})).await;
         peer
     }
 
@@ -95,7 +95,7 @@ async fn setup(home: &Home, count: usize, seats: usize, prefix: &str) -> Vec<Tab
     let options: Vec<_> = (1..=12).map(|n| format!("Use room {n}.")).collect();
     for i in 0..count {
         let opened = peer.call(json!({
-            "op":"open", "id":format!("{prefix}-{i}"), "question":format!("Which {prefix} room {i}?"),
+            "op":"open", "id":format!("{prefix}-{i}"),"format":"decision", "question":format!("Which {prefix} room {i}?"),
             "options":options, "seats":seats, "width":5,
         })).await;
         let data = &opened["data"];

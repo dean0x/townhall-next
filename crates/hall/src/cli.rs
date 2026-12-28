@@ -6,8 +6,9 @@ use std::io::{self, IsTerminal, Read, Write};
 use std::process::ExitCode;
 
 use hall_core::entry::{EntryNo, SeatId, TalkId};
+use hall_core::format::Format;
 use hall_core::integrity::forms;
-use hall_core::text::{self, Field, OptionId};
+use hall_core::text::{self, Field, Join, OptionId};
 
 use crate::host::{Error, Home};
 use crate::run::{self, Options};
@@ -22,6 +23,7 @@ enum Name {
     Read,
     Say,
     Open,
+    Format,
     Order,
     Rule,
     Stop,
@@ -102,7 +104,7 @@ const SPECS: &[Spec] = &[
     Spec::new(
         Name::Open,
         "open",
-        "decision <question> --seats <n> [--option <text>] [--width <n>] [--ruling] [--stay] [--family <name=n>] [--again]",
+        "<format> <question> --seats <n> [--option <text>] [--width <n>] [--ruling] [--stay] [--family <name=n>] [--again]",
         &[
             ("--seats", Value),
             ("--option", Repeat),
@@ -113,6 +115,7 @@ const SPECS: &[Spec] = &[
             ("--again", Switch),
         ],
     ),
+    Spec::new(Name::Format, "format", "", &[]),
     Spec::new(
         Name::Order,
         "order",
@@ -170,7 +173,12 @@ const SPECS: &[Spec] = &[
         "[<talk>] [--follow]",
         &[("--follow", Switch)],
     ),
-    Spec::new(Name::Result, "result", "<talk>", &[]),
+    Spec::new(
+        Name::Result,
+        "result",
+        "<talk> [--details] [--same <C=D>]",
+        &[("--details", Switch), ("--same", Repeat)],
+    ),
     Spec::new(Name::Why, "why", "<talk> [<entry>]", &[]),
     Spec::new(Name::Serve, "serve", "[--stop]", &[("--stop", Switch)]),
     Spec::new(Name::Verify, "verify", "[<talk>]", &[]),
@@ -190,13 +198,37 @@ fn help() -> String {
         );
     }
     lines.push("A pass takes no reason.".into());
+    lines.push(
+        "hall result shows the result for one minute. Add --details for all points and full texts. hall why shows each entry."
+            .into(),
+    );
+    lines.push(
+        "Add --same C=D to read two options as one. No vote changes, and nothing is saved.".into(),
+    );
+    lines.push("With hall run, --details only adds a line for each try.".into());
     lines.push("Add --json for one JSON answer.".into());
     lines.join("\n")
 }
 
+/// The built-in formats. The program knows them, so no process and no file is necessary.
+fn formats() -> Result<String, String> {
+    let mut text = String::new();
+    for name in Format::names() {
+        let format = Format::builtin(name).map_err(|error| error.to_string())?;
+        let (low, high) = format.seat_range();
+        text.push_str(&format!(
+            "{name}, {low} to {high} seats: {}\n",
+            format.purpose()
+        ));
+    }
+    text.push_str("Run hall open NAME QUESTION --seats N.\n");
+    Ok(text)
+}
+
 /// What one command line asks for.
 enum Action {
-    Help,
+    /// The program knows the answer itself.
+    Print(String),
     Send(Command),
     /// The client itself carries the talk. It makes many calls.
     Carry(Options),
@@ -208,7 +240,7 @@ pub fn run(args: &[OsString]) -> ExitCode {
     let response = match action {
         Ok(Action::Send(call)) => execute(call, json),
         Ok(Action::Carry(options)) => carry(options, json),
-        Ok(Action::Help) => Response::text(0, help()),
+        Ok(Action::Print(text)) => Response::text(0, text),
         Err(error) => error,
     };
     let exit = response.exit;
@@ -295,7 +327,7 @@ fn parse(
         command = words.next();
     }
     let Some(command) = command else {
-        return (Ok(Action::Help), json);
+        return (Ok(Action::Print(help())), json);
     };
     let selected = command.and_then(|word| SPECS.iter().find(|spec| spec.word == word));
     let fallback_json = words
@@ -480,7 +512,7 @@ fn build(
     terminal: bool,
 ) -> Result<Action, String> {
     let max = match name {
-        Name::Serve | Name::Help => 0,
+        Name::Serve | Name::Help | Name::Format => 0,
         Name::Read | Name::Open | Name::Rule | Name::Silent | Name::Why => 2,
         Name::Say => usize::MAX,
         _ => 1,
@@ -493,7 +525,8 @@ fn build(
     let word = || args.position(0, "seat word").map(str::to_owned);
     let id = String::new;
     Ok(Action::Send(match name {
-        Name::Help => return Ok(Action::Help),
+        Name::Help => return Ok(Action::Print(help())),
+        Name::Format => return formats().map(Action::Print),
         Name::Run => return options(args).map(Action::Carry),
         Name::Serve if args.has("--stop") => Command::ServeStop {},
         Name::Serve => Command::Serve {},
@@ -517,22 +550,18 @@ fn build(
             }
         }
         Name::Say => say(args, input, terminal)?,
-        Name::Open => {
-            if args.position(0, "format")? != "decision" {
-                return Err("Use the decision format.".into());
-            }
-            Command::Open {
-                id: id(),
-                question: args.position(1, "question")?.to_owned(),
-                options: args.values("--option").map(str::to_owned).collect(),
-                seats: args.number("--seats")?.ok_or("Give --seats.")?,
-                width: args.number("--width")?.unwrap_or(5),
-                ruling: args.has("--ruling"),
-                stay: args.has("--stay"),
-                again: args.has("--again"),
-                families: pairs(args.values("--family"), "--family")?,
-            }
-        }
+        Name::Open => Command::Open {
+            id: id(),
+            format: args.position(0, "format")?.to_owned(),
+            question: args.position(1, "question")?.to_owned(),
+            options: args.values("--option").map(str::to_owned).collect(),
+            seats: args.number("--seats")?.ok_or("Give --seats.")?,
+            width: args.number("--width")?.unwrap_or(5),
+            ruling: args.has("--ruling"),
+            stay: args.has("--stay"),
+            again: args.has("--again"),
+            families: pairs(args.values("--family"), "--family")?,
+        },
         Name::Order => Command::Order {
             talk: talk(args.value("--talk").ok_or("Give --talk.")?)?,
             id: id(),
@@ -554,14 +583,9 @@ fn build(
                 .split_once("-o")
                 .and_then(|(name, run)| Some((name, digits(run)?)))
                 .ok_or("Give the talk and run in one argument.")?;
-            let choice = match args.position(1, "option")? {
+            let choice = match args.position(1, "option letter or none")? {
                 "none" => None,
-                value => {
-                    let [letter] = value.as_bytes() else {
-                        return Err("Give an option letter or none.".into());
-                    };
-                    Some(OptionId::new(*letter).ok_or("Give an option letter or none.")?)
-                }
+                value => Some(OptionId::parse(value).ok_or("Give an option letter or none.")?),
             };
             Command::Rule {
                 talk: talk(name)?,
@@ -608,6 +632,14 @@ fn build(
         Name::Result => Command::Result {
             talk: args.talk(0)?,
             json,
+            details: args.has("--details"),
+            same: args
+                .values("--same")
+                .map(Join::parse)
+                .collect::<Option<_>>()
+                .ok_or(
+                    "Give two or more letters for --same, with = between them, for example C=D.",
+                )?,
         },
         Name::Why => Command::Why {
             talk: args.talk(0)?,
@@ -687,7 +719,7 @@ fn say(args: &Args<'_>, input: &mut impl Read, terminal: bool) -> Result<Command
 }
 
 fn body(input: &mut impl Read, terminal: bool, head: &[&str]) -> Result<String, String> {
-    if head == ["pass"] {
+    if matches!(head, [word] if text::is_pass(word)) {
         return Ok(String::new());
     }
     if terminal {

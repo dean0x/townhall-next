@@ -1,0 +1,369 @@
+//! A result that a reader sees with some options as one. Each expected number is counted by hand.
+#![cfg(test)]
+
+pub mod support;
+
+use hall_core::engine::{Control, Input, Reply, Rule, Stop};
+use hall_core::format::Format;
+use hall_core::talk::MAIN;
+use hall_core::text::{Join, OptionId};
+use hall_core::view::{Data, Output, Request, ResultForm, Same, Viewer, render};
+use support::{Play, replay, rid};
+
+const FORMS: [ResultForm; 3] = [ResultForm::Short, ResultForm::Details, ResultForm::Json];
+const WAYS: [&str; 5] = ["North", "South", "East", "West", "Wait"];
+
+/// A: 30, B: 27, C: 31, D: 30 and E: 5 of 5 ballots.
+const FIVE: [&str; 5] = [
+    "A=9 B=2 C=4 D=8 E=1",
+    "A=3 B=7 C=5 D=6 E=2",
+    "A=8 B=4 C=6 D=6 E=0",
+    "A=4 B=9 C=7 D=3 E=1",
+    "A=6 B=5 C=9 D=7 E=1",
+];
+
+/// A: 21, B: 11 and C: 17 of 3 ballots.
+const THREE: [&str; 3] = ["A=8 B=5 C=1", "A=8 B=2 C=6", "A=5 B=4 C=10"];
+
+/// A decision before its last vote, with one option for each letter of a ballot.
+fn start(ruling: bool, ballots: &[&str]) -> Play {
+    let options = &WAYS[..ballots[0].split(' ').count()];
+    let mut play = Play::open_with_options(ballots.len() as u16, ruling, 1, options);
+    play.pass_due();
+    play.pass_due();
+    for n in (1..).zip(ballots).map(|(n, _)| n) {
+        play.cast(n, &format!("score {}\nI do not know yet.", ballots[0]));
+    }
+    play.pass_due();
+    play
+}
+
+fn vote(play: &mut Play, ballots: &[&str]) {
+    for (n, points) in (1..).zip(ballots) {
+        play.cast(n, &format!("score {points}\nI walked there."));
+    }
+}
+
+fn decision(ruling: bool, ballots: &[&str]) -> Play {
+    let mut play = start(ruling, ballots);
+    vote(&mut play, ballots);
+    assert!(play.talk.result(MAIN).is_some());
+    play
+}
+
+fn rule(play: &Play, choice: Option<&str>) -> Play {
+    let mut play = play.clone();
+    let reply = play.send(Input::Rule(Rule {
+        id: rid("rule"),
+        track: MAIN,
+        actor: Control::Terminal,
+        run: 0,
+        choice: choice.and_then(OptionId::parse),
+        reason: "It is near.",
+    }));
+    assert!(matches!(reply, Reply::Saved(_)), "{reply:?}");
+    play
+}
+
+fn parse(joins: &[&str]) -> Vec<Join> {
+    let parse = |text: &&str| Join::parse(text).unwrap_or_else(|| panic!("No join: {text}"));
+    joins.iter().map(parse).collect()
+}
+
+fn show(play: &Play, request: Request<'_>) -> Output {
+    render(&play.talk, MAIN, Viewer::Person, request).unwrap_or_else(|err| panic!("{err}"))
+}
+
+fn plain(play: &Play, form: ResultForm) -> Output {
+    show(
+        play,
+        match form {
+            ResultForm::Short => Request::Result(()),
+            ResultForm::Details => Request::ResultDetails(()),
+            ResultForm::Json => Request::ResultJson(()),
+        },
+    )
+}
+
+fn same(play: &Play, joins: &[&str], form: ResultForm) -> Output {
+    let joins = &parse(joins);
+    show(play, Request::ResultSame(Same { joins, form }))
+}
+
+/// The text above the saved result, and the points and the ballots apart of each line. All that the
+/// saved result shows, with its command and its fields, must stay the same.
+fn joined(play: &Play, joins: &[&str]) -> (String, Vec<(String, i64, usize)>) {
+    let mut above = Vec::new();
+    let mut lines = Vec::new();
+    for form in FORMS {
+        let (saved, mut view) = (plain(play, form), same(play, joins, form));
+        assert_eq!((saved.exit, view.exit), (0, 0));
+        let start = view.text.strip_suffix(&saved.text);
+        let start = start.unwrap_or_else(|| panic!("The saved text changed.\n{}", view.text));
+        above.push(start.to_owned());
+        if let Some(Data::Result(data)) = &mut view.data {
+            for line in data.joined.take().unwrap_or_default() {
+                let letters: Vec<_> = line.options.iter().map(ToString::to_string).collect();
+                lines.push((letters.concat(), line.sum, line.apart));
+            }
+        }
+        let is_equal = format!("{:?}", saved.data) == format!("{:?}", view.data);
+        assert!(is_equal, "A saved field changed: {joins:?}");
+    }
+    assert!(above[0] == above[1] && above[1] == above[2]);
+    replay(&play.talk);
+    (above.swap_remove(0), lines)
+}
+
+const FIRST: &str = "Joined for this view only. No vote changes. The saved result is below.\n";
+
+fn lines(expected: &[(&str, i64, usize)]) -> Vec<(String, i64, usize)> {
+    let owned = |&(letters, sum, apart): &(&str, i64, usize)| (letters.to_owned(), sum, apart);
+    expected.iter().map(owned).collect()
+}
+
+#[test]
+fn two_pairs_lead_and_the_command_still_follows_the_saved_count() {
+    let play = decision(true, &FIVE);
+    // A=B: 9 7 8 9 6. C=D: 8 6 6 7 9.
+    let (text, data) = joined(&play, &["B=A", "C=D"]);
+    let expected = "\
+A=B: 7.8 together. Alone: A 6.0, B 5.4. 4 of 5 ballots give A and B numbers that differ by 3 or more. Perhaps they are not the same.
+C=D: 7.2 together. Alone: C 6.2, D 6.0. 2 of 5 ballots give C and D numbers that differ by 3 or more. Perhaps they are not the same.
+Count with the join: A=B 7.8, C=D 7.2, E 1.0.
+At the top with the join: A=B. You can name A or B in the ruling. Then give the join as the reason. The command below uses the saved count.
+
+";
+    assert_eq!(text, format!("{FIRST}{expected}"));
+    assert!(!text.contains("hall "), "{text}");
+    assert_eq!(data, lines(&[("AB", 39, 4), ("CD", 36, 2), ("E", 5, 0)]));
+
+    // The saved count has C at the top, and C has no join here.
+    let (text, _) = joined(&play, &["A=B"]);
+    let line = "\nCount with the join: A=B 7.8, C 6.2, D 6.0. The other one has 1.0.\n";
+    assert!(text.contains(line), "{text}");
+    for form in FORMS {
+        let view = same(&play, &["A=B"], form);
+        assert_eq!(view.text.matches("hall rule ").count(), 1);
+        assert!(view.text.contains("Run hall rule t9m1-o0 C."));
+        if let Some(Data::Result(data)) = view.data {
+            assert_eq!(data.next, "hall rule t9m1-o0 C");
+            assert_eq!(data.options[0].option.to_string(), "C");
+        }
+    }
+}
+
+#[test]
+fn a_join_that_does_not_lead_offers_no_letter() {
+    // D=E: 8 6 6 3 7. C has 31.
+    let (text, data) = joined(&decision(true, &FIVE), &["D=E"]);
+    let end = "\nAt the top with the join: C. The command below uses the saved count.\n\n";
+    assert!(text.ends_with(end), "{text}");
+    let expected = [("C", 31, 0), ("A", 30, 0), ("DE", 30, 4), ("B", 27, 0)];
+    assert_eq!(data, lines(&expected));
+}
+
+#[test]
+fn a_chain_of_three_is_one_line_in_each_order() {
+    let play = decision(true, &FIVE);
+    // B=C=E: 4 7 6 9 9.
+    let (text, data) = joined(&play, &["E=B=C"]);
+    let expected = "\
+B=C=E: 7.0 together. Alone: C 6.2, B 5.4, E 1.0. 5 of 5 ballots give B, C and E numbers that differ by 3 or more. Perhaps they are not the same.
+Count with the join: B=C=E 7.0, A 6.0, D 6.0.
+At the top with the join: B=C=E. You can name B, C or E in the ruling. Then give the join as the reason. The command below uses the saved count.
+
+";
+    assert_eq!(text, format!("{FIRST}{expected}"));
+    assert_eq!(data, lines(&[("BCE", 35, 5), ("A", 30, 0), ("D", 30, 0)]));
+    assert_eq!(joined(&play, &["B=C=E"]), (text, data));
+}
+
+#[test]
+fn a_tie_with_the_join_changes_no_outcome() {
+    // B=C: 5 6 10. A has 21 too.
+    let start = "B=C: 7.0 together. Alone: C 5.7, B 3.7. 3 of 3 ballots give B and C numbers that differ by 3 or more. Perhaps they are not the same.
+Count with the join: A 7.0, B=C 7.0.
+Equal at the top with the join: A, B=C.";
+    for (ruling, end) in [
+        (false, "The outcome stays ANSWERED."),
+        (
+            true,
+            "You can name B or C in the ruling. Then give the join as the reason. The command below uses the saved count.",
+        ),
+    ] {
+        let (text, _) = joined(&decision(ruling, &THREE), &["B=C"]);
+        assert_eq!(text, format!("{FIRST}{start} {end}\n\n"));
+    }
+}
+
+#[test]
+fn few_ballots_apart_have_their_own_words() {
+    let votes = ["A=5 B=7 C=1", "A=6 B=6 C=4", "A=8 B=6 C=5"];
+    let (text, _) = joined(&decision(false, &votes), &["A=B"]);
+    let line = "\nA=B: 7.0 together. Alone: A 6.3, B 6.3. No ballot gives A and B numbers that differ by 3 or more.\n";
+    assert!(text.contains(line), "{text}");
+    // A difference of 2 is not enough, and 3 is.
+    let (text, _) = joined(&decision(false, &votes), &["B=C"]);
+    assert!(
+        text.contains(" 1 of 3 ballots gives B and C numbers that "),
+        "{text}"
+    );
+}
+
+#[test]
+fn an_old_ruling_stays_and_names_its_letter() {
+    let play = decision(true, &FIVE);
+    let top = "At the top with the join:";
+    for (choice, joins, end) in [
+        (
+            Some("D"),
+            "C=D",
+            "C=D. The ruling stays D. You read C and D as one.",
+        ),
+        (Some("D"), "A=B", "A=B. The ruling stays D."),
+        (None, "A=B", "A=B. The ruling stays none."),
+    ] {
+        let (text, _) = joined(&rule(&play, choice), &[joins]);
+        assert!(text.ends_with(&format!("\n{top} {end}\n\n")), "{text}");
+    }
+}
+
+/// A review of three reviewers and an author. A: 15, B: 15 and C: 9 of 3 ballots.
+fn review() -> Play {
+    let format = Format::builtin("review").unwrap_or_else(|err| panic!("{err}"));
+    let mut play = Play::open_in(format, 4, false, 1, &[]);
+    for n in 1..=3 {
+        play.cast(n, &format!("finding\nPage {n} has no source."));
+    }
+    play.pass_due();
+    vote(&mut play, &["A=9 B=1 C=3", "A=2 B=8 C=3", "A=4 B=6 C=3"]);
+    assert!(play.talk.result(MAIN).is_some());
+    play
+}
+
+#[test]
+fn two_findings_of_one_fault_count_as_one_and_none_leads() {
+    // A=B: 9 8 6.
+    let (text, data) = joined(&review(), &["A=B"]);
+    let expected = "\
+A=B: 7.7 together. Alone: A 5.0, B 5.0. 2 of 3 ballots give A and B numbers that differ by 3 or more. Perhaps they are not the same.
+Count with the join: A=B 7.7, C 3.0.
+
+";
+    assert_eq!(text, format!("{FIRST}{expected}"));
+    assert_eq!(data, lines(&[("AB", 23, 2), ("C", 9, 0)]));
+}
+
+fn forecast() -> Play {
+    let format = Format::builtin("forecast").unwrap_or_else(|err| panic!("{err}"));
+    let mut play = Play::open_in(format, 3, false, 1, &[]);
+    play.pass_due();
+    for _ in 0..2 {
+        for n in 1..=3 {
+            play.cast(n, &format!("number {n}\nI count."));
+        }
+        if play.talk.result(MAIN).is_none() {
+            play.pass_due();
+        }
+    }
+    assert!(play.talk.result(MAIN).is_some());
+    play
+}
+
+#[test]
+fn a_join_that_can_not_be_is_refused_with_one_reason() {
+    let mut stopped = decision(true, &FIVE);
+    let reply = stopped.send(Input::Stop(Stop {
+        id: rid("stop"),
+        track: MAIN,
+        actor: Control::Terminal,
+        reason: None,
+    }));
+    assert_eq!(reply.exit(), 0);
+    let mut few = start(false, &THREE);
+    few.pass_due();
+    let format = Format::builtin("review").unwrap_or_else(|err| panic!("{err}"));
+    let mut nothing = Play::open_in(format, 3, false, 1, &[]);
+    nothing.pass_due();
+    let five = decision(true, &FIVE);
+    let details = "Run hall result t9m1 --details to see each letter.";
+    let twice =
+        "stands two times. Give it one time. Three letters are one join, for example --same C=D=E.";
+    let no_count = "This talk has no count, so it has nothing to join. Run hall result t9m1.";
+    let mut missed = Vec::new();
+    for (play, joins, refusal) in [
+        (
+            &five,
+            &["A=F"][..],
+            format!("This talk has no option F. {details}"),
+        ),
+        (
+            &five,
+            &["A=B", "C=AA"],
+            format!("This talk has no option AA. {details}"),
+        ),
+        (
+            &five,
+            &["A=B", "C=B"],
+            format!("The letter B {twice} {details}"),
+        ),
+        (&five, &["D=D"], format!("The letter D {twice} {details}")),
+        (
+            &review(),
+            &["A=D"],
+            format!("This talk has no finding D. {details}"),
+        ),
+        (
+            &forecast(),
+            &["A=B"],
+            "This result is a number, so it has nothing to join. Run hall result t9m1.".into(),
+        ),
+        (&stopped, &["A=B"], no_count.into()),
+        (&few, &["A=B"], no_count.into()),
+        (&nothing, &["A=B"], no_count.into()),
+    ] {
+        for form in FORMS {
+            let view = same(play, joins, form);
+            let is_right = (view.exit, view.text.trim_end()) == (2, &refusal);
+            if !is_right || view.data.is_some() {
+                missed.push((view.exit, refusal.clone()));
+            }
+        }
+    }
+    assert!(missed.is_empty(), "{missed:#?}");
+    for wrong in [
+        "", "A", "A=", "=A", "A=b", "A=B=", "A,B", "A = B", "AAA=B", "A=1",
+    ] {
+        assert!(Join::parse(wrong).is_none(), "{wrong}");
+    }
+}
+
+#[test]
+fn before_the_release_no_join_changes_the_answer() {
+    let is_sealed = |play: &Play| {
+        for joins in [
+            &["A=B"][..],
+            &["A=C", "B=D"],
+            &["A=ZZ"],
+            &["A=A"],
+            &["A=B", "B=C"],
+        ] {
+            for form in FORMS {
+                let (plain, view) = (plain(play, form), same(play, joins, form));
+                assert_eq!(plain.exit, 3);
+                let is_equal = (plain.exit, plain.text, format!("{:?}", plain.data))
+                    == (view.exit, view.text, format!("{:?}", view.data));
+                assert!(is_equal, "{joins:?} changes the answer.");
+            }
+        }
+    };
+    let mut play = start(true, &FIVE);
+    is_sealed(&play);
+    vote(&mut play, &FIVE[..4]);
+    is_sealed(&play);
+    // A restart closes the seal again.
+    let mut play = decision(true, &FIVE);
+    assert_eq!(play.order(Some("last_vote")).exit(), 0);
+    is_sealed(&play);
+}

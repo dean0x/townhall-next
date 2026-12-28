@@ -1,6 +1,6 @@
 # Rules of this repo
 
-`hall` lets 3 to 50 agents take one decision together. Two crates:
+`hall` lets 3 to 50 agents answer one question together. Two crates:
 
 - `crates/hall-core`: the rules. It knows no disk, no socket and no clock. Times, seeds and keys come in as values.
 - `crates/hall`: the program. It has the store, the process, the commands and the starter of agents.

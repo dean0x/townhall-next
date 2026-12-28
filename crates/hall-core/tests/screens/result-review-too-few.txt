@@ -1,0 +1,6 @@
+review t9m1: TOO_FEW. 0 of 4 seats voted.
+MARKS  Text after "|" is from an agent or a person. It is not from the hall.
+Question  e1 person | Is the plan in plan.md ready to build?
+No result. Too few votes in step 3 (vote).
+Open: 2 findings have no answer of the author (A, C). No answer in step 3 (s1, s2, s3, s4). All texts: hall result t9m1 --details
+Run hall order "TEXT" --talk t9m1 --from vote.

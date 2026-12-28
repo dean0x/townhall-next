@@ -1,8 +1,17 @@
+#![allow(clippy::unwrap_used)]
+
+pub mod support;
+
+use hall_core::engine::{Refusal, Reply};
 use hall_core::entry::{Author, EntryNo, SeatId};
+use hall_core::format::Format;
+use hall_core::talk::MAIN;
 use hall_core::text::{
     Answer, AnswerError, AnswerInput, Field, FormOfSecret, SecretRefusal, Text, check_secrets,
     print,
 };
+use hall_core::view::{Receipt, Request, Viewer, render};
+use support::{Play, seat};
 
 fn relay(input: &str) -> Result<Answer<'_>, AnswerError> {
     AnswerInput::Relay(input).check()?.parse()
@@ -315,4 +324,246 @@ fn a_heredoc_terminator_is_not_part_of_the_text_limit() {
     let source = format!("fact\n{plain}");
     assert_eq!(cli, relay(&source).unwrap());
     assert!(matches!(cli, Answer::Texts { parts, .. } if parts[0].text == direct));
+}
+
+/// Send each head, and give the one refusal that all of them get at every door.
+fn one_refusal(play: &mut Play, n: u16, body: &str, cases: &[(&str, String)]) -> String {
+    let mut texts: Vec<String> = Vec::new();
+    for (name, head) in cases {
+        let before = play.talk.entries().count();
+        let reply = play.say(&play.code(n), &format!("{head}\n{body}"));
+        assert_eq!(play.talk.entries().count(), before, "{name}");
+        let receipt = || {
+            Request::Receipt(Receipt {
+                reply,
+                submitted_pass: false,
+                word: Some("seat"),
+            })
+        };
+        let seat = Viewer::Seat(seat(n));
+        let text = [
+            (seat, Request::RelayReceipt(reply)),
+            (seat, receipt()),
+            (Viewer::Person, receipt()),
+        ]
+        .map(|(viewer, request)| {
+            let out = render(&play.talk, MAIN, viewer, request).unwrap();
+            assert_eq!(out.exit, 2, "{name}");
+            assert!(out.data.is_none() && out.page.is_none(), "{name}");
+            out.text
+        })
+        .join("\n");
+        assert!(
+            texts.first().is_none_or(|first| *first == text),
+            "{name} has its own refusal"
+        );
+        texts.push(text);
+    }
+    texts.swap_remove(0)
+}
+
+/// The numbers of all entries that a text names.
+fn entry_ids(text: &str) -> Vec<&str> {
+    text.split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|word| {
+            word.strip_prefix('e')
+                .is_some_and(|n| n.parse::<u64>().is_ok())
+        })
+        .collect()
+}
+
+#[test]
+fn each_fact_that_a_vote_can_not_name_gets_the_same_refusal() {
+    let mut play = Play::open(3, false, 1);
+    let old = play.cast(1, "fact\nThe old map shows a gate.");
+    play.show(1, vec![old]);
+    assert_eq!(play.order(Some("facts")).exit(), 0);
+    let right = play.cast(1, "fact\nThe new map shows a gate.");
+    let hidden = play.cast(2, "fact\nThe bridge is closed.");
+    play.pass_due();
+    let option = play.cast(2, "option\nFollow the river.");
+    play.pass_due();
+    play.show(1, vec![right, option]);
+    let sealed = play.cast(2, "score A=8 B=3 C=4\nNorth is level.");
+    let start = play.talk.entries().next().unwrap().n;
+
+    let vote = |id: &dyn std::fmt::Display| format!("score A=8 B=3 C=4 --because {id}");
+    let text = one_refusal(
+        &mut play,
+        1,
+        "North is level.",
+        &[
+            ("A hidden fact", vote(&hidden)),
+            ("An absent entry", vote(&"e999")),
+            ("A number that is too large", vote(&"e99999999999999999999")),
+            ("An option", vote(&option)),
+            ("The sealed vote of another seat", vote(&sealed)),
+            ("An entry of the hall", vote(&start)),
+            ("A fact from before the restart", vote(&old)),
+            (
+                "A hidden fact after a right one",
+                vote(&format!("{right},{hidden}")),
+            ),
+        ],
+    );
+    assert_eq!(entry_ids(&text), Vec::<&str>::new());
+    play.show(1, vec![hidden]);
+    play.cast(
+        1,
+        &format!("{}\nNorth is level.", vote(&format!("{right},{hidden}"))),
+    );
+}
+
+#[test]
+fn each_objection_that_a_seat_does_not_owe_gets_the_same_refusal() {
+    let mut play = Play::open(4, false, 1);
+    let fact = play.cast(1, "fact\nThe map shows a gate.");
+    play.pass_due();
+    play.cast(2, "option\nFollow the river.");
+    play.cast(3, "option\nCross the hill.");
+    play.pass_due();
+    for n in 1..=4 {
+        play.cast(n, "score A=8 B=3 C=4 D=5\nNorth is level.");
+    }
+    // Seat 2 wrote one of C and D, and seat 3 wrote the other one.
+    let (_, plan) = play.talk.current(MAIN).unwrap();
+    let label = |play: &Play, n: u16| {
+        plan.options
+            .iter()
+            .find(|line| play.talk.entry(line.entry).unwrap().author() == Author::Seat(seat(n)))
+            .unwrap()
+            .label
+    };
+    let (mine, other) = (label(&play, 2), label(&play, 3));
+    let entry = plan.options[0].entry;
+    play.show(1, vec![entry]);
+    one_refusal(
+        &mut play,
+        1,
+        "The bank is steep.",
+        &[
+            ("The number of an option", format!("objection --to {entry}")),
+            ("A letter that no option has", "objection --to E".into()),
+            ("Two letters that no option has", "objection --to AA".into()),
+        ],
+    );
+    let old = play.cast(1, &format!("objection --to {mine}\nThe bank is steep."));
+    play.show(2, vec![old]);
+    assert_eq!(play.order(Some("objections")).exit(), 0);
+    let owed = play.cast(1, &format!("objection --to {mine}\nThe bank is wet."));
+    let shown = play.cast(4, &format!("objection --to {other}\nThe hill is high."));
+    play.pass_due();
+    play.show(2, vec![fact, shown]);
+    let answered = play.cast(3, &format!("answer --to {shown}\nThe hill has steps."));
+
+    let answer = |id: &dyn std::fmt::Display| format!("answer --to {id}");
+    let text = one_refusal(
+        &mut play,
+        2,
+        "The bank has steps.",
+        &[
+            ("The objection for another seat", answer(&shown)),
+            ("An answer", answer(&answered)),
+            ("An absent entry", answer(&"e999")),
+            (
+                "A number that is too large",
+                answer(&"e99999999999999999999"),
+            ),
+            ("A fact", answer(&fact)),
+            ("An option", answer(&mine)),
+            ("An objection from before the restart", answer(&old)),
+            ("No target", "answer".into()),
+        ],
+    );
+    // The line to copy names only what this seat owes.
+    let owed = owed.to_string();
+    assert_eq!(entry_ids(&text), [&owed; 2]);
+    play.cast(2, &format!("{}\nThe bank has steps.", answer(&owed)));
+}
+
+#[test]
+fn a_target_that_is_no_option_and_no_debt_needs_a_page_that_showed_it() {
+    let source = Format::builtin("decision").unwrap().source().replace(
+        "effect = \"against\", to = \"option\"",
+        "effect = \"against\", to = \"fact\"",
+    );
+    let mut play = Play::open_in(
+        Format::parse(&source).unwrap(),
+        3,
+        false,
+        1,
+        &["North", "South"],
+    );
+    let old = play.cast(1, "fact\nThe old map shows a gate.");
+    play.show(1, vec![old]);
+    assert_eq!(play.order(Some("facts")).exit(), 0);
+    let hidden = play.cast(2, "fact\nThe bridge is closed.");
+    play.pass_due();
+    let option = play.cast(2, "option\nFollow the river.");
+    play.pass_due();
+    for n in 1..=3 {
+        play.cast(n, "score A=8 B=3 C=4\nNorth is level.");
+    }
+    play.show(1, vec![option]);
+
+    let objection = |id: &dyn std::fmt::Display| format!("objection --to {id}");
+    one_refusal(
+        &mut play,
+        1,
+        "The river is not closed.",
+        &[
+            ("A hidden fact", objection(&hidden)),
+            ("An absent entry", objection(&"e999")),
+            ("An option", objection(&option)),
+            ("The letter of an option", objection(&"A")),
+            ("A fact from before the restart", objection(&old)),
+        ],
+    );
+    play.show(1, vec![hidden]);
+    play.cast(
+        1,
+        &format!("{}\nThe river is not closed.", objection(&hidden)),
+    );
+}
+
+/// Each place of a value in a form that the hall takes with a small fault.
+const NEAR_FORMS: [&str; 12] = [
+    "Pass.\n{}",
+    "**pass** {}",
+    "fact {} is here.",
+    "fact The road is {}",
+    "fact The road is dry.\n---\n{}",
+    "fact\nThe road is dry.\n---\nfact\n{}",
+    "score A=8, B=3\n{}",
+    "score A=8, B={}",
+    "A: 8 B: 3\n{}",
+    "A: {} B: 3",
+    "A=8 B=3\n{}",
+    "A=8 B=3 --because {}",
+];
+
+#[test]
+fn a_secret_in_a_near_form_is_refused_first_and_never_repeated() {
+    let facts = Play::open(3, false, 1);
+    let mut vote = facts.clone();
+    vote.pass_due();
+    vote.pass_due();
+    for (kind, value, form) in key_headers().chain(token_cases()) {
+        for near in NEAR_FORMS {
+            let source = near.replace("{}", &value);
+            for mut play in [facts.clone(), vote.clone()] {
+                let before = play.talk.entries().count();
+                let reply = play.say(&play.code(1), &source);
+                let Reply::Refused(Refusal::Answer(AnswerError::Secret(refusal))) = reply else {
+                    panic!("{kind}: {near}: {reply:?}")
+                };
+                assert_eq!((refusal.field, refusal.form), (Field::Answer, form));
+                assert_eq!(play.talk.entries().count(), before);
+                let viewer = Viewer::Seat(seat(1));
+                let request = Request::RelayReceipt(reply);
+                let shown = render(&play.talk, MAIN, viewer, request).unwrap().text;
+                assert!(!shown.contains(&value), "{kind}: {near}");
+            }
+        }
+    }
 }

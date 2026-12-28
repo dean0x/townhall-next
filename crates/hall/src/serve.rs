@@ -529,10 +529,7 @@ async fn ready(
             if snapshot.offline {
                 return Err(writer::Error::Offline.into());
             }
-            if snapshot.damaged.contains(id) {
-                return Err(writer::Error::Damaged.into());
-            }
-            let Some(active) = snapshot.open.get(id) else {
+            let Some(active) = snapshot.talk(id)? else {
                 return Ok(());
             };
             if active.frozen {

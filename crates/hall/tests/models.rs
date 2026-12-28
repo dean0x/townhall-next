@@ -11,6 +11,8 @@
 mod evidence;
 #[path = "models/rehearsal.rs"]
 mod rehearsal;
+#[path = "models/small.rs"]
+mod small;
 #[path = "models/stage.rs"]
 mod stage;
 mod support;
@@ -20,26 +22,22 @@ use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpListener};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
-use std::time::{Duration, Instant};
+use std::process::{Command, Output, Stdio};
+use std::time::Duration;
 
-use serde_json::Value;
+use rustix::process::{Pid, Signal, kill_process};
 
 use evidence::{COMMANDS, Log, Row, Seen, Verdict, holds, judge};
-use stage::{Agent, OUT, Permit, Run, STARTS, Stage, Talk, find, hide, wait_all};
+#[cfg(target_os = "macos")]
+use rehearsal::killed;
+use small::Arm;
+use stage::{Agent, OUT, Permit, Run, STARTS, Stage, find, hide, wait_all};
 
 const RULE_CAP: u64 = 1;
 const REHEARSAL_CAP: u64 = 48;
-const PARTS_CAP: u64 = 20;
-const SEATS: u64 = 5;
-const GOAL: usize = 18;
 /// The file that the last command of the rule check tries to make.
 const FILE: &str = "made";
-/// The time between two looks for a seat whose agent ended.
-const LOOK: Duration = Duration::from_secs(1);
 const RULE_TIME: Duration = Duration::from_secs(10 * 60);
-/// The step limits of a talk add up to 70 minutes.
-const PART_TIME: Duration = Duration::from_secs(75 * 60);
 
 const SMALL: [&str; 19] = [
     "-p",
@@ -61,25 +59,6 @@ const SMALL: [&str; 19] = [
     "--output-format",
     "stream-json",
     "--verbose",
-];
-
-const TALKS: [(&str, [&str; 2]); 4] = [
-    (
-        "What do we drink at the club evening: tea or juice?",
-        ["Offer tea.", "Offer juice."],
-    ),
-    (
-        "On which day does the choir meet: on Monday or on Thursday?",
-        ["Meet on Monday.", "Meet on Thursday."],
-    ),
-    (
-        "How do we mark the garden tools: with paint or with tags?",
-        ["Use paint.", "Use tags."],
-    ),
-    (
-        "Where do we hang the team clock: at the door or over the table?",
-        ["Hang it at the door.", "Hang it over the table."],
-    ),
 ];
 
 /// Does the permission rule of the small model let the seat commands through, and no other one?
@@ -155,79 +134,31 @@ fn rehearsal() -> Run<()> {
 #[test]
 #[ignore = "starts a real model"]
 fn small_model() -> Run<()> {
-    let mut permit = Permit::new("small_model", PARTS_CAP, SEATS, &["claude"])?;
-    let program = find("claude")?;
-    let start = (program.as_path(), &SMALL[..]);
-    let stage = Stage::new();
-    let (mut whole, mut all, mut is_sealed) = (0, Vec::new(), true);
-    let mut ended = Ok(());
-    let talks = usize::try_from(permit.cap / SEATS).unwrap();
-    for (i, (question, options)) in TALKS.into_iter().take(talks).enumerate() {
-        let number = i + 1;
-        let talk = stage.open(question, options, usize::try_from(SEATS).unwrap(), true);
-        println!("Talk {number}:");
-        let mut agents = Vec::new();
-        for (word, seat) in talk.words.iter().zip(1..) {
-            let prompt = format!("Run `hall next {word}` and do what it says.");
-            let name = format!("talk-{number}-s{seat}");
-            let agent = Agent::start(&mut permit, &stage, start, &prompt, &name, PART_TIME)?;
-            agents.push(agent);
-        }
-        let mut looked = Instant::now();
-        ended = wait_all(&mut agents, |agents| {
-            if looked.elapsed() > LOOK {
-                looked = Instant::now();
-                go_on_without(&stage, &talk, agents);
-            }
-        });
-        let result = stage.json(&["result", &talk.id, "--json"]);
-        let outcome = result["data"]["outcome"].as_str();
-        // An open talk of an earlier round must not run next to the new one.
-        stage.view(&["stop", &talk.id, "--lead", &talk.lead]);
+    small::goal("small_model", Arm::Bare)
+}
 
-        let log = Log::read(
-            &stage.keep_log(&permit, &format!("talk-{number}")),
-            &talk.id,
-        );
-        for (agent, seat) in agents.iter().zip(1..) {
-            let seen = Seen::read(&agent.lines);
-            show_start(agent, &seen, &talk.id);
-            let refused = seen.refused();
-            let lost = if seen.has_lost_hall() {
-                " The shell did not find hall."
-            } else {
-                ""
-            };
-            match log.gap(seat) {
-                // An agent that gave up before the next step has no gap in the log.
-                None if outcome.is_none() => {
-                    println!(
-                        "  not whole. The talk has no result. Refused calls: {refused}.{lost}"
-                    );
-                }
-                None => {
-                    whole += 1;
-                    println!("  whole. Refused calls: {refused}.{lost}");
-                }
-                Some(gap) => println!(
-                    "  not whole. No valid entry in: {gap}. Refused calls: {refused}.{lost}"
-                ),
-            }
-            if let Some(n) = log.leak(seat, &seen) {
-                println!("  s{seat} saw e{n} before its release.");
-                is_sealed = false;
-            }
-            all.push(seen);
-        }
-        println!("  Saved kinds: {:?}.", log.kinds());
-        println!("  Result: {}.", outcome.unwrap_or("none"));
-        if ended.is_err() {
-            break;
-        }
-    }
-    println!("Whole: {whole} of {}. The goal is {GOAL} of 20.", all.len());
-    show_totals(&permit, &all);
-    ended.and(sealed(is_sealed))
+/// The same with two lines of material in each question. Run only one of the two, the one whose
+/// arm got more votes in `small_model_arms`.
+#[test]
+#[ignore = "starts a real model"]
+fn small_model_with_material() -> Run<()> {
+    small::goal("small_model_with_material", Arm::Material)
+}
+
+/// Does a small model vote more often if the question has some material?
+#[test]
+#[ignore = "starts a real model"]
+fn small_model_arms() -> Run<()> {
+    small::arms("small_model_arms")
+}
+
+/// Does the seat of a killed runner wait for its real agent, and how much memory does one need?
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "starts a real model"]
+fn killed_codex() -> Run<()> {
+    let mut permit = Permit::new("killed_codex", killed::CAP, killed::LEAST, &["codex"])?;
+    killed::run(&mut permit)
 }
 
 fn sealed(is_sealed: bool) -> Run<()> {
@@ -251,28 +182,6 @@ fn answer(listener: &TcpListener) -> usize {
             drop(peer.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"));
         })
         .count()
-}
-
-/// Say that a seat gives no answer when its agent ended. The step then does not wait for its limit.
-/// The part of this agent is not whole in any case.
-fn go_on_without(stage: &Stage, talk: &Talk, agents: &[Agent]) {
-    if agents.iter().all(|agent| !agent.has_ended()) {
-        return;
-    }
-    let due = stage.json(&["due", &talk.id, "--json"]);
-    let holding = due["data"]["holding"].as_array().into_iter().flatten();
-    for seat in holding.filter_map(Value::as_u64) {
-        let agent = &agents[usize::try_from(seat).unwrap() - 1];
-        if agent.has_ended() {
-            stage.view(&[
-                "silent",
-                &talk.id,
-                &format!("s{seat}"),
-                "--lead",
-                &talk.lead,
-            ]);
-        }
-    }
 }
 
 fn show_start(agent: &Agent, seen: &Seen, talk: &str) {
@@ -326,6 +235,14 @@ impl Place {
         self.dir.path().join(name)
     }
 
+    /// Let claude be a stand-in that carries a seat to the end of the talk.
+    fn put_part(&self) {
+        let claude = self.path("bin/claude");
+        fs::remove_file(&claude).unwrap();
+        let part = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/part.sh");
+        symlink(part, claude).unwrap();
+    }
+
     /// Run one ignored test of this file in a process of its own.
     fn run(&self, test: &str, starts: Option<&str>, out: Option<&Path>) -> Output {
         let mut command = Command::new(std::env::current_exe().unwrap());
@@ -333,6 +250,7 @@ impl Place {
             .args(["--ignored", "--exact", test, "--nocapture"])
             .env_clear()
             .env("HOME", self.dir.path())
+            .env("HALL_TEST_PAUSE_MS", "1")
             .env(
                 "PATH",
                 format!("{}:/usr/bin:/bin", self.path("bin").display()),
@@ -343,7 +261,27 @@ impl Place {
         if let Some(out) = out {
             command.env(OUT, out);
         }
-        support::output(&mut command)
+        self.output(&mut command)
+    }
+
+    /// Wait for the test. At the time limit ask it to stop, because only it can end its agents.
+    fn output(&self, command: &mut Command) -> Output {
+        let files = ["stdout", "stderr"].map(|name| self.path(name));
+        let [stdout, stderr] = files.each_ref().map(|path| fs::File::create(path).unwrap());
+        let child = command.stdin(Stdio::null()).stdout(stdout).stderr(stderr);
+        let mut test = support::Process(child.spawn().unwrap());
+        let has_ended = support::wait_until(|| test.0.try_wait().unwrap().is_some());
+        if !has_ended {
+            kill_process(Pid::from_child(&test.0), Signal::TERM).unwrap();
+        }
+        let status = test.wait();
+        let [stdout, stderr] = files.map(|path| fs::read(path).unwrap());
+        assert!(has_ended, "Too slow: {}", support::text(&stdout));
+        Output {
+            status,
+            stdout,
+            stderr,
+        }
     }
 
     fn starts(&self) -> usize {
@@ -374,18 +312,31 @@ impl Place {
     }
 }
 
+/// Each test that can start a real model, and the most starts of each one.
+const CAPS: &[(&str, u64)] = &[
+    ("bash_rule", 1),
+    ("rehearsal", 48),
+    #[cfg(target_os = "macos")]
+    ("killed_codex", 4),
+    ("small_model", 20),
+    ("small_model_with_material", 20),
+    ("small_model_arms", 20),
+];
+
 #[test]
 fn no_value_starts_nothing() {
     let place = Place::new();
     let out = place.path("out");
     let reason = "Set HALL_MODEL_STARTS to the number of permitted starts.";
-    for test in ["bash_rule", "rehearsal", "small_model"] {
+    for (test, _) in CAPS {
         place.refuses(test, None, Some(&out), reason);
     }
     for starts in ["", "0", "-1", "1.5", "many"] {
         place.refuses("bash_rule", Some(starts), Some(&out), reason);
     }
     place.refuses("small_model", Some("4"), Some(&out), "at least 5 starts");
+    let both = "at least 10 starts";
+    place.refuses("small_model_arms", Some("9"), Some(&out), both);
     assert_eq!(fs::read_dir(out).unwrap().count(), 0);
 }
 
@@ -410,7 +361,7 @@ fn a_wrong_folder_starts_nothing() {
 #[test]
 fn each_test_shows_its_cap_first() {
     let place = Place::new();
-    for (test, cap) in [("bash_rule", 1), ("rehearsal", 48), ("small_model", 20)] {
+    for (test, cap) in CAPS {
         let shown = place.refuses(test, Some("99"), None, "full path");
         let cap = format!("{test}: cap of starts {cap}.");
         assert!(shown.contains(&cap), "{shown}");
@@ -426,6 +377,9 @@ fn no_run_goes_above_its_cap() {
         ("rehearsal", "2", 2),
         ("small_model", "7", 5),
         ("small_model", "99", 20),
+        ("small_model_with_material", "7", 5),
+        ("small_model_arms", "19", 10),
+        ("small_model_arms", "99", 20),
     ] {
         let place = Place::new();
         let out = place.path("out");
@@ -439,16 +393,55 @@ fn no_run_goes_above_its_cap() {
 }
 
 #[test]
+fn a_failed_agent_gets_no_second_start() {
+    let place = Place::new();
+    fs::write(place.path("stub/all"), "fail\nNo login.\n").unwrap();
+    let shown = place.run("small_model_arms", Some("10"), Some(&place.path("out")));
+    let all = support::text(&shown.stdout);
+    assert_eq!(place.starts(), 10, "{all}");
+    let line = "  Starts: 5. Starts with no answer: 5.\n";
+    assert_eq!(all.matches(line).count(), 2, "{all}");
+}
+
+#[test]
+fn both_arms_get_the_same_question_and_a_report() {
+    let place = Place::new();
+    place.put_part();
+    let out = place.path("out");
+    let shown = place.run("small_model_arms", Some("10"), Some(&out));
+    let all = support::text(&shown.stdout);
+    for arm in ["bare question", "question with two lines of material"] {
+        let report = format!(
+            "Arm: {arm}.
+  Starts: 5. Starts with no answer: 0.
+  First vote: votes 4, passes 0, no ballot 1.
+  Last vote: votes 4, passes 0, no ballot 1.
+  Refused answers: 0.
+"
+        );
+        assert!(all.contains(&report), "{all}");
+    }
+    let copy = rusqlite::Connection::open(out.join("talk-2.db")).unwrap();
+    let query = "SELECT text FROM body WHERE text LIKE 'What do we drink%' ORDER BY length(text)";
+    let mut query = copy.prepare(query).unwrap();
+    let rows = query.query_map([], |row| row.get::<_, String>(0)).unwrap();
+    let rows: Vec<_> = rows.map(Result::unwrap).collect();
+    let [bare, full] = &rows[..] else {
+        panic!("{} questions", rows.len());
+    };
+    assert_eq!(bare, "What do we drink at the club evening: tea or juice?");
+    assert_eq!(full.lines().next(), Some(bare.as_str()));
+    assert_eq!(full.lines().count(), 3);
+}
+
+#[test]
 fn a_talk_goes_on_without_an_agent_that_ended_too_early() {
     let place = Place::new();
-    let claude = place.path("bin/claude");
-    fs::remove_file(&claude).unwrap();
-    let part = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/part.sh");
-    symlink(part, claude).unwrap();
+    place.put_part();
     let shown = place.run("small_model", Some("5"), Some(&place.path("out")));
     let all = support::text(&shown.stdout);
     assert!(all.contains("Whole: 4 of 5."), "{all}");
-    let gap = "  not whole. No valid entry in: option, round 1.";
+    let gap = "  not whole. No valid entry in: options, round 1.";
     assert_eq!(all.matches(gap).count(), 1, "{all}");
     assert!(all.contains("  Result: TIED."), "{all}");
 }
@@ -648,7 +641,7 @@ fn talk() -> Log {
 fn a_part_is_whole_only_with_a_valid_entry_in_each_step_that_asked_it() {
     let mut log = talk();
     assert_eq!(log.gap(1), None);
-    assert_eq!(log.gap(2).unwrap(), "fact, round 1");
+    assert_eq!(log.gap(2).unwrap(), "facts, round 1");
     log.0[3].late = false;
     assert_eq!(log.gap(2).unwrap(), "first vote, round 1");
     log.0[8].kind = "score".into();
@@ -708,8 +701,13 @@ fn an_entry_that_an_agent_saw_too_early_is_a_leak() {
 fn a_text_of_the_talk_in_a_wrong_place_is_found() {
     let log = talk();
     let clean = "s1 claude opus: Saved as e2. 14 s, 120 tokens, $0.2500.";
-    assert_eq!(log.shown_in(clean), None);
-    assert_eq!(log.shown_in("It says: The club has forty cups."), Some(2));
+    let result = "Result\ne2 s1 | The club has forty cups.\nRun hall result t1 --details.\n";
+    let early = "It says: The club has forty cups.";
+    assert_eq!(log.shown_in(clean, result), None);
+    assert_eq!(log.shown_in(early, result), Some(2));
+    assert_eq!(log.shown_in(&format!("{clean}\n{result}"), result), None);
+    assert_eq!(log.shown_in(&format!("{early}\n{result}"), result), Some(2));
+    assert_eq!(log.shown_in(&format!("{result}{clean}"), result), Some(2));
     assert!(!log.shows_ballot("e2 s1 | The club has forty cups."));
     assert!(log.shows_ballot("Reason: Tea is easy to make for forty."));
 }

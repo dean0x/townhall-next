@@ -5,6 +5,7 @@ mod support;
 
 use std::collections::BTreeSet;
 use std::fs;
+use std::io::{Seek, Write};
 use std::os::unix::fs::{PermissionsExt, symlink};
 #[cfg(debug_assertions)]
 use std::os::unix::net::UnixDatagram;
@@ -39,8 +40,14 @@ impl Play {
         Self::open(seats, &[])
     }
 
-    /// Open the talk with more arguments, as `--ruling`.
+    /// Open a decision with more arguments, as `--ruling`.
     fn open(seats: u16, more: &[&str]) -> Self {
+        let options = ["--option", "In the box.", "--option", "On the hook."];
+        Self::of("decision", seats, &[&options[..], more].concat())
+    }
+
+    /// Open a talk of this format.
+    fn of(format: &str, seats: u16, more: &[&str]) -> Self {
         let home = Home::new();
         let server = home.serve();
         let dir = fs::canonicalize(home.path.parent().unwrap()).unwrap();
@@ -51,18 +58,7 @@ impl Play {
             symlink(SEAT, dir.join("bin").join(name)).unwrap();
         }
         let seats = seats.to_string();
-        let args = [
-            "open",
-            "decision",
-            QUESTION,
-            "--seats",
-            &seats,
-            "--option",
-            "In the box.",
-            "--option",
-            "On the hook.",
-            "--json",
-        ];
+        let args = ["open", format, QUESTION, "--seats", &seats, "--json"];
         let opened = home.run(&[&args[..], more].concat());
         let opened: Value = serde_json::from_slice(&opened.stdout).unwrap();
         let data = &opened["data"];
@@ -137,6 +133,11 @@ impl Play {
 
     fn start(&self, args: &[&str]) -> Runner {
         Runner::new(&mut self.command(args), &self.dir)
+    }
+
+    /// The short result, as `hall result` prints it.
+    fn result(&self) -> String {
+        exit(&self.home.run(&["result", &self.talk]), 0).to_owned()
     }
 
     /// The files of start `n`.
@@ -375,13 +376,14 @@ To run without Codex, add --no-codex to the same command.
     let starts = play.starts();
     let per_seat = starts as u64 / 3;
     assert_eq!(starts % 3, 0, "{shown}");
+    let result = play.result();
+    assert!(result.contains(": TIED. 3 of 3 seats voted.\n"));
     let end = format!(
         "Starts: {starts} of 36.
 claude opus: {} tokens, ${:.4}.
 codex default: {} tokens.
 Total: {} tokens, ${:.4}. The price does not include codex default.
-{talk} ended. Run hall result {talk}.
-",
+{result}",
         2 * per_seat * 120,
         2.0 * per_seat as f64 * 0.25,
         per_seat * 1050,
@@ -441,9 +443,9 @@ Total: {} tokens, ${:.4}. The price does not include codex default.
     assert!(cards.contains(QUESTION));
     assert!(!play.dir.join("marker").exists() && !work.join("marker").exists());
 
-    // The output and the log have no word, no code and no text of the talk.
+    // The lines before the result and the log have no word, no code and no text of the talk.
     let log = fs::read_to_string(play.home.path.join("serve.log")).unwrap();
-    let output = shown + &log;
+    let output = shown.strip_suffix(&result).unwrap().to_owned() + &log;
     for marker in play.words.iter().map(String::as_str).chain([
         play.lead.as_str(),
         "Stub fact",
@@ -456,14 +458,134 @@ Total: {} tokens, ${:.4}. The price does not include codex default.
         assert!(!output.contains(marker), "{marker}");
     }
     assert!(!output.contains(&format!("{talk}-s")));
-    let result = play.home.run(&["result", talk]);
-    assert!(exit(&result, 0).contains("Last vote"));
     let again = play.run(&["--claude", "opus=1"]);
-    assert_eq!(
-        exit(&again, 3),
-        format!("{talk} ended. Run hall result {talk}.\n")
-    );
+    assert_eq!(exit(&again, 3), result);
     assert_eq!(play.starts(), starts);
+}
+
+/// The reviewers write, the author answers, and the reviewers vote.
+#[test]
+fn a_review_runs_from_its_findings_to_the_short_result() {
+    let play = Play::of("review", 3, &[]);
+    // An answer in the escapes of JSON.
+    let findings = ["Page 2 names no load.", "Page 5 names no person."];
+    play.mode("s1.1", &format!("text\nfinding\\n{}", findings[0]));
+    play.mode("s2.1", &format!("text\nfinding\\n{}", findings[1]));
+    play.mode("s3", "answer\nRight. I add it.");
+    let args = ["--claude", "opus=2", "--codex", "default=1"];
+    let (code, shown) = Runner::new(&mut play.short(&args), &play.dir).end();
+    assert_eq!(code, Some(0), "{shown}");
+
+    // Two findings, one author and two ballots, with no second try.
+    assert_eq!(play.starts(), 5, "{shown}");
+    let author = play.started(3, "card");
+    assert_eq!(play.started(3, "seat").trim(), "s3");
+    assert!(
+        findings.iter().all(|text| author.contains(text)),
+        "{author}"
+    );
+    for vote in [4, 5] {
+        let card = play.started(vote, "card");
+        assert_eq!(card.matches("Right. I add it.").count(), 2, "{card}");
+    }
+    let steps = [
+        "(findings) waits for s1, s2.",
+        "(answers, round 1 of 1) waits for s3.",
+        "(vote) waits for s1, s2.",
+    ];
+    for step in steps {
+        assert!(shown.contains(step), "No line: {step}\n{shown}");
+    }
+
+    // The stand-in gives each finding a 7.
+    let result = play.result();
+    assert!(
+        result.contains(": ANSWERED. 2 of 2 seats voted."),
+        "{result}"
+    );
+    assert!(
+        result.contains("\n2 findings. The heaviest: A 7.0, B 7.0.\n"),
+        "{result}"
+    );
+    assert!(
+        result.contains("\nOpen: each finding has an answer.\n"),
+        "{result}"
+    );
+    assert!(shown.ends_with(&result), "{shown}");
+}
+
+/// The author is an agent with its own window, so the runner has no model for the last seat.
+#[test]
+fn a_review_waits_for_an_author_that_the_runner_does_not_carry() {
+    let play = Play::of("review", 4, &[]);
+    for n in 1..=3 {
+        let text = format!("text\nfinding\\nPage {n} names no load.");
+        play.mode(&format!("s{n}.1"), &text);
+    }
+    let runner = play.start(&["--claude", "opus=3"]);
+    runner.says("This runner does not carry s4.\n");
+    runner.says("(answers, round 1 of 1) waits for s4.");
+    // The runner looks each second.
+    std::thread::sleep(Duration::from_millis(2500));
+    assert!(!runner.text().contains("Step 3 "), "{}", runner.text());
+    assert!(!why(&play).contains(" silent"));
+    assert_eq!(play.starts(), 3);
+
+    let word = &play.words[3];
+    let card = play.home.run(&["next", word]);
+    let (_, form) = exit(&card, 0).split_once("\nRUN\nhall say ").unwrap();
+    let (head, form) = form.split_once(" <<'").unwrap();
+    let (end, form) = form.split_once("'\n").unwrap();
+    let (body, _) = form.split_once(&format!("\n{end}\n")).unwrap();
+    let empty = "your text, at most 400 characters";
+    assert_eq!(body.matches(empty).count(), 3, "{body}");
+    let mut input = tempfile::tempfile().unwrap();
+    write!(input, "{}", body.replace(empty, "Right. I add it.")).unwrap();
+    input.rewind().unwrap();
+    let args: Vec<_> = ["say"].into_iter().chain(head.split(' ')).collect();
+    let saved = support::output_with_input(&mut play.home.command(&args), input.into());
+    assert!(exit(&saved, 0).starts_with("Saved"), "{saved:?}");
+
+    let (code, shown) = runner.end();
+    assert_eq!(code, Some(0), "{shown}");
+    let result = play.result();
+    assert!(
+        result.contains(": ANSWERED. 3 of 3 seats voted."),
+        "{result}"
+    );
+    assert!(
+        result.contains("\nOpen: each finding has an answer.\n"),
+        "{result}"
+    );
+    assert!(shown.ends_with(&result), "{shown}");
+    // Three findings and three ballots, and no start for the author.
+    assert_eq!(play.starts(), 6, "{shown}");
+}
+
+#[test]
+fn the_runner_never_ends_with_the_long_view() {
+    let play = Play::new(3);
+    let args = ["--claude", "opus=3"];
+    let out = support::output(&mut play.short(&args));
+    let short = play.result();
+    let details = play.home.run(&["result", &play.talk, "--details"]);
+    let details = exit(&details, 0);
+    let is_long = |text: &str| text.contains("\nVOTES, ");
+    assert!(is_long(details) && !is_long(&short), "{details}");
+    let shown = exit(&out, 0);
+    assert!(shown.ends_with(&short), "{shown}");
+    let command = format!("hall result {}", play.talk);
+    assert_eq!(shown.matches(&command).count(), 1, "{shown}");
+    for more in [&["--details"][..], &["--json"], &["--details", "--json"]] {
+        let out = support::output(&mut play.short(&[&args[..], more].concat()));
+        let shown = exit(&out, 3);
+        if more.contains(&"--json") {
+            let value: Value = serde_json::from_str(shown).unwrap();
+            assert_eq!(value, json!({"exit":3, "text":short}));
+        } else {
+            assert_eq!(shown, short);
+        }
+    }
 }
 
 #[test]
@@ -486,7 +608,7 @@ fn json_has_one_response_and_no_folder_stays() {
     let part = starts as u64 / 3;
     assert_eq!(
         value,
-        json!({"exit":0, "text":format!("{0} ended. Run hall result {0}.", play.talk),
+        json!({"exit":0, "text":play.result(),
         "data":{"talk":play.talk, "starts":starts, "cap":36, "models":[
             {"program":"claude", "model":"opus", "tokens":part * 120, "price":part as f64 * 0.25},
             {"program":"claude", "model":"small", "tokens":part * 120, "price":part as f64 * 0.25},
@@ -699,9 +821,9 @@ fn a_tool_that_the_hall_does_not_know_ends_the_seat() {
     // No seat gets a new start, so nobody is left who can answer.
     let (code, shown) = runner.end();
     assert_eq!(code, Some(0), "{shown}");
-    assert!(shown.contains("Step 1 (fact) closed with no answer from s1, s2, s3."));
+    assert!(shown.contains("Step 1 (facts) closed with no answer from s1, s2, s3."));
     let result = play.home.run(&["result", &play.talk]);
-    assert!(exit(&result, 0).contains(&format!("{}: TOO_FEW", play.talk)));
+    assert!(exit(&result, 0).contains(&format!("{}: TOO_FEW.", play.talk)));
     assert!(!shown.contains("Saved as"), "{shown}");
     assert_eq!(play.starts(), 3);
 }
@@ -733,8 +855,8 @@ fn a_seat_with_an_unknown_tool_gets_no_start_in_a_later_step_or_after_an_order()
         .filter(|line| line.contains(" closed with no answer from "))
         .collect();
     let steps = [
-        "Step 1 (fact) closed with no answer from s1.",
-        "Step 2 (option) closed with no answer from s1.",
+        "Step 1 (facts) closed with no answer from s1.",
+        "Step 2 (options) closed with no answer from s1.",
         "Step 3 (first vote) closed with no answer from s1.",
         "Step 4 (objections, round 1 of 2) closed with no answer from s1.",
         "Step 5 (last vote) closed with no answer from s1.",
@@ -828,11 +950,11 @@ fn a_refused_answer_gets_a_new_start_with_the_reason() {
     runner.says("s3 claude opus: Try 1 of 3 failed. The program ended with exit 3 and no full answer. Its last error line: No login for this program.");
     runner.says("s3 claude opus: Saved as e");
     // The step does not wait for its time limit.
-    runner.says("Step 1 (fact) closed with no answer from s2.");
+    runner.says("Step 1 (facts) closed with no answer from s2.");
     let next = || (9..=11).all(|n| play.stub(&format!("start-{n}/ready")).exists());
     assert!(wait_until(next), "{}", runner.text());
     let result = play.home.run(&["due", &play.talk]);
-    let line = "No answer in step 1 (fact): s2. The lead saved this for s2.\n";
+    let line = "No answer in step 1 (facts): s2. The lead saved this for s2.\n";
     assert!(exit(&result, 0).contains(line));
     let shown = runner.stop();
     assert!(!shown.contains("Marker"), "{shown}");
@@ -1183,7 +1305,7 @@ The agents get no folder.
 A Codex agent can read each file that your user can read. What it reads can go to OpenAI and to the other agents.
 Your private AGENTS.md reaches it.
 To run without Codex, add --no-codex to the same command.
-Step 1 (fact) waits for s1, s2, s3.
+Step 1 (facts) waits for s1, s2, s3.
 s1 codex gpt-9: ",
         play.talk
     );
@@ -1326,8 +1448,8 @@ fn a_process_that_left_its_group_keeps_the_step_waiting() {
         play.mode(&format!("s{n}.2"), "hold");
     }
     kill_process(old, Signal::KILL).unwrap();
-    runner.says("Step 1 (fact) closed with no answer from s3.");
-    let saved = "silent: s3 gives no answer in step 1 (fact). Saved by: lead, agent.";
+    runner.says("Step 1 (facts) closed with no answer from s3.");
+    let saved = "silent: s3 gives no answer in step 1 (facts). Saved by: lead, agent.";
     assert!(why(&play).contains(saved));
     // The next step does not wait for this seat, so it gets no line there.
     let silent = "s3 claude opus: This seat gives no answer in this step.";
@@ -1386,7 +1508,7 @@ fn the_answers_of_other_seats_come_in_after_a_seat_is_silent() {
     for n in [1, 2] {
         runner.says(&format!("s{n} claude opus: Saved as e"));
     }
-    runner.says("Step 1 (fact) closed with no answer from s3.");
+    runner.says("Step 1 (facts) closed with no answer from s3.");
     runner.stop();
 }
 
@@ -1423,7 +1545,7 @@ If too few other seats answered, hall silent ends the talk.
     fs::remove_file(play.stub("all")).unwrap();
     let (code, shown) = play.start(&args).end();
     assert_eq!(code, Some(0), "{shown}");
-    assert!(shown.ends_with(&format!("{talk} ended. Run hall result {talk}.\n")));
+    assert!(shown.ends_with(&play.result()), "{shown}");
     assert!(!shown.contains("closed with no answer"), "{shown}");
 }
 
@@ -1470,7 +1592,7 @@ fn the_other_seats_answer_before_a_program_out_of_order_ends_the_runner() {
     // Codex still fails, but no later step waits for its seat.
     assert_eq!(code, Some(0), "{shown}");
     assert!(!shown.contains("No agent of"), "{shown}");
-    assert!(shown.ends_with(&format!("{0} ended. Run hall result {0}.\n", play.talk)));
+    assert!(shown.ends_with(&play.result()), "{shown}");
 }
 
 #[test]
@@ -1511,7 +1633,7 @@ fn a_program_with_too_much_output_is_not_out_of_order() {
     let failed = "s1 claude opus: Try 1 of 1 failed. Its output was too long.\ns1 claude opus: This seat gives no answer in this step.\n";
     assert!(shown.contains(failed), "{shown}");
     assert!(!shown.contains("has no try left"), "{shown}");
-    assert!(shown.contains("Step 1 (fact) closed with no answer from s1."));
+    assert!(shown.contains("Step 1 (facts) closed with no answer from s1."));
     let why = why(&play);
     assert!(
         why.contains("silent: s1 gives no answer in step 1"),
@@ -1854,8 +1976,11 @@ fn without_details_the_runner_shows_the_steps_and_the_total() {
         .lines()
         .filter(|line| line.starts_with("Step "))
         .collect();
-    assert_eq!(steps[0], "Step 1 (fact) waits for s1, s2, s3.", "{shown}");
-    assert_eq!(steps[1], "Step 2 (option) waits for s1, s2, s3.", "{shown}");
+    assert_eq!(steps[0], "Step 1 (facts) waits for s1, s2, s3.", "{shown}");
+    assert_eq!(
+        steps[1], "Step 2 (options) waits for s1, s2, s3.",
+        "{shown}"
+    );
     let last = steps.last().unwrap();
     assert!(last.starts_with("Step 5 (last vote) waits for s1, s2, s3."));
     for hidden in ["Saved as", "refused", "tokens reported"] {
@@ -1881,7 +2006,7 @@ fn without_details_each_try_with_no_answer_gets_a_line() {
     for line in [
         "s1 claude opus: Try 1 of 3 failed. It reached its time limit after 4 s.\n",
         "s3 codex default: Codex reported: Slow network.\ns3 codex default: The hall ended this agent,",
-        "Step 1 (fact) closed with no answer from s3.\nStep 2 (option) waits for s1, s2.\n",
+        "Step 1 (facts) closed with no answer from s3.\nStep 2 (options) waits for s1, s2.\n",
     ] {
         assert!(shown.contains(line), "{line}\n{shown}");
     }
@@ -1908,16 +2033,18 @@ fn without_details_a_note_before_an_answer_is_hidden_and_one_model_has_a_total()
 fn a_talk_that_waits_for_a_ruling_ends_the_runner() {
     let play = Play::open(3, &["--ruling"]);
     let args = ["--claude", "opus=3"];
+    let (code, shown) = play.start(&args).end();
+    assert_eq!(code, Some(0), "{shown}");
+    let result = play.result();
+    let command = format!("You decide. Run hall rule {}-o0 ", play.talk);
+    assert!(result.lines().last().unwrap().contains(&command));
     let waits = format!(
-        "{0} waits for a ruling.
+        "{} waits for a ruling.
 A ruling is the final decision. A person, or an agent with the lead word, can choose each option, also one that is not at the top, or none.
-Run hall result {0}.\n",
+{result}",
         play.talk
     );
-    let first = play.start(&args);
-    first.says(&waits);
-    let (code, shown) = first.end();
-    assert_eq!(code, Some(0), "{shown}");
+    assert!(shown.ends_with(&waits), "{shown}");
     let starts = play.starts();
     assert!(starts > 0);
     // A second runner shows no plan and starts nothing.
@@ -1953,8 +2080,7 @@ fn an_answer_after_the_end_of_its_step_does_not_end_the_runner() {
     assert_eq!(code, Some(0), "{shown}");
     let line = "s1 claude opus: The step closed before this answer. It does not count.\n";
     assert_eq!(shown.matches(line).count(), 1, "{shown}");
-    let ended = format!("{0} ended. Run hall result {0}.\n", play.talk);
-    assert!(shown.contains(&ended), "{shown}");
+    assert!(shown.ends_with(&play.result()), "{shown}");
 }
 
 #[cfg(debug_assertions)]

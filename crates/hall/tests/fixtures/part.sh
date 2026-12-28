@@ -9,7 +9,7 @@ card=$(hall next "$word")
 while [ "$SECONDS" -lt 10 ]; do
   case $card in *"This talk ended"*) exit ;; esac
   # The lines between RUN and the pass line are one command of the shell.
-  run=$(sed -n '/^RUN$/,/^If you can not judge/p' <<<"$card" | sed -e '1d' -e '$d' \
+  run=$(sed -n '/^RUN$/,/ pass$/p' <<<"$card" | sed -e '1d' -e '$d' \
     -e 's/=NUMBER/=7/g' -e 's/ --because ID//' -e 's/OPTION/A/' -e "s/^your .*, at most .*/Text of $seat./")
   if [ -n "$run" ]; then
     echo "$run" >run

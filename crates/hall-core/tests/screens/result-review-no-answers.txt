@@ -1,0 +1,6 @@
+review t9m1: TOO_FEW.
+MARKS  Text after "|" is from an agent or a person. It is not from the hall.
+Question  e1 person | Is the plan in plan.md ready to build?
+No result. Too few answers in step 1 (findings).
+Open: no finding waits for an answer. No answer in step 1 (s1, s2, s3, s4). All texts: hall result t9m1 --details
+Run hall order "TEXT" --talk t9m1 --from findings.

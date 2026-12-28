@@ -288,9 +288,7 @@ fn the_screen_forms_accept_completed_answers_but_not_placeholders() {
 use std::collections::BTreeMap;
 
 use hall_core::entry::{Action, Arrival, Data, Entry, PartKey, Place, Row};
-use hall_core::talk::{
-    Act, Close, Deal, Debt, OptionLine, Order, Payload, RULES, Shown, Start, apply,
-};
+use hall_core::talk::{Act, Close, Deal, Debt, OptionLine, Order, Payload, Shown, Start, apply};
 use hall_core::text::{OptionId, escape};
 use hall_core::view::{Data as ViewData, ReadEntry};
 
@@ -344,7 +342,7 @@ impl Fixture {
             door,
             action,
             data: Data {
-                rules: RULES,
+                rules: self.talk.rules(),
                 value,
             },
         };
@@ -371,7 +369,7 @@ impl Fixture {
                     page: 0,
                     ids: vec![],
                     act_card: false,
-                    version: RULES,
+                    version: self.talk.rules(),
                 }),
                 None,
             );
@@ -456,7 +454,7 @@ impl Fixture {
 }
 
 fn options(ids: &[u64]) -> Vec<OptionLine> {
-    (b'A'..)
+    (0..)
         .zip(ids)
         .map(|(c, &n)| OptionLine {
             label: OptionId::new(c).unwrap(),
@@ -551,10 +549,10 @@ fn vote_fixture() -> Fixture {
     let choices = &[2, 19, 22];
     f.start(3, 1, start(&[3], choices));
     f.pad(71);
-    let scores = (*b"ABC")
+    let scores = ["A", "B", "C"]
         .into_iter()
         .zip([3, 6, 7])
-        .map(|(letter, value)| (OptionId::new(letter).unwrap(), value))
+        .map(|(letter, value)| (OptionId::parse(letter).unwrap(), value))
         .collect();
     f.act(
         3,
@@ -811,7 +809,7 @@ fn full_card(n: u16) -> (Fixture, Vec<EntryNo>) {
     let scores = options
         .iter()
         .enumerate()
-        .map(|(i, _)| (OptionId::new(b'A' + i as u8).unwrap(), 10))
+        .map(|(i, _)| (OptionId::new(i).unwrap(), 10))
         .collect::<BTreeMap<_, _>>();
     f.act(
         1,

@@ -171,7 +171,7 @@ fn a_start_retries_after_an_older_process_ends_its_drain() {
     let mut stop = peer();
     writeln!(
         stop.get_mut(),
-        r#"{{"protocol":1,"stop":{{"door":"terminal"}}}}"#
+        r#"{{"protocol":2,"stop":{{"door":"terminal"}}}}"#
     )
     .unwrap_or_else(|error| panic!("{error}"));
     let mut reply = String::new();

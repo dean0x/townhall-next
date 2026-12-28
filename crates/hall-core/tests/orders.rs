@@ -4,10 +4,11 @@ pub mod support;
 
 use std::time::Duration;
 
+use hall_core::check::OpenFault;
 use hall_core::engine::{Control, GiveOrder, Input, Open, Refusal, Reply, Rule};
 use hall_core::entry::{Door, TalkId};
 use hall_core::format::Format;
-use hall_core::talk::{MAIN, RULES, Shown, Talk};
+use hall_core::talk::{MAIN, Shown, Talk};
 use hall_core::text::OptionId;
 use hall_core::view::{CliCard, Request, SeatCard, Viewer, render};
 use support::{KEY, Play, rid, seat};
@@ -183,8 +184,16 @@ fn open_accepts_only_the_seat_width_and_option_limits() {
         TalkId::parse("t9m1").unwrap(),
         Format::builtin("decision").unwrap(),
     );
-    for (seats, width, option_count) in [(2, 1, 2), (51, 1, 2), (3, 0, 2), (3, 51, 2), (3, 1, 13)] {
-        refuse(&mut template, Refusal::Form, |p| {
+    let seat_limits = OpenFault::Seats { low: 3, high: 50 };
+    let many = OpenFault::ManyOptions { seats: 3, most: 12 };
+    for (seats, width, option_count, fault) in [
+        (2, 1, 2, seat_limits),
+        (51, 1, 2, seat_limits),
+        (3, 0, 2, OpenFault::Width),
+        (3, 51, 2, OpenFault::Width),
+        (3, 1, 13, many),
+    ] {
+        refuse(&mut template, Refusal::Numbers(fault), |p| {
             p.send(Input::Open(open(seats, width, &OPTIONS[..option_count])))
         });
     }
@@ -231,7 +240,7 @@ fn shown(play: &mut Play, page: u16, act_card: bool) -> Reply {
             page,
             ids: vec![],
             act_card,
-            version: RULES,
+            version: play.talk.rules(),
         },
         door: Door::Terminal,
     })
@@ -318,7 +327,7 @@ fn a_ruling_is_refused_before_the_vote() {
             track: MAIN,
             actor: Control::Terminal,
             run: 0,
-            choice: OptionId::new(b'A'),
+            choice: OptionId::parse("A"),
             reason: "Use the level path.",
         }))
     });

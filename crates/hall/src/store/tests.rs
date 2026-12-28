@@ -259,12 +259,16 @@ use hall_core::engine::{self, Env, Input, Open};
 
 fn sample(db: &mut Connection, label: &str, request: &str) -> TalkId {
     let id = TalkId::parse(label).unwrap();
-    let talk = Talk::new(id.clone(), Format::builtin("decision").unwrap());
+    let talk = Talk::new(id, Format::builtin("decision").unwrap());
+    save_open(db, &talk, request)
+}
+
+fn save_open(db: &mut Connection, talk: &Talk, request: &str) -> TalkId {
     let key = [22; 32];
     let tx = db.transaction().unwrap();
-    let mut sum = insert_talk(&tx, &talk, &key).unwrap();
+    let mut sum = insert_talk(&tx, talk, &key).unwrap();
     let decision = engine::decide(
-        &talk,
+        talk,
         Input::Open(Open {
             id: RequestId::new(request.into()).unwrap(),
             question: "Which road?",
@@ -288,7 +292,114 @@ fn sample(db: &mut Connection, label: &str, request: &str) -> TalkId {
         sum = append(&tx, row, &sum).unwrap();
     }
     tx.commit().unwrap();
-    id
+    talk.id().clone()
+}
+
+#[test]
+fn a_new_talk_has_rules_number_2_and_an_old_one_keeps_1() {
+    let (_root, home) = home();
+    let mut store = Store::open(&home, owner()).unwrap();
+    let new = sample(&mut store.db, "tnew", "call-new");
+    let id = TalkId::parse("told").unwrap();
+    let old = Talk::saved(id, Format::builtin("decision").unwrap(), 1).unwrap();
+    let old = save_open(&mut store.db, &old, "call-old");
+    for (id, number) in [(new, 2), (old, 1)] {
+        assert_eq!(store.replay(&id).unwrap().unwrap().talk.rules(), number);
+        let mut select = store
+            .db
+            .prepare(
+                "SELECT rules FROM talk WHERE id=?1
+                UNION SELECT json_extract(CAST(data AS TEXT), '$.rules') FROM entry WHERE talk=?1",
+            )
+            .unwrap();
+        let saved = select.query_map([id.as_str()], |r| r.get(0)).unwrap();
+        assert_eq!(saved.collect::<Result<Vec<u32>, _>>().unwrap(), [number]);
+    }
+}
+
+/// Change the data of one row, and make each checksum of the talk again.
+fn rewrite(db: &Connection, id: &TalkId, n: i64, change: fn(&mut serde_json::Value)) {
+    let (format, key, rules): ([u8; 32], [u8; 32], u32) = db
+        .query_row(
+            "SELECT format_sum, key, rules FROM talk WHERE id=?1",
+            [id.as_str()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    let mut sum = talk_sum(id, &format, rules, &key);
+    let mut select = db.prepare(SELECT_ROWS).unwrap();
+    let rows = select
+        .query_map(params![id.as_str(), MAX_SQL_FIELD, MAX_ROWS], |r| {
+            Ok(Fields::read(r).unwrap())
+        })
+        .unwrap();
+    for mut row in rows.collect::<Result<Vec<_>, _>>().unwrap() {
+        if row.n == n {
+            let mut data = serde_json::from_slice(&row.data).unwrap();
+            change(&mut data);
+            row.data = serde_json::to_vec(&data).unwrap();
+        }
+        sum = row.sum(&sum);
+        db.execute(
+            "UPDATE entry SET data=?3, sum=?4 WHERE talk=?1 AND n=?2",
+            params![row.id, row.n, row.data, sum],
+        )
+        .unwrap();
+    }
+    db.execute(
+        "UPDATE talk SET tail_sum=?2 WHERE id=?1",
+        params![id.as_str(), sum],
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_row_that_this_build_does_not_know_closes_the_talk() {
+    let (_root, home) = home();
+    let mut store = Store::open(&home, owner()).unwrap();
+    let id = sample(&mut store.db, "tgrps", "call");
+    rewrite(&store.db, &id, 1, |_| ());
+    assert!(store.replay(&id).unwrap().is_some());
+
+    let groups = |data: &mut serde_json::Value| data["value"]["Open"]["groups"] = 2.into();
+    rewrite(&store.db, &id, 1, groups);
+    assert!(matches!(store.replay(&id), Err(Error::Damage)));
+    rewrite(&store.db, &id, 1, |data| {
+        let open = data["value"]["Open"].as_object_mut().unwrap();
+        open.remove("groups").unwrap();
+    });
+    assert!(store.replay(&id).unwrap().is_some());
+
+    for n in [1, 4] {
+        rewrite(&store.db, &id, n, |data| data["rules"] = 3.into());
+        assert!(matches!(store.replay(&id), Err(Error::Damage)), "{n}");
+        rewrite(&store.db, &id, n, |data| data["rules"] = 2.into());
+        assert!(store.replay(&id).unwrap().is_some());
+    }
+}
+
+#[test]
+fn a_talk_with_a_higher_rules_number_is_newer_and_not_damaged() {
+    let (_root, home) = home();
+    let mut store = Store::open(&home, owner()).unwrap();
+    let id = sample(&mut store.db, "tnext", "call-1");
+    let good = sample(&mut store.db, "tgood", "call-2");
+    let set = "UPDATE talk SET rules=?2 WHERE id=?1";
+    for number in [3, i64::from(u32::MAX) + 1, i64::MAX] {
+        store.db.execute(set, params![id.as_str(), number]).unwrap();
+        assert!(matches!(store.replay(&id), Err(Error::NewerTalk)));
+        let mut talks = Vec::new();
+        let done = store.verify(None, |name, check| talks.push((name.to_owned(), check)));
+        assert!(done.unwrap());
+        assert!(
+            matches!(talks.as_slice(), [(a, Ok(())), (b, Err(Error::NewerTalk))]
+            if a == good.as_str() && b == id.as_str())
+        );
+    }
+    for number in [-1, 0, 1] {
+        store.db.execute(set, params![id.as_str(), number]).unwrap();
+        assert!(matches!(store.replay(&id), Err(Error::Damage)), "{number}");
+    }
 }
 
 #[test]
@@ -677,7 +788,7 @@ fn a_later_shown_row_keeps_a_talk_ended() {
                 page: 1,
                 ids: Vec::new(),
                 act_card: false,
-                version: RULES,
+                version: saved.talk.rules(),
             },
             door: Door::Cli,
         },

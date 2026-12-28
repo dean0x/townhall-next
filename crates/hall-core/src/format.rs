@@ -6,9 +6,17 @@ use std::time::Duration;
 
 use toml::{Table, Value};
 
-const BUILTIN: &str = include_str!("../formats/decision.toml");
+const BUILTIN: [(&str, &str); 7] = [
+    ("decision", include_str!("../formats/decision.toml")),
+    ("review", include_str!("../formats/review.toml")),
+    ("devil", include_str!("../formats/devil.toml")),
+    ("forecast", include_str!("../formats/forecast.toml")),
+    ("cause", include_str!("../formats/cause.toml")),
+    ("debate", include_str!("../formats/debate.toml")),
+    ("retro", include_str!("../formats/retro.toml")),
+];
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum FormatError {
     UnknownFormat,
     Syntax,
@@ -21,7 +29,12 @@ impl fmt::Display for FormatError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::UnknownFormat => {
-                f.write_str("Unknown format. Run hall open with a built-in format name.")
+                let names: Vec<_> = Format::names().collect();
+                write!(
+                    f,
+                    "Unknown format. Run hall open again with one of these names: {}.",
+                    names.join(", ")
+                )
             }
             Self::Syntax => {
                 f.write_str("Invalid format text. Run hall open with a built-in format name.")
@@ -52,15 +65,20 @@ pub struct Format {
     roles: BTreeMap<String, Role>,
     steps: Vec<Step>,
     result: ResultRule,
+    uses: BTreeMap<String, Use>,
 }
 
 impl Format {
     pub fn builtin(name: &str) -> Result<Self, FormatError> {
-        let format = Self::parse(BUILTIN)?;
-        if format.name != name {
-            return Err(FormatError::UnknownFormat);
-        }
-        Ok(format)
+        let (_, source) = BUILTIN
+            .iter()
+            .find(|(known, _)| *known == name)
+            .ok_or(FormatError::UnknownFormat)?;
+        Self::parse(source)
+    }
+
+    pub fn names() -> impl Iterator<Item = &'static str> {
+        BUILTIN.iter().map(|(name, _)| *name)
     }
 
     pub fn parse(source: &str) -> Result<Self, FormatError> {
@@ -94,6 +112,89 @@ impl Format {
     pub fn result(&self) -> &ResultRule {
         &self.result
     }
+
+    pub(crate) fn use_of(&self, kind: &str) -> Option<Use> {
+        self.uses.get(kind).copied()
+    }
+
+    /// The kind that the counted vote is about.
+    pub(crate) fn item(&self) -> Option<&str> {
+        self.kinds(Use::Item).next()
+    }
+
+    pub(crate) fn kinds(&self, wanted: Use) -> impl Iterator<Item = &str> {
+        self.uses
+            .iter()
+            .filter(move |&(_, &found)| found == wanted)
+            .map(|(kind, _)| kind.as_str())
+    }
+
+    /// The kinds that need an answer.
+    pub(crate) fn answered(&self) -> impl Iterator<Item = &str> {
+        self.steps
+            .iter()
+            .flat_map(|step| &step.say)
+            .filter_map(Say::answers)
+    }
+
+    /// The rule of the counted vote.
+    pub(crate) fn counted_rule(&self) -> Option<&Say> {
+        self.steps.get(self.result.counted)?.say.first()
+    }
+
+    pub(crate) fn rounds(&self, step: &Step) -> u16 {
+        if step.again.is_some() { self.laps } else { 1 }
+    }
+
+    pub(crate) fn role(&self, step: &Step) -> Option<&Role> {
+        self.roles.get(&step.who.role)
+    }
+
+    /// How many seats belong to a role with one seat. They are the last ones.
+    pub(crate) fn single_seats(&self) -> u16 {
+        self.roles
+            .values()
+            .filter(|role| role.is_single())
+            .fold(0, |sum, _| sum + 1)
+    }
+
+    /// The least and the largest number of seats of a talk.
+    pub fn seat_range(&self) -> (u16, u16) {
+        self.roles
+            .values()
+            .filter(|role| !role.is_ruling())
+            .fold((0, 0), |(low, high), role| {
+                (
+                    low.saturating_add(role.seats.0),
+                    high.saturating_add(role.seats.1),
+                )
+            })
+    }
+
+    /// How many seats a step asks, in a talk of `seats` seats with `given` options.
+    pub(crate) fn asked(&self, step: &Step, seats: u16, given: usize) -> Option<u16> {
+        let role = self.role(step)?;
+        if role.seats.1 == 1 {
+            return Some(1);
+        }
+        let many = seats.checked_sub(self.single_seats())?;
+        match step.who.scope {
+            Scope::All => Some(many),
+            Scope::Draw(n) => Some(n.saturating_sub(u16::try_from(given).ok()?).min(many)),
+            Scope::Panel => role.panel_size(many),
+        }
+    }
+}
+
+/// What the texts of a kind are for. The rules decide it, never the name of the kind.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Use {
+    /// The counted vote is about it.
+    Item,
+    Against,
+    Answer,
+    /// Each other text of a collect step.
+    Material,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -108,6 +209,15 @@ impl Role {
             Some(all) if seats <= all => seats,
             _ => panel.draw.min(seats),
         })
+    }
+
+    /// A person has this role, not a seat.
+    pub(crate) fn is_ruling(&self) -> bool {
+        self.seats == (0, 1)
+    }
+
+    pub(crate) fn is_single(&self) -> bool {
+        self.seats == (1, 1)
     }
 }
 
@@ -125,8 +235,29 @@ pub struct Step {
     pub brief: Brief,
     pub say: Vec<Say>,
     pub show: Option<Vec<String>>,
+    /// Each seat gets one item of this kind, and the items come from `open`.
+    pub deal: Option<String>,
     pub close: Close,
     pub again: Option<String>,
+}
+
+impl Step {
+    /// The name as a person reads it. A command takes `name` itself.
+    pub(crate) fn title(&self) -> String {
+        self.name.replace('_', " ")
+    }
+
+    pub(crate) fn is_ruling(&self) -> bool {
+        self.say
+            .iter()
+            .any(|say| matches!(say.form, Form::Pick { .. }))
+    }
+
+    pub(crate) fn rules(&self, round: u16) -> impl Iterator<Item = &Say> {
+        self.say
+            .iter()
+            .filter(move |say| say.lap.is_none_or(|lap| lap == round))
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -174,6 +305,20 @@ pub struct Say {
     pub because: Option<Because>,
 }
 
+impl Say {
+    /// The kind that this rule answers.
+    pub(crate) fn answers(&self) -> Option<&str> {
+        match &self.form {
+            Form::Text {
+                to,
+                effect: Effect::Answer,
+                ..
+            } => to.as_deref(),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Maximum {
     Fixed(u16),
@@ -196,6 +341,19 @@ pub enum Form {
         on: String,
         reason: u16,
     },
+    Number {
+        reason: u16,
+    },
+}
+
+impl Form {
+    /// The kind that a vote is about.
+    pub fn on(&self) -> Option<&str> {
+        match self {
+            Self::Score { on, .. } | Self::Pick { on, .. } => Some(on),
+            Self::Text { .. } | Self::Number { .. } => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -243,13 +401,18 @@ pub enum Short {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ResultRule {
     pub count: Count,
-    pub shift: [usize; 2],
+    /// The vote before the discussion, if the format has two votes.
+    pub first: Option<usize>,
+    pub counted: usize,
     pub lists: Vec<ResultList>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Count {
     Points,
+    /// Each item counts for itself, so no item wins.
+    Each,
+    Median,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -329,6 +492,7 @@ fn parse_format(source: &str) -> Parsed<Format> {
         steps.push(parse_step(value, &steps, &roles, laps)?);
     }
     check_links(&steps)?;
+    let result = parse_result(fields.get("result")?, &steps)?;
     Ok(Format {
         source: source.into(),
         name: fields.read("format", name)?,
@@ -337,9 +501,35 @@ fn parse_format(source: &str) -> Parsed<Format> {
         limit: fields.read("limit", duration)?,
         laps,
         roles,
-        result: parse_result(fields.get("result")?, &steps)?,
+        uses: find_uses(&steps, &result),
+        result,
         steps,
     })
+}
+
+fn find_uses(steps: &[Step], result: &ResultRule) -> BTreeMap<String, Use> {
+    let item = steps
+        .get(result.counted)
+        .and_then(|step| step.say.first()?.form.on());
+    let mut uses: BTreeMap<_, _> = item
+        .map(|kind| (kind.to_owned(), Use::Item))
+        .into_iter()
+        .collect();
+    for step in steps {
+        for say in &step.say {
+            let found = match &say.form {
+                Form::Text { effect, .. } => match effect {
+                    Effect::Against => Use::Against,
+                    Effect::Answer => Use::Answer,
+                    Effect::None if step.kind == StepKind::Collect => Use::Material,
+                    Effect::None => continue,
+                },
+                Form::Score { .. } | Form::Pick { .. } | Form::Number { .. } => continue,
+            };
+            uses.entry(say.kind.clone()).or_insert(found);
+        }
+    }
+    uses
 }
 
 fn parse_roles(value: &Value, key: &'static str) -> Parsed<BTreeMap<String, Role>> {
@@ -381,9 +571,9 @@ fn parse_step(
     let fields = Fields::check(
         table(value, "step")?,
         &[
-            "name", "kind", "who", "brief", "say", "show", "same", "close", "again",
+            "name", "kind", "who", "brief", "say", "show", "deal", "same", "close", "again",
         ],
-        &["see", "deal", "per", "enough", "on_limit"],
+        &["see", "per", "enough", "on_limit"],
     )?;
     let step_name = fields.read("name", name)?;
     if prior.iter().any(|step| step.name == step_name) {
@@ -419,6 +609,9 @@ fn parse_step(
                 .collect()
         })?
         .or_else(|| base.and_then(|step| step.show.clone()));
+    let deal = fields
+        .optional("deal", name)?
+        .or_else(|| base.and_then(|step| step.deal.clone()));
     let close = fields.inherit("close", base.map(|step| &step.close), parse_close)?;
     let again = fields
         .optional("again", parse_again)?
@@ -437,6 +630,7 @@ fn parse_step(
         brief,
         say,
         show,
+        deal,
         close,
         again,
     })
@@ -571,7 +765,7 @@ fn parse_say(value: &Value, laps: u16) -> Parsed<Say> {
 
 fn parse_form(fields: &Fields<'_>, effect: Effect) -> Parsed<Form> {
     let form = fields.optional("form", string)?;
-    if matches!(form, Some("rank" | "share" | "number" | "consent")) {
+    if matches!(form, Some("rank" | "share" | "consent")) {
         return Err(FormatError::NotYet("form"));
     }
     let reject = |keys: &[&'static str]| {
@@ -607,6 +801,12 @@ fn parse_form(fields: &Fields<'_>, effect: Effect) -> Parsed<Form> {
                 Ok(Form::Pick { on, reason })
             }
         }
+        Some("number") => {
+            reject(&["to", "effect", "chars", "on", "range"])?;
+            Ok(Form::Number {
+                reason: fields.read("reason", positive)?,
+            })
+        }
         _ => Err(FormatError::Invalid("form")),
     }
 }
@@ -621,11 +821,11 @@ fn parse_because(value: &Value, key: &'static str) -> Parsed<Because> {
 
 fn parse_result(value: &Value, steps: &[Step]) -> Parsed<ResultRule> {
     let fields = Fields::check(table(value, "result")?, &["count", "shift", "lists"], &[])?;
-    if fields.read("count", string)? != "points" {
-        return Err(FormatError::NotYet("count"));
-    }
-    let [first, last] = fields.read("shift", array)? else {
-        return Err(FormatError::Invalid("shift"));
+    let count = match fields.read("count", string)? {
+        "points" => Count::Points,
+        "each" => Count::Each,
+        "median" => Count::Median,
+        _ => return Err(FormatError::NotYet("count")),
     };
     let index = |value| -> Parsed<usize> {
         let name = string(value, "shift")?;
@@ -634,8 +834,12 @@ fn parse_result(value: &Value, steps: &[Step]) -> Parsed<ResultRule> {
             .position(|step| step.name == name && step.kind == StepKind::Vote)
             .ok_or(FormatError::Invalid("shift"))
     };
-    let shift = [index(first)?, index(last)?];
-    if shift[0] >= shift[1] {
+    let (first, counted) = match fields.read("shift", array)? {
+        [only] => (None, index(only)?),
+        [first, last] => (Some(index(first)?), index(last)?),
+        _ => return Err(FormatError::Invalid("shift")),
+    };
+    if first.is_some_and(|first| first >= counted) {
         return Err(FormatError::Invalid("shift"));
     }
     let lists = fields
@@ -649,18 +853,19 @@ fn parse_result(value: &Value, steps: &[Step]) -> Parsed<ResultRule> {
         })
         .collect::<Parsed<_>>()?;
     Ok(ResultRule {
-        count: Count::Points,
-        shift,
+        count,
+        first,
+        counted,
         lists,
     })
 }
 
 fn check_links(steps: &[Step]) -> Parsed<()> {
-    let kind_exists = |kind: &str| {
-        steps
-            .iter()
-            .any(|step| step.say.iter().any(|say| say.kind == kind))
-    };
+    let any_rule = |test: &dyn Fn(&Say) -> bool| steps.iter().any(|step| step.say.iter().any(test));
+    let is_made = |kind: &str| any_rule(&|say| say.kind == kind);
+    // A kind that a vote is about and no step makes comes from `open`.
+    let from_open = |kind: &str| !is_made(kind) && any_rule(&|say| say.form.on() == Some(kind));
+    let is_known = |kind: &str| is_made(kind) || from_open(kind);
     for (i, step) in steps.iter().enumerate() {
         if let Some(again) = &step.again
             && !steps[..=i].iter().any(|step| &step.name == again)
@@ -668,22 +873,23 @@ fn check_links(steps: &[Step]) -> Parsed<()> {
             return Err(FormatError::Invalid("again.to"));
         }
         if let Some(show) = &step.show
-            && !show.iter().all(|kind| kind_exists(kind))
+            && !show.iter().all(|kind| is_known(kind))
         {
             return Err(FormatError::Invalid("show"));
         }
+        if let Some(deal) = &step.deal
+            && !from_open(deal)
+        {
+            return Err(FormatError::Invalid("deal"));
+        }
         for say in &step.say {
-            let link = match &say.form {
-                Form::Text { to, .. } => to.as_ref().map(|to| ("to", to)),
-                Form::Score { on, .. } | Form::Pick { on, .. } => Some(("on", on)),
-            };
-            if let Some((key, kind)) = link
-                && !kind_exists(kind)
+            if let Form::Text { to: Some(to), .. } = &say.form
+                && !is_known(to)
             {
-                return Err(FormatError::Invalid(key));
+                return Err(FormatError::Invalid("to"));
             }
             if let Some(because) = &say.because
-                && !kind_exists(&because.kind)
+                && !is_made(&because.kind)
             {
                 return Err(FormatError::Invalid("because"));
             }
