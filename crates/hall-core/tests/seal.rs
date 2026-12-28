@@ -1149,6 +1149,81 @@ fn a_discussion_stays_in_its_group_until_the_release() {
 }
 
 #[test]
+fn why_shows_each_round_of_facts_only_after_its_own_close() {
+    const OPEN: &str = "e1 question\ne1 person | Where does the path go?\n";
+    const OLD: &str = "e3 fact\ne3 s1 | AmberBeacon\n";
+    const CLOSED: &str = "e4 fact\ne4 s2 | StoneArch\ne5 pass\ne6 pass\ne7 pass\ne8 pass\n";
+    const RESTART: &str = concat!(
+        "e3 fact (does not count)\ne3 s1 | AmberBeacon\n",
+        "e4 fact (does not count)\ne4 s2 | StoneArch\n",
+        "e5 pass (does not count)\ne6 pass (does not count)\n",
+        "e7 pass (does not count)\ne8 pass (does not count)\n",
+        "e11 order\ne11 person | Check the flood map at revision 10.\n",
+    );
+    const NEW: &str = "e13 fact\ne13 s1 | CopperBeacon\n";
+    const NEW_CLOSED: &str =
+        "e14 fact\ne14 s2 | TimberArch\ne15 pass\ne16 pass\ne17 pass\ne18 pass\n";
+    const NEXT: &str = "Run hall result t9m1.\n";
+
+    let mut play = open_groups("decision", 6, 2);
+    let check = |play: &Play, stage, public: &str, own: &str| {
+        let saved = replay(&play.talk);
+        for (state, talk) in [("live", &play.talk), ("replayed", &saved)] {
+            for (name, viewer, extra) in [
+                ("person", Viewer::Person, ""),
+                ("lead", Viewer::Lead, ""),
+                ("own seat", Viewer::Seat(seat(1)), own),
+                ("other seat", Viewer::Seat(seat(3)), ""),
+                ("other group", Viewer::Seat(seat(2)), ""),
+            ] {
+                let why = render(talk, MAIN, viewer, Request::Why(None)).unwrap();
+                let expected = format!("{OPEN}{public}{extra}{NEXT}");
+                let context = format!("{stage}, {state}, {name}");
+                for mark in ["AmberBeacon", "CopperBeacon"] {
+                    assert_eq!(
+                        why.text.contains(mark),
+                        expected.contains(mark),
+                        "{context}, mark {mark}"
+                    );
+                }
+                let lines = why
+                    .text
+                    .split_inclusive('\n')
+                    .zip(expected.split_inclusive('\n'));
+                for (n, (actual, expected)) in lines.enumerate() {
+                    assert_eq!(actual, expected, "{context}, line {}", n + 1);
+                }
+                assert_eq!(why.text.len(), expected.len(), "{context}, byte count");
+            }
+        }
+    };
+
+    play.cast(1, "fact\nAmberBeacon");
+    check(&play, "before the close", "", OLD);
+    play.cast(2, "fact\nStoneArch");
+    play.pass_due();
+    check(&play, "after the close", &format!("{OLD}{CLOSED}"), "");
+
+    assert!(matches!(
+        play.order(Some("facts")),
+        Reply::Ordered {
+            restart: Some(1),
+            ..
+        }
+    ));
+    play.cast(1, "fact\nCopperBeacon");
+    check(&play, "after the restart", RESTART, NEW);
+    play.cast(2, "fact\nTimberArch");
+    play.pass_due();
+    check(
+        &play,
+        "after the new close",
+        &format!("{RESTART}{NEW}{NEW_CLOSED}"),
+        "",
+    );
+}
+
+#[test]
 fn a_late_text_of_a_discussion_stays_in_its_group() {
     for (seats, groups) in [(6, 2), (9, 3)] {
         let mut play = open_groups("forecast", seats, groups);

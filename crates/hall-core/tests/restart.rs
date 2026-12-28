@@ -697,14 +697,17 @@ fn each_round_keeps_its_close_and_its_texts_after_a_restart() {
     check_rounds(&play);
 
     // The first round of facts is closed, and the second one is not.
-    let hidden = render(&play.talk, MAIN, Viewer::Person, Request::Why(None)).unwrap();
-    assert!(
-        hidden
-            .text
-            .contains(&format!("{old} fact (does not count)"))
-    );
-    assert!(hidden.text.contains("The map shows a bridge."));
-    assert!(!hidden.text.contains(&new.to_string()));
+    let saved = replay(&play.talk);
+    for talk in [&play.talk, &saved] {
+        let why = |id| render(talk, MAIN, Viewer::Person, Request::Why(Some(id))).unwrap();
+        assert_eq!(
+            why(old).text,
+            format!(
+                "{old} fact (does not count)\n{old} s1 | The map shows a bridge.\nRun hall result t9m1.\n"
+            )
+        );
+        assert_eq!(why(new).text, "No entry to show.\nRun hall result t9m1.\n");
+    }
 
     while play.talk.result(MAIN).is_none() {
         let is_vote = matches!(step(&play).0, 3 | 5);

@@ -297,6 +297,8 @@ pub(crate) struct Track {
     pub used: Duration,
     pub run_used: Duration,
     pub laps: BTreeMap<(u16, u16), Arc<Lap>>,
+    /// The close of each round. Keep it after a restart drops the round.
+    pub closes: BTreeMap<Place, EntryNo>,
     /// The first discussion starts for all groups at once. Keep it across restarts.
     first_discussion: Option<EntryNo>,
     pub present: Option<(u16, u16)>,
@@ -824,12 +826,13 @@ pub(crate) fn apply_saved(talk: &mut Talk, entry: Saved) -> Result<(), ApplyErro
             log.bytes = bytes;
         }
         (A::Close, P::Close(_)) if active => {
-            let lap = talk
-                .tracks
-                .get_mut(&id)
-                .and_then(|track| track.laps.get_mut(&(row.place.step, row.place.lap)))
+            let track = talk.tracks.get_mut(&id).ok_or(ApplyError::Row)?;
+            let lap = track
+                .laps
+                .get_mut(&(row.place.step, row.place.lap))
                 .ok_or(ApplyError::Row)?;
             Arc::make_mut(lap).close = Some(n);
+            track.closes.insert(row.place, n);
         }
         (A::Shown(seat), P::Shown(_)) if present.is_some() => {
             let log = Arc::make_mut(talk.seats.get_mut(seat).ok_or(ApplyError::Row)?);

@@ -483,19 +483,11 @@ impl Talk {
     }
 
     pub fn close_for(&self, place: Place) -> Option<&Close> {
-        if let Some(lap) = self.round(place) {
-            return self.closed(lap);
-        }
-        // A restart takes a round out of the state, so only its rows are left.
-        self.entries().rev().find_map(|entry| {
-            if entry.row.place == place
-                && let Payload::Close(close) = &entry.row.data.value
-            {
-                Some(close)
-            } else {
-                None
-            }
-        })
+        let &close = self.tracks.get(&place.track)?.closes.get(&place)?;
+        let Payload::Close(close) = &self.entry(close)?.row.data.value else {
+            return None;
+        };
+        Some(close)
     }
 
     pub fn in_force(&self, place: Place) -> bool {
