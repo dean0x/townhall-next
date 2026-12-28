@@ -27,8 +27,14 @@ const THREE: [&str; 3] = ["A=8 B=5 C=1", "A=8 B=2 C=6", "A=5 B=4 C=10"];
 
 /// A decision before its last vote, with one option for each letter of a ballot.
 fn start(ruling: bool, ballots: &[&str]) -> Play {
+    start_groups(1, ruling, ballots)
+}
+
+fn start_groups(groups: u16, ruling: bool, ballots: &[&str]) -> Play {
     let options = &WAYS[..ballots[0].split(' ').count()];
-    let mut play = Play::open_with_options(ballots.len() as u16, ruling, 1, options);
+    let format = Format::builtin("decision").unwrap_or_else(|err| panic!("{err}"));
+    let size = (ballots.len() as u16, groups);
+    let mut play = Play::open_groups(format, size, ruling, 1, options);
     play.pass_due();
     play.pass_due();
     for n in (1..).zip(ballots).map(|(n, _)| n) {
@@ -151,6 +157,29 @@ At the top with the join: A=B. You can name A or B in the ruling. Then give the 
             assert_eq!(data.options[0].option.to_string(), "C");
         }
     }
+}
+
+/// Group 1: A 18, B 9, C 12. Group 2: A 9, B 15, C 12. Together: A 27, B 24, C 24 of 6 ballots.
+#[test]
+fn the_line_of_the_groups_keeps_the_saved_count() {
+    let mut play = start_groups(2, false, &["A=0 B=0 C=0"; 6]);
+    vote(
+        &mut play,
+        &[
+            "A=6 B=3 C=4",
+            "A=3 B=5 C=4",
+            "A=6 B=3 C=4",
+            "A=3 B=5 C=4",
+            "A=6 B=3 C=4",
+            "A=3 B=5 C=4",
+        ],
+    );
+    // The best points of B and C are 4 in the first group and 5 in the second.
+    let (above, found) = joined(&play, &["B=C"]);
+    assert_eq!(found, lines(&[("A", 27, 0), ("BC", 27, 0)]));
+    assert!(!above.contains("group"), "{above}");
+    let line = " Top of each group: A, B. The groups differ.\n";
+    assert!(plain(&play, ResultForm::Short).text.contains(line));
 }
 
 #[test]

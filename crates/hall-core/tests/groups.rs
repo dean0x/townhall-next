@@ -6,11 +6,13 @@ pub mod support;
 
 use std::time::Duration;
 
+use hall_core::engine::{Control, Input, Rule, Silent};
 use hall_core::entry::{Entry, EntryNo};
 use hall_core::format::Format;
 use hall_core::talk::{Debt, MAIN, Outcome, Payload, Talk, apply};
-use hall_core::view::{CliCard, Request, SeatCard, Viewer, render};
-use support::{KEY, Play, replay, seat};
+use hall_core::text::OptionId;
+use hall_core::view::{CliCard, Data, GroupsData, Output, Request, SeatCard, Viewer, render};
+use support::{KEY, Play, replay, rid, seat};
 
 const DECISION: &str = include_str!("../formats/decision.toml");
 
@@ -392,5 +394,287 @@ fn the_cards_of_a_group_do_not_depend_on_another_group() {
             // The voter reads its own first vote again. The own group reads each changed text.
             assert!(own > 0, "{name} {change:?}");
         }
+    }
+}
+
+/// A talk before its last vote. The seats of `quiet` say nothing in the discussion, all others pass.
+fn before_last_vote(name: &str, (seats, groups): (u16, u16), ruling: bool, quiet: &[u16]) -> Play {
+    let options: &[&str] = match name {
+        "forecast" => &[],
+        _ => &["North", "South", "East"],
+    };
+    let format = Format::builtin(name).unwrap();
+    let mut play = Play::open_groups(format, (seats, groups), ruling, 1, options);
+    play.pass_due();
+    if name != "forecast" {
+        play.pass_due();
+    }
+    for n in due(&play) {
+        let ballot = match name {
+            "forecast" => "number 5",
+            _ => "score A=5 B=5 C=5",
+        };
+        play.cast(n, &format!("{ballot}\nI do not know yet."));
+    }
+    for n in due(&play) {
+        if quiet.contains(&n) {
+            silent(&mut play, n);
+        } else {
+            play.cast(n, "pass");
+        }
+    }
+    play
+}
+
+fn silent(play: &mut Play, n: u16) {
+    let reply = play.send(Input::Silent(Silent {
+        track: MAIN,
+        seat: seat(n),
+        actor: Control::Terminal,
+        at: None,
+    }));
+    assert_eq!(reply.exit(), 0);
+}
+
+fn show(play: &Play, request: Request<'_>) -> Output {
+    render(&play.talk, MAIN, Viewer::Person, request).unwrap()
+}
+
+/// The short result. The long one has the same words about the groups, on a line of their own.
+fn result(play: &Play, groups: &str) -> String {
+    replay(&play.talk);
+    let long = show(play, Request::ResultDetails(())).text;
+    assert!(long.contains(&format!("\n{groups}\n")), "{long}");
+    assert!(long.contains(" the hall showed to no member of any group: "));
+    let short = show(play, Request::Result(())).text;
+    assert!(short.contains(&format!(" {groups}\n")), "{short}");
+    assert_eq!(
+        short.matches(" group").count(),
+        long.matches(" group").count() - 1
+    );
+    // Eight lines and the next command.
+    assert!(short.lines().count() <= 9, "{short}");
+    assert!(!format!("{short}{long}").contains("independent"));
+    short
+}
+
+fn data(play: &Play) -> GroupsData {
+    let Some(Data::Result(data)) = show(play, Request::ResultJson(())).data else {
+        panic!("No data");
+    };
+    data.groups.unwrap()
+}
+
+/// The ballots, the top and the middle numbers of a group, and if it discussed.
+type Line = (usize, String, Option<(u64, u64)>, bool);
+
+fn each(play: &Play) -> Vec<Line> {
+    let data = data(play);
+    let numbers: Vec<_> = data.each.iter().map(|line| line.group).collect();
+    assert_eq!(numbers, (1..=numbers.len() as u16).collect::<Vec<_>>());
+    let lines = data.each.into_iter();
+    lines
+        .map(|line| {
+            let top: Vec<_> = line.top.iter().map(ToString::to_string).collect();
+            (line.ballots, top.concat(), line.middle, line.discussed)
+        })
+        .collect()
+}
+
+/// Group 1: A 17, B 16, C 4. Group 2: A 15, B 20, C 6. Group 3: A 17, B 17, C 12.
+/// Together: A 49, B 53, C 22 of 9 ballots.
+const NINE: [&str; 9] = [
+    "A=9 B=2 C=1",
+    "A=1 B=9 C=4",
+    "A=7 B=7 C=1",
+    "A=3 B=8 C=2",
+    "A=8 B=7 C=2",
+    "A=4 B=5 C=9",
+    "A=5 B=6 C=1",
+    "A=6 B=4 C=0",
+    "A=6 B=5 C=2",
+];
+
+fn last_vote(play: &mut Play, ballots: &[&str]) {
+    for (n, points) in (1..).zip(ballots) {
+        play.cast(n, &format!("score {points}\nI walked there."));
+    }
+}
+
+#[test]
+fn the_line_of_the_groups_equals_a_count_by_hand() {
+    let mut play = before_last_vote("decision", (9, 3), true, &[]);
+    last_vote(&mut play, &NINE);
+    let line = "Top of each group: A, B, A and B. The groups differ.";
+    let text = result(&play, line);
+    let best = "\nBest: B, 5.9 of 10. 4 of 9 seats give no option more points. Then A 5.4, C 2.4. ";
+    assert!(text.contains(&format!("{best}{line}\n")), "{text}");
+    // Each ballot counts one time.
+    assert!(text.starts_with("decision t9m1: NO RULING YET. 9 of 9 seats voted.\n"));
+    let expected = ["A", "B", "AB"].map(|top| (3, top.to_owned(), None, true));
+    assert_eq!(each(&play), expected);
+    assert_eq!(data(&play).differ, Some(true));
+    assert!(!data(&play).could_read_each_other);
+    // With a ruling the line is still the last part of the count.
+    let reply = play.send(Input::Rule(Rule {
+        id: rid("rule"),
+        track: MAIN,
+        actor: Control::Terminal,
+        run: 0,
+        choice: OptionId::parse("C"),
+        reason: "It is flat.",
+    }));
+    assert_eq!(reply.exit(), 0);
+    result(&play, line);
+}
+
+#[test]
+fn groups_with_one_top_do_not_differ() {
+    // Group 1: A 10, B 23, C 12. Group 2: A 12, B 14, C 12.
+    let mut play = before_last_vote("cause", (6, 2), false, &[]);
+    last_vote(
+        &mut play,
+        &[
+            "A=2 B=6 C=0",
+            "A=0 B=1 C=0",
+            "A=7 B=8 C=3",
+            "A=3 B=4 C=3",
+            "A=1 B=9 C=9",
+            "A=9 B=9 C=9",
+        ],
+    );
+    result(&play, "Top of each group: B, B.");
+    assert_eq!(data(&play).differ, Some(false));
+
+    // A tie in both groups with the same options is one top too.
+    let mut play = before_last_vote("decision", (6, 2), false, &[]);
+    last_vote(&mut play, &["A=4 B=4 C=1"; 6]);
+    result(&play, "Top of each group: A and B, A and B.");
+    assert_eq!(data(&play).differ, Some(false));
+}
+
+#[test]
+fn a_tie_of_many_options_names_five_and_counts_the_rest() {
+    let ways = ["North", "South", "East", "West", "Up", "Down", "Out"];
+    let format = Format::builtin("decision").unwrap();
+    let mut play = Play::open_groups(format, (6, 2), false, 1, &ways);
+    play.pass_due();
+    play.pass_due();
+    let equal = "score A=5 B=5 C=5 D=5 E=5 F=5 G=5\nI do not know.";
+    while !due(&play).is_empty() {
+        let is_vote = matches!(at(&play).0, 3 | 5);
+        for n in due(&play) {
+            play.cast(n, if is_vote { equal } else { "pass" });
+        }
+    }
+    let tie = "A and B and C and D and E and 2 more";
+    result(&play, &format!("Top of each group: {tie}, {tie}."));
+}
+
+#[test]
+fn a_silent_group_does_not_stop_the_talk() {
+    let mut play = before_last_vote("decision", (9, 3), false, &[2, 5, 8]);
+    assert_eq!(at(&play), (5, 1));
+    // The vote does not wait for the seats that gave no answer before it.
+    for n in [1, 3, 4, 6, 7, 9] {
+        play.cast(n, "score A=8 B=2 C=1\nI walked there.");
+    }
+    assert_eq!(
+        play.talk.result(MAIN).unwrap().outcome,
+        Some(Outcome::Answered)
+    );
+    let text = result(
+        &play,
+        "Top of each group: A, no vote, A. Group 2 did not discuss.",
+    );
+    assert!(text.starts_with("decision t9m1: ANSWERED. 6 of 9 seats voted.\n"));
+    assert_eq!(data(&play).differ, Some(false));
+    let full = (3, "A".to_owned(), None, true);
+    let quiet = (0, String::new(), None, false);
+    assert_eq!(each(&play), [full.clone(), quiet, full]);
+
+    // A group with no word in the discussion can still vote.
+    let mut play = before_last_vote("decision", (9, 3), false, &[2, 3, 5, 6, 8, 9]);
+    for n in [2, 3, 5, 6, 8, 9, 1, 4, 7] {
+        let points = if n % 3 == 2 {
+            "A=1 B=2 C=8"
+        } else {
+            "A=8 B=2 C=1"
+        };
+        play.cast(n, &format!("score {points}\nI walked there."));
+    }
+    let line = "Top of each group: A, C, A. The groups differ. Groups 2 and 3 did not discuss.";
+    result(&play, line);
+}
+
+#[test]
+fn a_forecast_shows_the_middle_number_of_each_group_and_no_judgement() {
+    // Group 1: 4, 6, 9. Group 2: 3 and 8. Together: 3, 4, 6, 8, 9.
+    let mut play = before_last_vote("forecast", (6, 2), false, &[6]);
+    for (n, value) in [(1, 4), (2, 3), (3, 9), (4, 8), (5, 6)] {
+        play.cast(n, &format!("number {value}\nIt is near."));
+    }
+    let line = "Middle number of each group: 6, 5.5.";
+    let text = result(&play, line);
+    assert!(
+        text.contains(&format!("\nMiddle number: 6. First vote: 5. {line}\n")),
+        "{text}"
+    );
+    let expected =
+        [(3, (6, 6)), (2, (3, 8))].map(|(n, middle)| (n, String::new(), Some(middle), true));
+    assert_eq!(each(&play), expected);
+    assert_eq!(data(&play).differ, None);
+}
+
+#[test]
+fn too_few_ballots_give_no_group_a_top() {
+    let mut play = before_last_vote("decision", (9, 3), false, &[]);
+    play.cast(1, "score A=8 B=2 C=1\nI walked there.");
+    play.send_at(Input::Limit(MAIN), 24 * 60 * 60);
+    assert_eq!(
+        play.talk.result(MAIN).unwrap().outcome,
+        Some(Outcome::TooFew)
+    );
+    for request in [Request::Result(()), Request::ResultDetails(())] {
+        let text = show(&play, request).text;
+        assert!(!text.contains("each group"), "{text}");
+    }
+    assert_eq!(each(&play)[0], (1, String::new(), None, true));
+    assert_eq!(data(&play).differ, None);
+}
+
+#[test]
+fn a_restart_after_a_release_says_that_the_groups_could_read_each_other() {
+    let line = "Top of each group: A, B, A and B. The groups differ.";
+    let read = format!("{line} The groups could read each other before this vote.");
+    let start = before_last_vote("decision", (9, 3), true, &[]);
+
+    // The ballots of a vote that starts again before its end stay sealed, and the discussion too.
+    let mut sealed = start.clone();
+    sealed.cast(1, "score A=8 B=2 C=1\nI walked there.");
+    assert_eq!(sealed.order(Some("last_vote")).exit(), 0);
+    last_vote(&mut sealed, &NINE);
+    result(&sealed, line);
+    assert!(!data(&sealed).could_read_each_other);
+
+    let mut due = start;
+    last_vote(&mut due, &NINE);
+    let mut late = due.clone();
+    late.send_at(Input::Limit(MAIN), 72 * 60 * 60);
+    assert_eq!(
+        late.talk.result(MAIN).unwrap().outcome,
+        Some(Outcome::NoRuling)
+    );
+    // An order with no name of a step starts the last vote again.
+    for (mut play, from) in [(due.clone(), None), (due, Some("first_vote")), (late, None)] {
+        assert_eq!(play.order(from).exit(), 0);
+        assert!(play.talk.result(MAIN).is_none());
+        if from.is_some() {
+            last_vote(&mut play, &NINE);
+            play.pass_due();
+        }
+        last_vote(&mut play, &NINE);
+        result(&play, &read);
+        assert!(data(&play).could_read_each_other);
     }
 }

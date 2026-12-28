@@ -6,12 +6,12 @@ use std::time::Duration;
 
 use serde::Serialize;
 
-use crate::count::{self, JoinedLine, Spread, Tally};
+use crate::count::{self, Ballot, JoinedLine, Spread, Tally};
 use crate::engine::{Card, NoAnswer, Refusal, Reply};
 use crate::entry::{Action, Arrival, Author, EntryNo, Place, SeatId, TrackId};
 use crate::format::{Count, Form, Format, ResultList, Role, Say, Scope, Step, StepKind, Use};
 use crate::pick::ALL_FACTS_UP_TO;
-use crate::talk::{Debt, Order, Outcome, Payload, SLOT, Saved, Shown, Start, Talk};
+use crate::talk::{Debt, Order, Outcome, Payload, Roster, SLOT, Saved, Shown, Start, Talk};
 use crate::text::{AnswerError, Join, MOST_NUMBER, OptionId};
 
 const PAGE_LIMIT: usize = 6_000;
@@ -175,10 +175,38 @@ pub struct ResultData {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub facts_not_shown: Option<usize>,
     pub no_answer: Vec<NoAnswer>,
+    /// Only a talk with two or three groups has it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub groups: Option<GroupsData>,
     /// The count of a view with joins. Each other field has the saved count.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub joined: Option<Vec<JoinedLine>>,
     pub next: String,
+}
+
+/// The last vote, counted for each blind group.
+#[derive(Debug, Serialize)]
+pub struct GroupsData {
+    pub each: Vec<GroupData>,
+    /// Two groups do not have the same options at the top. Without a top there is no answer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub differ: Option<bool>,
+    /// The talk started again after a release, which shows each discussion to all.
+    pub could_read_each_other: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct GroupData {
+    pub group: u16,
+    /// The ballots of its seats that count.
+    pub ballots: usize,
+    /// More than one option is a tie. With no ballot there is none.
+    pub top: Vec<OptionId>,
+    /// The two numbers in the middle. Only a vote for a number has it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub middle: Option<(u64, u64)>,
+    /// A seat of the group answered in the discussion. A pass is an answer.
+    pub discussed: bool,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -1995,6 +2023,9 @@ impl View<'_> {
                 text.push('\n');
             }
         }
+        if let Some(line) = data.groups.as_ref().and_then(groups_line) {
+            writeln!(text, "{line}")?;
+        }
         text.push_str(&no_answer_lines(&data.no_answer));
         if let Some(kind) = format.answered().next()
             && lists(ResultList::OpenObjections)
@@ -2007,9 +2038,14 @@ impl View<'_> {
             writeln!(text, "Open {kind}s: {open}.")?;
         }
         if let (Some(kind), Some(n)) = (format.kinds(Use::Material).next(), data.facts_not_shown) {
+            let group = if data.groups.is_some() {
+                "any group"
+            } else {
+                "the group"
+            };
             writeln!(
                 text,
-                "{}s the hall showed to no member of the group: {n}.",
+                "{}s the hall showed to no member of {group}: {n}.",
                 capital(kind)
             )?;
         }
@@ -2158,6 +2194,7 @@ impl View<'_> {
                     open_objection_texts: Vec::new(),
                     facts_not_shown: self.facts_not_shown(0),
                     no_answer: self.talk.no_answers(self.track),
+                    groups: None,
                     joined: None,
                     next,
                 })));
@@ -2372,6 +2409,7 @@ impl View<'_> {
             open_objection_texts,
             facts_not_shown: self.facts_not_shown(saved.facts_not_shown),
             no_answer: self.talk.no_answers(self.track),
+            groups: self.groups(last)?,
             joined: None,
             next: if saved.outcome.is_none() {
                 format!("hall rule {}-o{} {choice}", self.name(), self.run()?)
@@ -2380,6 +2418,78 @@ impl View<'_> {
                     .unwrap_or_else(|| format!("hall why {}", self.name()))
             },
         })
+    }
+
+    /// Count the ballots of the last vote again for each group.
+    fn groups(&self, last: Option<&Tally>) -> Result<Option<GroupsData>, ViewError> {
+        let roster = self.talk.roster().ok_or(ViewError::Row)?;
+        if roster.groups == 1 {
+            return Ok(None);
+        }
+        let is_number = self.talk.format().result().count == Count::Median;
+        // A vote with too few ballots has no top, so no group has one.
+        let has_count = last.is_some_and(|last| !last.top.is_empty() || last.spread.is_some());
+        let points = last.map_or(&[][..], |last| &last.points);
+        let options: Vec<_> = points.iter().map(|points| points.option).collect();
+        let votes = last.map(|last| self.counted_votes(last)).transpose()?;
+        let votes = votes.unwrap_or_default();
+        let discussed = self.discussed(roster);
+        let each: Vec<_> = (1..=roster.groups)
+            .map(|group| {
+                let is_own = |seat: &SeatId| roster.group(*seat) == group;
+                let own = votes.iter().filter(|(seat, _)| is_own(seat));
+                let own = own.map(|(_, vote)| *vote);
+                let tally = if is_number {
+                    let numbers = own.filter_map(|vote| Some((vote.id(), vote.number()?.0)));
+                    count::median(&numbers.collect::<Vec<_>>(), has_count)
+                } else {
+                    let ballots = own.filter_map(|vote| {
+                        let (scores, because) = vote.score()?;
+                        let id = vote.id();
+                        Some(Ballot {
+                            id,
+                            scores,
+                            because,
+                        })
+                    });
+                    count::tally(&options, &ballots.collect::<Vec<_>>(), has_count)
+                };
+                GroupData {
+                    group,
+                    ballots: tally.counted.len(),
+                    top: tally.top,
+                    middle: tally.spread.map(|spread| spread.middle),
+                    discussed: discussed.contains(&group),
+                }
+            })
+            .collect();
+        let mut tops = each.iter().map(|line| &line.top).filter(|t| !t.is_empty());
+        let differ = tops.next().map(|first| tops.any(|top| top != first));
+        let could_read_each_other = self
+            .talk
+            .orders
+            .values()
+            .filter_map(|&id| self.entry(id)?.order())
+            .any(|order| order.restart.is_some() && order.after_release);
+        Ok(Some(GroupsData {
+            each,
+            differ,
+            could_read_each_other,
+        }))
+    }
+
+    /// The groups with an answer in the discussion before the last vote.
+    fn discussed(&self, roster: &Roster) -> BTreeSet<u16> {
+        let laps = self.talk.tracks.get(&self.track).map(|t| t.laps.values());
+        laps.into_iter()
+            .flatten()
+            .filter(|lap| {
+                step(self.talk, lap.place.step).is_some_and(|def| def.kind == StepKind::Discuss)
+            })
+            .flat_map(|lap| lap.latest.values())
+            .filter_map(|act| self.entry(act.first)?.seat())
+            .map(|seat| roster.group(seat))
+            .collect()
     }
 
     /// The long result: each number of the count, and each text that explains it.
@@ -2573,6 +2683,9 @@ impl View<'_> {
         {
             write!(text, " {DIFFERS}")?;
         }
+        if let Some(line) = data.groups.as_ref().and_then(groups_line) {
+            write!(text, " {line}")?;
+        }
         text.push('\n');
         match data.ruling {
             Some((_, Some(choice))) => text.push_str(&self.quote_item(data, choice)?),
@@ -2649,6 +2762,9 @@ impl View<'_> {
         let mut text = format!("Middle number: {}.", middle(spread.middle));
         if let Some(first) = data.first.as_ref().and_then(|first| first.spread) {
             write!(text, " First vote: {}.", middle(first.middle))?;
+        }
+        if let Some(line) = data.groups.as_ref().and_then(groups_line) {
+            write!(text, " {line}")?;
         }
         if spread.lowest == spread.highest {
             text.push_str("\nAll numbers are equal.\n");
@@ -2727,6 +2843,52 @@ fn ruled(choice: Option<OptionId>) -> String {
     choice.map_or_else(|| "none".into(), |letter| letter.to_string())
 }
 
+/// The count of each group in one line, in the order of the groups. Without a count there is none.
+fn groups_line(groups: &GroupsData) -> Option<String> {
+    let value = |line: &GroupData| match (line.middle, line.top.as_slice()) {
+        (Some(numbers), _) => Some(middle(numbers)),
+        (None, []) => None,
+        (None, top) => Some(tie(top)),
+    };
+    let values: Vec<_> = groups.each.iter().map(value).collect();
+    if values.iter().all(Option::is_none) {
+        return None;
+    }
+    let what = match groups.differ {
+        Some(_) => "Top",
+        None => "Middle number",
+    };
+    let values = values
+        .iter()
+        .map(|value| value.as_deref().unwrap_or("no vote"));
+    let mut text = format!("{what} of each group: {}.", list(values, ", "));
+    if groups.differ == Some(true) {
+        text.push_str(" The groups differ.");
+    }
+    let quiet = groups.each.iter().filter(|line| !line.discussed);
+    let quiet: Vec<_> = quiet.map(|line| line.group).collect();
+    if !quiet.is_empty() {
+        let name = by_count(quiet.len(), "Group", "Groups");
+        text.push_str(&format!(
+            " {name} {} did not discuss.",
+            in_words(&quiet, "and")
+        ));
+    }
+    if groups.could_read_each_other {
+        text.push_str(" The groups could read each other before this vote.");
+    }
+    Some(text)
+}
+
+/// Equal options at the top of a group. A comma would look like the next group.
+fn tie(top: &[OptionId]) -> String {
+    let text = list(top.iter().take(FEW), " and ");
+    match top.len().saturating_sub(FEW) {
+        0 => text,
+        more => format!("{text} and {more} more"),
+    }
+}
+
 /// Without a top there is no count to differ from.
 fn differs(top: &[OptionId], choice: Option<OptionId>) -> bool {
     !top.is_empty() && (winner(top).is_none() || choice != winner(top))
@@ -2760,11 +2922,11 @@ fn averages(tally: &Tally) -> Vec<(OptionId, f64)> {
         .collect()
 }
 
-/// Letters in a sentence, with `and` or `or` before the last one.
-fn in_words(letters: &[OptionId], word: &str) -> String {
-    match letters {
+/// Names in a sentence, with `and` or `or` before the last one.
+fn in_words(names: &[impl fmt::Display], word: &str) -> String {
+    match names {
         [start @ .., last] if !start.is_empty() => format!("{} {word} {last}", list(start, ", ")),
-        _ => list(letters, ", "),
+        _ => list(names, ", "),
     }
 }
 
