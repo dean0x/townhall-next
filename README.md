@@ -1,6 +1,6 @@
 # hall
 
-`hall` is a program for 3 to 50 agents that answer one question together, on one computer. The question can ask for a decision, a review, a forecast or a cause.
+`hall` is a program for 3 to 500 agents that answer one question together, on one computer. The question can ask for a decision, a review, a forecast or a cause.
 
 **In work, not ready for use.** There is no release, and each part can still change.
 
@@ -10,6 +10,7 @@
 Run `hall help` for the command list. `hall` with no arguments shows the same list.
 
 - Run `hall open decision "Where should we keep the cache?" --seats 3 --option "On each computer" --option "On one server"`. It starts the local process if necessary.
+- Add `--groups 2` or `--groups 3` to `hall open` for blind groups in a decision, a forecast or a cause. The result then shows the count of each group. The guide explains it.
 - `hall format` lists the seven formats: `decision`, `review`, `devil`, `forecast`, `cause`, `debate` and `retro`. It starts no process.
 - Give each seat its printed `hall join` command. Keep the lead word private.
 - After a seat joins, run `hall next` with its seat word. Use `hall read` for another page or an entry. Follow the `hall say` command on the card. Send answer text through standard input. A pass reads no text.
@@ -31,13 +32,14 @@ hall run t4kc --claude opus=2 --codex default=1 --dir ./notes
 
 - The seats take the models in their order: first each `--claude`, then each `--codex`. The word `default` means the model that Codex selects itself.
 - Before the first start you see the seats, the largest number of starts, the vendors that get the text, and the folder.
-- Then you see one line for each step, with the seats that it waits for, and at the end the total and the short result. Add `--details` for a line for each saved, refused or late answer. A try with no answer always gets a line.
+- Then you see one line for each step, with the seats that it waits for, and at the end the total and the short result. Add `--details` for a line for each saved, refused or late answer. A try with no answer gets a line too, but only for 5 seats in each step. With `--details`, each seat gets its lines.
 - Without `--dir`, the agents get no folder. With it, they can read the files of that folder.
 - Use a terminal or the lead word. Press Ctrl-C to end the agents. The same command goes on later.
 - If you close the window, the runner and its agents end, also with `nohup`. To go on without a window, start the runner inside `tmux` or a similar program.
 - If an agent session started the runner in the background and sends it a signal to end, its agents end too. The hall stays open.
 - When a seat has no try left and no process of it lives, the runner saves `silent` for it, and the step goes on.
 - If no agent of a program could work, for example because of a login, a limit or the network, the runner saves no `silent` for its seats. It ends, and the talk stays open. Repair the program, then run the same command again.
+- `--width` is the number of agents that work at the same time, at most 50. Without it, the width of the talk counts: 5 up to 50 seats, 16 above, or the `--width` of `hall open`.
 - `--starts` is the cap for the talk, over all runs. `--no-codex` gives the seats of Codex to the models of Claude Code.
 - The hall ends a Codex agent when it reports a tool that the hall does not know, but Codex does not report each tool that it runs inside its own tool `exec`.
 - A Codex version that is new to the hall gets one test start first. The hall reads the version before each start of a Codex seat. If this check can not run, the seat loses one try. If Codex does not give its version in 5 seconds, each Codex seat that is ready to start loses one try.

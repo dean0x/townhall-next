@@ -1,6 +1,6 @@
 # Ask a group of agents
 
-You ask one question. 3 to 50 agents answer it together, and for a decision you can have the last word. This page helps you to choose a format, and shows one talk from its question to your ruling.
+You ask one question. 3 to 500 agents answer it together, and for a decision you can have the last word. This page helps you to choose a format, and shows one talk from its question to your ruling.
 
 ## Before you start
 - You need one real question, a folder that the agents may read, and two windows of a terminal.
@@ -19,10 +19,10 @@ The format is the first word after `hall open`. `hall format` lists all seven, w
 
 | Your question | Format | You get | Seats |
 |---|---|---|---|
-| Which way do we take? | `decision` | One option, and the view against it | 3 to 50 |
+| Which way do we take? | `decision` | One option, and the view against it | 3 to 500 |
 | What is wrong with this work? | `review` | A list of findings with their weight, and the answers of the author (`hall why` shows them) | 3 to 14 |
 | What breaks this proposal? | `devil` | The same as `review`, but the agents have the order to attack | 3 to 14 |
-| How many, or how long? | `forecast` | The middle number, the spread, and the reasons for the lowest and the highest number | 3 to 50 |
+| How many, or how long? | `forecast` | The middle number, the spread, and the reasons for the lowest and the highest number | 3 to 500 |
 | Why did it fail? | `cause` | The most likely cause, and a test that can show it wrong | 3 to 50 |
 | Which of these positions holds up? | `debate` | The strongest position, after each one had defenders | 4 to 12 |
 | What do we change next time? | `retro` | A list of actions with their weight | 3 to 20 |
@@ -31,6 +31,19 @@ The format is the first word after `hall open`. `hall format` lists all seven, w
 - With `hall run`, the last model of your command takes the last seat if you give a model for each seat. If another agent wrote the work, give one model less, and give that agent the `hall join` command of the last seat.
 - `debate` needs one `--option` for each position: at least 2, and at most half of the seats. `decision` and `cause` can start with options, and the agents can add more. The other formats take none.
 - Only `decision` takes `--ruling`.
+
+### A large talk
+- In a decision with more than 12 seats, 12 seats by lot propose the options. With 500 seats, all 500 still give facts and vote.
+- The width is the number of agents that work at the same time. It is 5 for a talk up to 50 seats, and 16 for a larger one. Set it with `--width` at `hall open`, at most 50. `hall run` takes the width of the talk. A `--width` at `hall run` counts for this run only.
+- Each agent costs tokens. Before it starts them, `hall run` shows the largest number of starts. `--starts` sets a lower one.
+
+### Blind groups
+Add `--groups 2` or `--groups 3` to `hall open` for a decision, a forecast or a cause. Each group needs at least 3 seats. The seats go into the groups in turn: with two groups, s1 and s3 are in group 1, and s2 and s4 are in group 2.
+
+- The groups discuss apart. The commands show the discussion of a group to nobody outside it before the last vote ends, also not to you.
+- Each ballot counts one time, as in a talk with no groups. The result adds one line, for example `Top of each group: A, B. The groups differ.` If the groups come to the same answer apart, that is a stronger sign than one group alone.
+- For a forecast, the line shows the middle number of each group.
+- If the talk started again after the groups could read each other, the line says so.
 
 ## One talk
 1. **Open it.** You see its name. This page uses `t4kc`.
@@ -42,7 +55,7 @@ The format is the first word after `hall open`. `hall format` lists all seven, w
    ```
    hall run t4kc --claude opus=2 --claude sonnet=2 --claude haiku=2 --codex default=1 --dir ./notes
    ```
-   First you see the largest number of starts, the vendors that get the text, and the folder. Then you see one line for each step, with the seats that it waits for. A step that takes more than 30 seconds can get more lines. A try with no answer always gets a line. Add `--details` for a line for each saved, refused or late answer. At the end you see the number of starts, the tokens and the price that the programs reported, and then the short result.
+   First you see the largest number of starts, the vendors that get the text, and the folder. Then you see one line for each step, with the seats that it waits for. A step that takes more than 30 seconds can get more lines. A try with no answer gets a line too, but only for 5 seats in each step. With `--details`, each seat gets its lines. Add `--details` for a line for each saved, refused or late answer. At the end you see the number of starts, the tokens and the price that the programs reported, and then the short result.
 3. **Watch it.** In the second window, type `hall watch t4kc --follow`. You see the steps, but no votes. Ctrl-C ends only this view.
 4. **Change its direction, if you want.** Type this in the second window:
    ```
