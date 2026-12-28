@@ -186,6 +186,11 @@ fn is_public(value: &str) -> bool {
 pub enum Form {
     Agent(Program),
     Text,
+    /// A call whose exit number is the answer. Its output is never a text of an error.
+    Exit {
+        /// Without this, the outputs of the program go to nothing.
+        read: bool,
+    },
 }
 
 /// A program that the hall found, with its environment.
@@ -240,6 +245,8 @@ pub struct Report {
     pub tokens: Option<u64>,
     pub price: Option<f64>,
     pub time: Duration,
+    /// The exit number of a `Form::Exit` call. Nothing for an end by a signal.
+    pub code: Option<i32>,
 }
 
 /// Start one program and give its end to `done`. The program and the caller then both hold the
@@ -258,6 +265,11 @@ pub fn start(
         }
         None => (Stdio::piped(), None),
     };
+    let (output, errors) = if matches!(launch.form, Form::Exit { read: false }) {
+        (Stdio::null(), Stdio::null())
+    } else {
+        (Stdio::piped(), errors)
+    };
     let mut command = Command::new(&launch.tool.path);
     command
         .args(&launch.args)
@@ -266,7 +278,7 @@ pub fn start(
         .current_dir(launch.dir)
         .process_group(0)
         .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
+        .stdout(output)
         .stderr(errors);
     let Launch {
         card, time, form, ..
@@ -354,6 +366,7 @@ fn watch(
         tokens: reader.tokens,
         price: reader.price,
         time: started.elapsed(),
+        code: reader.code,
     }
 }
 
@@ -376,7 +389,12 @@ async fn follow(
         let mut streams = pin!(async {
             tokio::try_join!(
                 feed(input.map(Into::into), card),
-                lines(output.map(Into::into), OUTPUT_CAP, |line| reader.line(line)),
+                async {
+                    let Some(output) = output else {
+                        return Ok(());
+                    };
+                    lines(Some(output.into()), OUTPUT_CAP, |line| reader.line(line)).await
+                },
                 async {
                     let Some(errors) = errors else {
                         return Ok(());
@@ -513,6 +531,7 @@ struct Reader {
     notes: Vec<Option<String>>,
     tokens: Option<u64>,
     price: Option<f64>,
+    code: Option<i32>,
 }
 
 impl Reader {
@@ -528,6 +547,7 @@ impl Reader {
             notes: Vec::new(),
             tokens: None,
             price: None,
+            code: None,
         }
     }
 
@@ -631,6 +651,10 @@ impl Reader {
             Form::Text => {
                 self.done = status.success();
                 self.answer = self.done.then(|| std::mem::take(&mut self.text));
+            }
+            Form::Exit { .. } => {
+                self.code = status.code();
+                return Ok(std::mem::take(&mut self.text));
             }
         }
         if !self.done || !status.success() {

@@ -6,7 +6,9 @@ mod support;
 
 use std::fs;
 use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
+use rustix::process::{Pid, Signal, kill_process, test_kill_process};
 use serde_json::Value;
 use support::{Capture, Home, text};
 
@@ -130,7 +132,7 @@ fn a_question_that_waits_for_a_ruling_names_the_next_command() {
     assert_eq!(
         shown,
         format!(
-            "This question is open already. The agents are done, and it waits for your decision. Nothing started.\nTo decide, run: hall result {id}. Its last lines name the command for your decision.\n"
+            "Checking claude.\nThis question is open already. The agents are done, and it waits for your decision. Nothing started.\nTo decide, run: hall result {id}. Its last lines name the command for your decision.\n"
         )
     );
     let (exit, shown) = terminal(&home, &["ask", QUESTION, "--details"]);
@@ -138,7 +140,7 @@ fn a_question_that_waits_for_a_ruling_names_the_next_command() {
     assert_eq!(
         shown,
         format!(
-            "This question is open as {id}. It waits for a ruling. No agent started. Run hall result {id}.\n"
+            "Checking claude.\nThis question is open as {id}. It waits for a ruling. No agent started. Run hall result {id}.\n"
         )
     );
     assert_eq!(starts(&home), before);
@@ -339,8 +341,6 @@ fn the_cap_counts_starts_across_two_asks() {
 
 #[test]
 fn a_process_that_starts_after_a_lost_greeting_is_not_a_child_of_ask() {
-    use rustix::process::Pid;
-
     let home = Home::new();
     ask::stand_ins(&home);
     let _server = home.stop_on_drop();
@@ -427,8 +427,6 @@ fn listen(home: &Home) -> std::os::unix::net::UnixListener {
 }
 
 fn accept_within(listener: &std::os::unix::net::UnixListener) -> std::os::unix::net::UnixStream {
-    use std::time::Duration;
-
     let mut socket = None;
     assert!(support::wait_within(Duration::from_secs(4), || {
         socket = listener.accept().ok();
@@ -447,7 +445,7 @@ fn ask_finishes_the_votes_and_leaves_the_decision_to_the_person() {
     let id = open_for_ruling(&home, QUESTION);
     let (exit, shown) = terminal(&home, &["ask", QUESTION]);
     assert_eq!(exit, 0, "{shown}");
-    assert!(shown.starts_with("5 Claude agents go on with this question. They started 0 times, at most 60. Ctrl-C stops them.\n"), "{shown}");
+    assert!(shown.starts_with("Checking claude.\n5 Claude agents go on with this question. They started 0 times on your Claude plan, at most 60. Ctrl-C stops them.\n"), "{shown}");
     assert!(
         shown.contains(&format!("\nThe agents are done, and the question waits for your decision.\nTo decide, run: hall result {id}. Its last lines name the command for your decision.\nThe agents started ")),
         "{shown}"
@@ -464,13 +462,14 @@ fn ask_finishes_the_votes_and_leaves_the_decision_to_the_person() {
 }
 
 #[test]
-fn the_person_screen_shows_one_line_for_each_step_and_totals_after_the_answer() {
+fn the_first_use_of_a_person_shows_the_whole_screen() {
     let home = Home::new();
     ask::stand_ins(&home);
     let _server = home.stop_on_drop();
     let (exit, shown) = terminal(&home, &["ask", QUESTION]);
     assert_eq!(exit, 0, "{shown}");
-    let first = "5 Claude agents answer this together. They start about 30 times, at most 60. Ctrl-C stops them.\n\
+    let first = "Checking claude.\n\
+5 Claude agents answer this together. They start about 30 times on your Claude plan, at most 60. Ctrl-C stops them.\n\
 They see only your question. Add --dir . to let them read this folder.\n\
 The agents collect facts.\n\
 5 of 5 answered. The agents collect options.\n\
@@ -482,6 +481,7 @@ The agents collect facts.\n\
     assert!(shown.contains("\nAnswer:\n> "), "{shown}");
     assert!(shown.contains("\nDetails: hall result "), "{shown}");
     assert!(shown.ends_with("The agents started 26 times, at most 60. 3120 tokens. Claude Code estimates $6.50. This is not a bill.\n"), "{shown}");
+    assert_eq!(calls(&home), ["claude --version", "claude auth status"]);
 }
 
 #[test]
@@ -492,6 +492,7 @@ fn the_log_shows_the_real_cap_and_the_folder_choice() {
     let (exit, shown) = terminal(&home, &["ask", QUESTION, "--starts", "1", "--details"]);
     assert_eq!(exit, 1, "{shown}");
     let mut lines = shown.lines();
+    assert_eq!(lines.next(), Some("Checking claude."), "{shown}");
     let talk = lines.next().unwrap();
     assert!(talk.starts_with("Talk t"), "{shown}");
     assert!(
@@ -503,6 +504,10 @@ fn the_log_shows_the_real_cap_and_the_folder_choice() {
     assert_eq!(
         lines.next(),
         Some("5 agents (claude default). About 30 starts, at most 1. Ctrl-C stops them.")
+    );
+    assert_eq!(
+        lines.next(),
+        Some("These starts can count against your Claude plan.")
     );
     assert!(
         shown.contains("\nThe agents get no folder.\nAdd --dir . to let them read this one.\n"),
@@ -608,8 +613,6 @@ fn a_draw_and_too_few_votes_end_with_totals_but_only_too_few_suggests_a_new_talk
 
 #[test]
 fn signals_end_the_agents_and_name_the_time_to_go_on() {
-    use rustix::process::{Pid, Signal, kill_process, test_kill_process};
-    use std::time::Duration;
     for signal in [Signal::INT, Signal::TERM, Signal::HUP] {
         let home = Home::new();
         ask::stand_ins(&home);
@@ -682,4 +685,718 @@ fn signals_end_the_agents_and_name_the_time_to_go_on() {
             );
         }
     }
+}
+
+/// Set what a stand-in does for one call of the sign-in check, before its usual answer.
+fn sign(home: &Home, call: &str, script: &str) {
+    fs::write(home.dir().join("sign").join(call), script).unwrap_or_else(|error| panic!("{error}"));
+}
+
+fn absent(home: &Home, program: &str) {
+    fs::remove_file(home.dir().join("bin").join(program)).unwrap_or_else(|error| panic!("{error}"));
+}
+
+/// The calls of the check and of the version, in their order.
+fn calls(home: &Home) -> Vec<String> {
+    fs::read_to_string(home.dir().join("calls"))
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+const SIGNED_OUT: &str = "echo '{\"loggedIn\":false}'; exit 1";
+
+#[test]
+fn with_no_program_ready_ask_opens_nothing_and_names_each_repair() {
+    let home = Home::new();
+    ask::stand_ins(&home);
+    sign(&home, "claude-auth", SIGNED_OUT);
+    absent(&home, "codex");
+    let repairs = "claude: not signed in. Run: claude auth login\n\
+codex: not found in PATH. Install it: npm install -g @openai/codex\n";
+    let (exit, shown) = terminal(&home, &["ask", QUESTION]);
+    assert_eq!(exit, 2, "{shown}");
+    assert_eq!(
+        shown,
+        format!(
+            "Checking claude.\nChecking codex.\nNo agent program is ready. Nothing started.\n{repairs}\
+You need only one of them. Then run the same command again.\n"
+        )
+    );
+    let log = format!("No agent program is ready. No talk opened.\n{repairs}");
+    let (exit, shown) = terminal(&home, &["ask", QUESTION, "--details"]);
+    assert_eq!(exit, 2, "{shown}");
+    assert_eq!(shown, format!("Checking claude.\nChecking codex.\n{log}"));
+    let reply = json(&home, &["ask", QUESTION, "--json"]);
+    assert_eq!(reply["exit"], 2, "{reply}");
+    assert_eq!(reply["text"], log.trim_end());
+    assert!(!home.path.exists(), "no home, no socket and no talk");
+    assert_eq!(starts(&home), 0);
+
+    let home = Home::new();
+    ask::stand_ins(&home);
+    absent(&home, "claude");
+    sign(&home, "codex-login", "exit 1");
+    let (exit, shown) = terminal(&home, &["ask", QUESTION, "--details"]);
+    assert_eq!(exit, 2, "{shown}");
+    assert!(
+        shown.ends_with(
+            "claude: not found in PATH. Install it: npm install -g @anthropic-ai/claude-code\n\
+codex: not signed in. Run: codex login\n"
+        ),
+        "{shown}"
+    );
+    assert!(!home.path.exists());
+}
+
+#[test]
+fn a_named_program_that_is_not_ready_stops_all() {
+    let home = Home::new();
+    ask::stand_ins(&home);
+    let _server = home.stop_on_drop();
+    sign(&home, "codex-login", "exit 1");
+    let both = [
+        "ask",
+        QUESTION,
+        "--claude",
+        "default=3",
+        "--codex",
+        "default=2",
+    ];
+    let (exit, shown) = terminal(&home, &both);
+    assert_eq!(exit, 2, "{shown}");
+    assert_eq!(
+        shown,
+        "Checking claude.\nChecking codex.\n\
+An agent program of this command is not ready. Nothing started.\n\
+codex: not signed in. Run: codex login\n\
+Then run the same command again.\n"
+    );
+    sign(&home, "claude-auth", SIGNED_OUT);
+    fs::remove_file(home.dir().join("sign/codex-login")).unwrap();
+    fs::remove_file(home.dir().join("calls")).unwrap();
+    let (exit, shown) = terminal(&home, &["ask", QUESTION, "--no-codex", "--details"]);
+    assert_eq!(exit, 2, "{shown}");
+    assert_eq!(
+        shown,
+        "Checking claude.\n\
+An agent program of this command is not ready. No talk opened.\n\
+claude: not signed in. Run: claude auth login\n"
+    );
+    assert_eq!(calls(&home), ["claude --version", "claude auth status"]);
+    assert!(!home.path.exists());
+}
+
+#[test]
+fn only_codex_ready_starts_five_codex_agents_with_no_flag() {
+    let home = Home::new();
+    ask::stand_ins(&home);
+    let _server = home.stop_on_drop();
+    sign(&home, "claude-auth", SIGNED_OUT);
+    let (exit, shown) = terminal(&home, &["ask", QUESTION]);
+    assert_eq!(exit, 0, "{shown}");
+    assert!(
+        shown.starts_with(
+            "Checking claude.\nChecking codex.\n\
+5 Codex agents answer this together. They start about 30 times on your ChatGPT plan or API key, at most 60. Ctrl-C stops them.\n\
+Codex agents can read the files on this computer.\n\
+The agents collect facts.\n\
+5 of 5 answered. The agents collect options.\n"
+        ),
+        "{shown}"
+    );
+    assert!(shown.contains("\nAnswer:\n> "), "{shown}");
+    assert!(shown.ends_with("Codex gives no price.\n"), "{shown}");
+    for start in fs::read_dir(home.dir().join("stub")).unwrap() {
+        let start = start.unwrap().path();
+        if start.is_dir() {
+            let args = fs::read_to_string(start.join("args")).unwrap();
+            assert!(args.starts_with("codex\n"), "{args}");
+        }
+    }
+}
+
+#[test]
+fn an_old_or_absent_claude_gives_codex_the_talk_in_each_form() {
+    for claude in ["old", "absent"] {
+        let home = Home::new();
+        ask::stand_ins(&home);
+        let _server = home.stop_on_drop();
+        if claude == "old" {
+            sign(
+                &home,
+                "claude-version",
+                "echo '2.1.200 (Claude Code)'; exit 0",
+            );
+        } else {
+            absent(&home, "claude");
+        }
+        sign(&home, "codex-login", "exit 3");
+        let folder = home.dir().join("material");
+        fs::create_dir(&folder).unwrap();
+        let folder = folder.to_str().unwrap();
+        let (exit, shown) = terminal(&home, &["ask", QUESTION, "--dir", folder, "--starts", "1"]);
+        assert_eq!(exit, 1, "{shown}");
+        assert!(
+            shown.starts_with(
+                "Checking claude.\nChecking codex.\n\
+5 Codex agents answer this together. They start about 30 times, at most 1. Ctrl-C stops them.\n\
+The sign-in of codex is not known. The starts can fail, or cost money on your plan or key.\n\
+Codex agents can read the files on this computer.\n"
+            ),
+            "{shown}"
+        );
+        let (exit, shown) = terminal(&home, &["ask", QUESTION, "--details", "--starts", "1"]);
+        assert_eq!(exit, 1, "{shown}");
+        assert!(
+            shown.contains(
+                "\n5 agents (codex default). At most 1 starts, 1 used. Ctrl-C stops them.\n\
+The sign-in of codex is not known. The starts can fail, or cost money on your plan or key.\n\
+The text of this talk goes to: OpenAI.\n"
+            ),
+            "{shown}"
+        );
+        // The command that goes on names the program that is ready.
+        let (exit, shown) = terminal(&home, &["ask", QUESTION, "--format", "review"]);
+        assert_eq!(exit, 2, "{shown}");
+        assert!(
+            shown.contains("\nTo go on with it, run: hall ask \"the same question\" --format decision --codex default=5\n"),
+            "{shown}"
+        );
+    }
+}
+
+#[test]
+fn the_check_is_named_before_it_ends() {
+    let home = Home::new();
+    ask::stand_ins(&home);
+    let _server = home.stop_on_drop();
+    sign(
+        &home,
+        "claude-version",
+        "touch \"$HOME/held\"; i=0; until [ -e \"$HOME/go\" ] || [ \"$i\" -ge 400 ]; do sleep 0.05; i=$((i+1)); done",
+    );
+    let dir = home.dir();
+    let run = support::Runner::new(
+        &mut ask::terminal(&home, &["ask", QUESTION, "--starts", "1"]),
+        &dir,
+    );
+    assert!(support::wait_within(Duration::from_secs(4), || {
+        dir.join("held").exists() && run.text().contains("Checking claude.")
+    }));
+    assert_eq!(calls(&home), ["claude --version"], "the check still runs");
+    fs::write(dir.join("go"), "").unwrap();
+    assert_eq!(run.end().0, Some(1));
+}
+
+fn alive(home: &Home, file: &str) -> bool {
+    let pid = fs::read_to_string(home.dir().join(file))
+        .ok()
+        .and_then(|text| Pid::from_raw(text.trim().parse().ok()?))
+        .unwrap_or_else(|| panic!("No process id in {file}."));
+    test_kill_process(pid).is_ok()
+}
+
+/// A call that names itself and its child, and then does not end.
+const HANG: &str =
+    "echo $$ >\"$HOME/pid\"; sleep 60 & echo $! >\"$HOME/child\"; touch \"$HOME/held\"; wait";
+
+#[test]
+fn a_signal_during_the_check_opens_no_talk_and_ends_its_program() {
+    for (signal, flags, line) in [
+        (Signal::INT, &[][..], "Stopped. Nothing started."),
+        (Signal::TERM, &["--details"][..], "Stopped. No talk opened."),
+    ] {
+        let home = Home::new();
+        ask::stand_ins(&home);
+        let _server = home.stop_on_drop();
+        sign(&home, "claude-auth", HANG);
+        let mut args = vec!["ask", QUESTION];
+        args.extend(flags);
+        let run = Capture::start(&mut ask::terminal(&home, &args), Stdio::piped());
+        let dir = home.dir();
+        assert!(support::wait_within(Duration::from_secs(4), || dir
+            .join("held")
+            .exists()));
+        let starter = fs::read_to_string(dir.join("ask.pid")).unwrap();
+        let starter = Pid::from_raw(starter.trim().parse().unwrap()).unwrap();
+        let sent = Instant::now();
+        kill_process(starter, signal).unwrap();
+        let out = run.wait();
+        let time = sent.elapsed();
+        let shown = text(&out.stdout).replace('\r', "");
+        assert_eq!(out.status.code(), Some(1), "{shown}");
+        assert_eq!(shown, format!("Checking claude.\n{line}\n"));
+        // Before the 5 s limit of the call: the signal ended it.
+        assert!(time < Duration::from_secs(4), "{time:?}");
+        assert!(support::wait_within(Duration::from_secs(4), || {
+            !alive(&home, "pid") && !alive(&home, "child")
+        }));
+        assert!(!home.path.exists(), "no home and no talk");
+        assert_eq!(starts(&home), 0);
+    }
+}
+
+const KEY: &str = "invented-key-4815162342";
+
+#[test]
+fn nothing_that_a_checked_program_prints_is_shown_or_saved() {
+    fn saved(folder: &std::path::Path) {
+        for entry in fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                saved(&path);
+            } else if path.is_file() {
+                let bytes = fs::read(&path).unwrap();
+                assert!(
+                    !bytes.windows(KEY.len()).any(|part| part == KEY.as_bytes()),
+                    "{}",
+                    path.display()
+                );
+            }
+        }
+    }
+    let both = [
+        "ask",
+        QUESTION,
+        "--claude",
+        "default=3",
+        "--codex",
+        "default=2",
+        "--starts",
+        "1",
+    ];
+    let print = format!("echo {KEY}; echo {KEY} >&2");
+    let auth = |logged_in: bool, exit: u8| {
+        format!(
+            "echo '{{\"loggedIn\":{logged_in},\"authMethod\":\"{KEY}\",\"email\":\"{KEY}\"}}'; echo {KEY} >&2; exit {exit}"
+        )
+    };
+    for (exit, calls) in [
+        (
+            1,
+            [
+                ("claude-version", format!("echo {KEY} >&2")),
+                ("claude-auth", auth(true, 0)),
+                ("codex-login", format!("{print}; exit 0")),
+            ],
+        ),
+        (
+            1,
+            [
+                ("claude-version", format!("{print}; exit 1")),
+                ("claude-auth", auth(true, 1)),
+                ("codex-login", format!("{print}; exit 2")),
+            ],
+        ),
+        (
+            2,
+            [
+                ("claude-version", format!("echo {KEY} >&2")),
+                ("claude-auth", auth(false, 1)),
+                ("codex-login", format!("{print}; exit 1")),
+            ],
+        ),
+    ] {
+        let home = Home::new();
+        ask::stand_ins(&home);
+        let _server = home.stop_on_drop();
+        for (call, script) in calls {
+            sign(&home, call, &script);
+        }
+        for flags in [&[][..], &["--details"][..], &["--json"][..]] {
+            let mut args = both.to_vec();
+            args.extend(flags);
+            let (code, shown) = terminal(&home, &args);
+            assert_eq!(code, exit, "{shown}");
+            assert!(!shown.contains(KEY), "{shown}");
+        }
+        if home.path.exists() {
+            saved(&home.path);
+        }
+    }
+}
+
+#[test]
+fn each_check_runs_in_its_own_empty_private_folder_that_goes_away() {
+    let record =
+        "{ pwd -P; ls -A | wc -l | tr -d ' '; ls -ld . | cut -c1-10; } >>\"$HOME/folders\"";
+    for ready in [true, false] {
+        let home = Home::new();
+        ask::stand_ins(&home);
+        let _server = home.stop_on_drop();
+        for call in ["claude-version", "claude-auth", "codex-login"] {
+            sign(&home, call, record);
+        }
+        if !ready {
+            sign(&home, "claude-auth", &format!("{record}; {SIGNED_OUT}"));
+            sign(&home, "codex-login", &format!("{record}; exit 1"));
+        }
+        let caller = home.dir().join("caller");
+        fs::create_dir(&caller).unwrap();
+        let mut cmd = ask::terminal(&home, &["ask", QUESTION, "--starts", "1", "--no-codex"]);
+        if !ready {
+            cmd = ask::terminal(&home, &["ask", QUESTION]);
+        }
+        let out = output(cmd.current_dir(&caller));
+        assert_eq!(out.status.code(), Some(if ready { 1 } else { 2 }));
+        assert_eq!(home.path.exists(), ready);
+        let folders = fs::read_to_string(home.dir().join("folders")).unwrap();
+        let lines: Vec<_> = folders.lines().collect();
+        let each: Vec<_> = lines.chunks(3).collect();
+        assert_eq!(each.len(), if ready { 2 } else { 3 }, "{folders}");
+        for (i, call) in each.iter().enumerate() {
+            assert_ne!(std::path::Path::new(call[0]), caller);
+            assert_eq!(call[1..], ["0", "drwx------"]);
+            assert!(!std::path::Path::new(call[0]).exists(), "{folders}");
+            assert!(each[..i].iter().all(|other| other[0] != call[0]));
+        }
+    }
+}
+
+#[test]
+fn the_version_of_claude_code_decides_whether_it_is_asked_for_its_sign_in() {
+    let home = Home::new();
+    ask::stand_ins(&home);
+    let _server = home.stop_on_drop();
+    let unknown = "The sign-in of claude is not known. The starts can fail, or cost money on your plan or key.";
+    let plan = "These starts can count against your Claude plan.";
+    let args = [
+        "ask",
+        QUESTION,
+        "--claude",
+        "default=5",
+        "--starts",
+        "1",
+        "--json",
+    ];
+    for (version, asked, line) in [
+        ("echo '2.1.248 (Claude Code)'; exit 0", false, unknown),
+        ("echo '2.1.300 (Claude Code)'; exit 0", false, unknown),
+        ("echo '2.1.301 (Claude Code)'; exit 0", true, plan),
+        ("echo '10.0.0 (Claude Code)'; exit 0", true, plan),
+        ("echo '2.1.301'; exit 0", false, unknown),
+        ("echo '2.1 (Claude Code)'; exit 0", false, unknown),
+        ("echo 'v2.1.301 (Claude Code)'; exit 0", false, unknown),
+        ("echo '2.1.301 (Claude Code)'; exit 1", false, unknown),
+    ] {
+        sign(&home, "claude-version", version);
+        drop(fs::remove_file(home.dir().join("calls")));
+        let reply = json(&home, &args);
+        assert_eq!(reply["data"]["pays"]["claude"], line, "{version}: {reply}");
+        let mut expected = vec!["claude --version"];
+        if asked {
+            expected.push("claude auth status");
+        }
+        assert_eq!(calls(&home), expected, "{version}");
+    }
+    for version in ["2.1.247", "1.9.999"] {
+        sign(
+            &home,
+            "claude-version",
+            &format!("echo '{version} (Claude Code)'; exit 0"),
+        );
+        drop(fs::remove_file(home.dir().join("calls")));
+        let reply = json(&home, &args);
+        assert_eq!(reply["exit"], 2, "{reply}");
+        assert_eq!(
+            reply["text"],
+            format!(
+                "An agent program of this command is not ready. No talk opened.\n\
+claude: {version} is too old. The hall needs 2.1.248. Run: claude update"
+            )
+        );
+        assert_eq!(calls(&home), ["claude --version"]);
+    }
+    // A sign-in that is not known counts as ready, so Codex does not take the place.
+    sign(
+        &home,
+        "claude-version",
+        "echo '2.1.300 (Claude Code)'; exit 0",
+    );
+    drop(fs::remove_file(home.dir().join("calls")));
+    let reply = json(&home, &["ask", QUESTION, "--starts", "1", "--json"]);
+    assert_eq!(reply["data"]["models"][0]["program"], "claude", "{reply}");
+    assert_eq!(calls(&home), ["claude --version"]);
+}
+
+#[test]
+fn a_check_with_no_clear_result_is_not_known_and_the_hall_goes_on() {
+    let home = Home::new();
+    ask::stand_ins(&home);
+    let _server = home.stop_on_drop();
+    let args = [
+        "ask",
+        QUESTION,
+        "--claude",
+        "default=3",
+        "--codex",
+        "default=2",
+        "--starts",
+        "1",
+        "--json",
+    ];
+    for (claude, codex) in [
+        ("echo 'not json'; exit 0", "exit 2"),
+        ("echo '{\"loggedIn\":\"false\"}'; exit 0", "exit 127"),
+        ("echo '{\"loggedIn\":false}'; exit 2", "kill -TERM $$"),
+        ("echo '{\"loggedIn\":false}'; kill -TERM $$", "exit 3"),
+        ("echo '[false]'; exit 1", "exit 4"),
+    ] {
+        sign(&home, "claude-auth", claude);
+        sign(&home, "codex-login", codex);
+        let reply = json(&home, &args);
+        assert_eq!(reply["exit"], 1, "{claude}: {reply}");
+        for program in ["claude", "codex"] {
+            assert_eq!(
+                reply["data"]["pays"][program],
+                format!(
+                    "The sign-in of {program} is not known. The starts can fail, or cost money on your plan or key."
+                ),
+                "{claude}: {reply}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_check_that_hangs_ends_with_its_group_after_5_s() {
+    let home = Home::new();
+    ask::stand_ins(&home);
+    let _server = home.stop_on_drop();
+    sign(&home, "claude-auth", HANG);
+    let began = Instant::now();
+    let reply = json(&home, &["ask", QUESTION, "--starts", "1", "--json"]);
+    let time = began.elapsed();
+    assert!(time >= Duration::from_secs(5), "{time:?}");
+    assert!(time < Duration::from_secs(14), "{time:?}");
+    assert!(
+        reply["data"]["pays"]["claude"]
+            .as_str()
+            .is_some_and(|line| line.starts_with("The sign-in of claude is not known.")),
+        "{reply}"
+    );
+    assert!(support::wait_within(Duration::from_secs(4), || {
+        !alive(&home, "pid") && !alive(&home, "child")
+    }));
+}
+
+#[test]
+fn each_check_gets_only_the_filtered_environment_and_counts_as_no_start() {
+    let home = Home::new();
+    ask::stand_ins(&home);
+    let _server = home.stop_on_drop();
+    for call in ["claude-version", "claude-auth", "codex-login"] {
+        sign(
+            &home,
+            call,
+            &format!("env | sed 's/=.*//' >\"$HOME/env-{call}\""),
+        );
+    }
+    let args = [
+        "ask",
+        QUESTION,
+        "--claude",
+        "default=3",
+        "--codex",
+        "default=2",
+        "--starts",
+        "1",
+        "--json",
+    ];
+    let out = output(
+        ask::terminal(&home, &args)
+            .env("ANTHROPIC_API_KEY", KEY)
+            .env("OPENAI_API_KEY", KEY)
+            .env("UNRELATED_MARK", KEY),
+    );
+    let shown = text(&out.stdout).replace('\r', "");
+    let reply: Value = serde_json::from_str(&shown).unwrap_or_else(|_| panic!("{shown}"));
+    assert_eq!(reply["data"]["starts"], 1, "{shown}");
+    assert_eq!(starts(&home), 1, "a call of the check took the only start");
+    for (call, own, other) in [
+        ("claude-version", "ANTHROPIC_API_KEY", "OPENAI_API_KEY"),
+        ("claude-auth", "ANTHROPIC_API_KEY", "OPENAI_API_KEY"),
+        ("codex-login", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"),
+    ] {
+        let names = fs::read_to_string(home.dir().join(format!("env-{call}"))).unwrap();
+        let has = |name: &str| names.lines().any(|line| line == name);
+        assert!(has(own) && has("HOME") && has("PATH"), "{call}: {names}");
+        for name in [other, "UNRELATED_MARK", "HALL_HOME", "HALL_TEST_AGENT_MS"] {
+            assert!(!has(name), "{call}: {names}");
+        }
+    }
+}
+
+#[test]
+fn a_person_reads_what_can_pay_before_the_first_start() {
+    let claude_key =
+        "ANTHROPIC_API_KEY is set. This key can pay for each start, also if you have a plan.\n";
+    let codex_key = "OPENAI_API_KEY is set. This key can pay for each Codex start.\n";
+    let unknown = |program| {
+        format!(
+            "The sign-in of {program} is not known. The starts can fail, or cost money on your plan or key.\n"
+        )
+    };
+    let only_question = "They see only your question. Add --dir . to let them read this folder.\n";
+    let all_files = "A Codex agent can read all your files, also your AGENTS.md. OpenAI and the other agents can get this text.\n";
+    let one = |agents: &str, words: &str, lines: &str| {
+        format!(
+            "Checking {}.\n5 {agents} agents answer this together. They start about 30 times{words}, at most 1. Ctrl-C stops them.\n{lines}",
+            agents.to_lowercase()
+        )
+    };
+    let auth =
+        |method: &str| format!("echo '{{\"loggedIn\":true,\"authMethod\":\"{method}\"}}'; exit 0");
+    let codex: &[&str] = &["--codex", "default=5"];
+    for (flags, call, script, key, expected) in [
+        (
+            &[][..],
+            "claude-auth",
+            auth("claude.ai"),
+            Some("ANTHROPIC_API_KEY"),
+            one("Claude", "", &format!("{claude_key}{only_question}")),
+        ),
+        (
+            &[][..],
+            "claude-auth",
+            auth("api_key"),
+            None,
+            one("Claude", " on your API key", only_question),
+        ),
+        (
+            &[][..],
+            "claude-auth",
+            auth("claude.ai"),
+            None,
+            one("Claude", " on your Claude plan", only_question),
+        ),
+        (
+            &[][..],
+            "claude-auth",
+            auth("oauth_token"),
+            None,
+            one("Claude", " on your Claude plan or API key", only_question),
+        ),
+        (
+            &[][..],
+            "claude-auth",
+            "exit 7".to_owned(),
+            None,
+            one(
+                "Claude",
+                "",
+                &format!("{}{only_question}", unknown("claude")),
+            ),
+        ),
+        (
+            codex,
+            "codex-login",
+            "exit 0".to_owned(),
+            Some("OPENAI_API_KEY"),
+            one("Codex", "", &format!("{codex_key}{all_files}")),
+        ),
+        (
+            codex,
+            "codex-login",
+            "exit 0".to_owned(),
+            None,
+            one("Codex", " on your ChatGPT plan or API key", all_files),
+        ),
+        (
+            codex,
+            "codex-login",
+            "exit 7".to_owned(),
+            None,
+            one("Codex", "", &format!("{}{all_files}", unknown("codex"))),
+        ),
+    ] {
+        let home = Home::new();
+        ask::stand_ins(&home);
+        let _server = home.stop_on_drop();
+        sign(&home, call, &script);
+        let mut args = vec!["ask", QUESTION, "--starts", "1"];
+        args.extend(flags);
+        let mut cmd = ask::terminal(&home, &args);
+        if let Some(key) = key {
+            cmd.env(key, KEY);
+        }
+        let shown = text(&output(&mut cmd).stdout).replace('\r', "");
+        assert!(shown.starts_with(&expected), "{expected:?}\n{shown}");
+        assert!(!shown.contains(KEY), "{shown}");
+    }
+}
+
+#[test]
+fn a_second_program_has_its_own_line_and_json_has_the_same_facts() {
+    let home = Home::new();
+    ask::stand_ins(&home);
+    let _server = home.stop_on_drop();
+    let args = [
+        "ask",
+        QUESTION,
+        "--claude",
+        "default=3",
+        "--codex",
+        "default=2",
+        "--starts",
+        "1",
+    ];
+    let claude =
+        "ANTHROPIC_API_KEY is set. This key can pay for each start, also if you have a plan.";
+    let codex = "Codex starts can count against your ChatGPT plan or your API key.";
+    let shown = output(ask::terminal(&home, &args).env("ANTHROPIC_API_KEY", KEY));
+    let shown = text(&shown.stdout).replace('\r', "");
+    assert!(
+        shown.starts_with(&format!(
+            "Checking claude.\nChecking codex.\n\
+3 Claude and 2 Codex agents answer this together. They start about 30 times, at most 1. Ctrl-C stops them.\n\
+{claude}\n{codex}\n\
+A Codex agent can read all your files, also your AGENTS.md. OpenAI and the other agents can get this text.\n"
+        )),
+        "{shown}"
+    );
+    let mut with_json = args.to_vec();
+    with_json.push("--json");
+    let out = output(ask::terminal(&home, &with_json).env("ANTHROPIC_API_KEY", KEY));
+    let shown = text(&out.stdout).replace('\r', "");
+    let reply: Value = serde_json::from_str(&shown).unwrap_or_else(|_| panic!("{shown}"));
+    assert_eq!(
+        reply["data"]["pays"],
+        serde_json::json!({"claude": claude, "codex": codex}),
+        "{shown}"
+    );
+    assert_eq!(reply["data"]["starts"], 1);
+    assert_eq!(reply["data"]["cap"], 1);
+    assert!(!shown.contains(KEY), "{shown}");
+}
+
+#[test]
+fn a_refusal_repeats_no_argument_and_no_input() {
+    let home = Home::new();
+    ask::stand_ins(&home);
+    sign(&home, "claude-auth", SIGNED_OUT);
+    sign(&home, "codex-login", "exit 1");
+    let input = home.dir().join("question");
+    fs::write(&input, "Which drawer holds the invented word?\n").unwrap();
+    let lead = "t1234-lead-abcdefgh";
+    let option = format!("Use {KEY}");
+    let base = ["ask", "-", "--option", &option];
+    for flags in [
+        &[][..],
+        &["--json"][..],
+        &["--lead", lead][..],
+        &["--lead", lead, "--json"][..],
+    ] {
+        let mut args = base.to_vec();
+        args.extend(flags);
+        let out = output(ask::terminal(&home, &args).env("HALL_TEST_INPUT", &input));
+        let shown = text(&out.stdout);
+        assert_eq!(out.status.code(), Some(2), "{shown}");
+        for private in [KEY, lead, "invented word"] {
+            assert!(!shown.contains(private), "{shown}");
+        }
+    }
+    assert!(!home.path.exists());
 }

@@ -1,11 +1,13 @@
 //! Open or find a talk before the runner starts any agent.
 
+pub(super) mod ready;
+
 use hall_core::engine::normal_form;
 use hall_core::entry::{SeatId, TalkId};
 use hall_core::format::Format;
 use serde::Deserialize;
 
-use super::{Options, Screen, Step, Work, offline};
+use super::{Options, Screen, Signals, Step, Work, offline, watch};
 use crate::client;
 use crate::host::Home;
 use crate::seat::Program;
@@ -17,17 +19,39 @@ pub struct Ask {
     pub options: Vec<String>,
     pub seats: u16,
     pub models: Vec<(Program, String, u16)>,
+    /// The command names no program, so the hall can take the one that is ready.
+    pub choose: bool,
     pub dir: Option<String>,
     pub starts: Option<u16>,
     pub details: bool,
 }
 
-pub fn run(door: Source, ask: Ask, person: bool, show: &mut dyn FnMut(&str)) -> Response {
+pub fn run(door: Source, mut ask: Ask, person: bool, show: &mut dyn FnMut(&str)) -> Response {
     if !matches!(door, Source::Terminal) {
         return Response::text(2, "Run hall ask in your own terminal. No talk opened.");
     }
-    let (home, talk, about, resumed) = match prepare(door, &ask, person) {
-        Ok(ready) => ready,
+    let home = match Home::discover() {
+        Ok(home) => home,
+        Err(error) => return offline(error),
+    };
+    // From here on a signal stops the check, and then the runner.
+    let signals = Signals::new();
+    if let Err(response) = watch(&signals.stop, &signals.send) {
+        return response;
+    }
+    let (pays, chosen) = match ready::ready(
+        &home,
+        &mut ask.models,
+        ask.choose,
+        person,
+        &signals.stop,
+        show,
+    ) {
+        Ok(found) => found,
+        Err(response) => return response,
+    };
+    let (talk, about, resumed) = match prepare(&home, door, &ask, person) {
+        Ok(found) => found,
         Err(response) => return response,
     };
     let Ok(format) = Format::builtin(&ask.format) else {
@@ -52,16 +76,18 @@ pub fn run(door: Source, ask: Ask, person: bool, show: &mut dyn FnMut(&str)) -> 
             purpose: format.purpose().into(),
             about,
             resumed,
+            pays,
+            chosen,
         },
+        signals,
         show,
     )
 }
 
-fn prepare(door: Source, ask: &Ask, person: bool) -> Step<(Home, TalkId, u64, bool)> {
-    let home = Home::discover().map_err(offline)?;
+fn prepare(home: &Home, door: Source, ask: &Ask, person: bool) -> Step<(TalkId, u64, bool)> {
     if let Some(dir) = &ask.dir {
-        client::greet_apart(&home).map_err(offline)?;
-        Work::given(&home, dir).map_err(|error| {
+        client::greet_apart(home).map_err(offline)?;
+        Work::given(home, dir).map_err(|error| {
             Response::text(2, format!("{error} Run hall ask with another folder."))
         })?;
     }
@@ -78,7 +104,7 @@ fn prepare(door: Source, ask: &Ask, person: bool) -> Step<(Home, TalkId, u64, bo
         again: false,
         families: Vec::new(),
     };
-    let open = client::call_apart(&home, Request { door, call });
+    let open = client::call_apart(home, Request { door, call });
     if !matches!(open.exit, 0 | 3) {
         return Err(Response::text(open.exit, open.text));
     }
@@ -101,11 +127,11 @@ fn prepare(door: Source, ask: &Ask, person: bool) -> Step<(Home, TalkId, u64, bo
     }
     let resumed = open.exit != 0 || data["new"] != true;
     let about = if resumed {
-        resume(&home, door, &talk, ask, person)?
+        resume(home, door, &talk, ask, person)?
     } else {
         data["starts"].as_u64().ok_or_else(need_talk)?
     };
-    Ok((home, talk, about, resumed))
+    Ok((talk, about, resumed))
 }
 
 #[derive(Deserialize)]
@@ -210,11 +236,14 @@ fn mismatch(talk: &str, saved: &Inputs, ask: &Ask, reason: &str, person: bool) -
         } else {
             " Add the same --option texts as before."
         };
+        // A program of this command is ready. The other one can be absent or signed out.
+        let program = ask.models.first().map_or(Program::Claude, |model| model.0);
+        let program = program.name();
         Response::text(
             2,
             format!(
                 "This question is open already, with {reason}. Nothing started.\n\
-             To go on with it, run: hall ask \"the same question\" --format {format} --claude default={seats}{options}\n\
+             To go on with it, run: hall ask \"the same question\" --format {format} --{program} default={seats}{options}\n\
              To start new, run: hall stop {talk}. This ends the open question. Then run your command again."
             ),
         )

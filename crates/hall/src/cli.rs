@@ -821,6 +821,7 @@ fn ask_options(
         .and_then(|name| Format::builtin(name).ok())
         .ok_or("Choose a format from hall format.")?;
     let mut models = models(args)?;
+    let choose = models.is_empty() && !args.has("--no-codex");
     if models.is_empty() {
         models.push((Program::Claude, "default".into(), 5));
     }
@@ -839,6 +840,7 @@ fn ask_options(
         options: args.values("--option").map(str::to_owned).collect(),
         seats,
         models,
+        choose,
         dir: args.string("--dir"),
         starts: starts(args)?,
         details: args.has("--details"),

@@ -430,8 +430,31 @@ fn reach(
     Ok(reply)
 }
 
+/// The one owner of a stop by a signal, for the sign-in check and then for the runner.
+struct Signals {
+    stop: Arc<AtomicBool>,
+    send: Sender<Event>,
+    receive: Receiver<Event>,
+}
+
+impl Signals {
+    fn new() -> Self {
+        let (send, receive) = mpsc::channel();
+        Self {
+            stop: Arc::default(),
+            send,
+            receive,
+        }
+    }
+}
+
+fn watch(stop: &Arc<AtomicBool>, send: &Sender<Event>) -> Step<()> {
+    watch_signals(stop.clone(), send.clone())
+        .map_err(|_| Response::text(5, "The hall could not watch for a stop. No agent started."))
+}
+
 pub fn run(home: &Home, door: Source, options: Options, show: &mut dyn FnMut(&str)) -> Response {
-    run_with(home, door, options, Screen::Run, show)
+    run_with(home, door, options, Screen::Run, Signals::new(), show)
 }
 
 fn run_with(
@@ -439,9 +462,10 @@ fn run_with(
     door: Source,
     options: Options,
     screen: Screen,
+    signals: Signals,
     show: &mut dyn FnMut(&str),
 ) -> Response {
-    let mut runner = match prepare(home, door, options, screen, show) {
+    let mut runner = match prepare(home, door, options, screen, signals, show) {
         Ok(runner) => runner,
         Err(response) => return response,
     };
@@ -512,6 +536,7 @@ fn prepare<'a>(
     door: Source,
     options: Options,
     screen: Screen,
+    signals: Signals,
     show: &'a mut dyn FnMut(&str),
 ) -> Step<Runner<'a>> {
     host::raise_file_limit().map_err(|_| {
@@ -583,7 +608,11 @@ fn prepare<'a>(
     }
     let count = Count::open(home, &talk).map_err(offline)?;
     let used = count.read().map_err(offline)?;
-    let (send, receive) = mpsc::channel();
+    let Signals {
+        stop,
+        send,
+        receive,
+    } = signals;
     Ok(Runner {
         home,
         talk,
@@ -598,7 +627,7 @@ fn prepare<'a>(
         all,
         width: options.width.unwrap_or(width).into(),
         retries: options.retries,
-        stop: Arc::default(),
+        stop,
         saw_stop: false,
         ended: 0,
         send,
@@ -614,8 +643,7 @@ fn prepare<'a>(
 }
 
 fn find(program: Program) -> Step<Tool> {
-    let get = |name: &str| std::env::var_os(name);
-    let path = program.find(get("PATH").as_deref()).ok_or_else(|| {
+    tool(program).ok_or_else(|| {
         let name = program.name();
         Response::text(
             2,
@@ -623,8 +651,14 @@ fn find(program: Program) -> Step<Tool> {
                 "The program {name} is in no absolute folder of PATH. Install it, or leave out --{name}."
             ),
         )
-    })?;
-    Ok(Tool {
+    })
+}
+
+/// The program of the caller's PATH, with the environment of its starts.
+fn tool(program: Program) -> Option<Tool> {
+    let get = |name: &str| std::env::var_os(name);
+    let path = program.find(get("PATH").as_deref())?;
+    Some(Tool {
         program,
         path,
         env: program.environment(get),
@@ -674,9 +708,10 @@ impl Runner<'_> {
     }
 
     fn carry(&mut self) -> Step<Response> {
-        watch_signals(self.stop.clone(), self.send.clone()).map_err(|_| {
-            Response::text(5, "The hall could not watch for a stop. No agent started.")
-        })?;
+        // `ask` watches from before its sign-in check.
+        if !self.screen.is_ask() {
+            watch(&self.stop, &self.send)?;
+        }
         self.show_plan();
         match self.check_codex() {
             Ok(true) => (),
@@ -1703,13 +1738,21 @@ If too few other seats answered, hall silent ends the talk."
                 })
             })
             .collect();
-        json!({
+        let mut data = json!({
             "talk": self.talk,
             "starts": self.used,
             "cap": self.cap,
             "models": models,
             "not_in_totals": missing,
-        })
+        });
+        if let Some(pays) = self.screen.pays() {
+            data["pays"] = pays
+                .iter()
+                .map(|pays| (pays.program.name().to_owned(), pays.line.into()))
+                .collect::<serde_json::Map<_, _>>()
+                .into();
+        }
+        data
     }
 }
 

@@ -1,5 +1,6 @@
 //! What the runner shows for a question.
 
+use super::ask::ready::Pays;
 use super::*;
 use crate::writer::Ends;
 use hall_core::text::rows;
@@ -12,6 +13,10 @@ pub(super) enum Screen {
         purpose: String,
         about: u64,
         resumed: bool,
+        /// What can pay, for each program of the talk.
+        pays: Vec<Pays>,
+        /// The command named no program, and the hall took Codex.
+        chosen: bool,
     },
 }
 
@@ -22,6 +27,13 @@ impl Screen {
 
     pub(super) fn person(&self) -> bool {
         matches!(self, Self::Ask { person: true, .. })
+    }
+
+    pub(super) fn pays(&self) -> Option<&[Pays]> {
+        match self {
+            Self::Run => None,
+            Self::Ask { pays, .. } => Some(pays),
+        }
     }
 }
 
@@ -139,7 +151,14 @@ impl Runner<'_> {
     }
 
     pub(super) fn person_plan(&mut self) {
-        let Screen::Ask { about, resumed, .. } = self.screen else {
+        let Screen::Ask {
+            about,
+            resumed,
+            ref pays,
+            chosen,
+            ..
+        } = self.screen
+        else {
             return;
         };
         let mut counts = Vec::new();
@@ -154,15 +173,28 @@ impl Runner<'_> {
             }
         }
         let agents = counts.join(" and ");
+        // Only one program can have its words in the first line.
+        let words = match pays.as_slice() {
+            [only] => only.words,
+            _ => None,
+        };
+        let by = words.map_or_else(String::new, |words| format!(" {words}"));
         let plan = if resumed {
             format!(
-                "{agents} agents go on with this question. They started {} times",
+                "{agents} agents go on with this question. They started {} times{by}",
                 self.used
             )
         } else {
-            format!("{agents} agents answer this together. They start about {about} times")
+            format!("{agents} agents answer this together. They start about {about} times{by}")
         };
-        let folder = if self
+        let lines: String = pays
+            .iter()
+            .filter(|_| words.is_none())
+            .map(|pays| format!("{}\n", pays.line))
+            .collect();
+        let folder = if chosen {
+            "Codex agents can read the files on this computer.".to_owned()
+        } else if self
             .models
             .iter()
             .any(|model| model.tool.program == Program::Codex)
@@ -177,7 +209,7 @@ impl Runner<'_> {
             "They see only your question. Add --dir . to let them read this folder.".to_owned()
         };
         (self.show)(&format!(
-            "{plan}, at most {}. Ctrl-C stops them.\n{folder}",
+            "{plan}, at most {}. Ctrl-C stops them.\n{lines}{folder}",
             self.cap
         ));
     }
@@ -188,6 +220,7 @@ impl Runner<'_> {
             ref purpose,
             about,
             resumed,
+            ref pays,
             ..
         } = self.screen
         else {
@@ -219,8 +252,9 @@ impl Runner<'_> {
         } else {
             format!("About {about} starts, at most {}.", self.cap)
         };
+        let lines: String = pays.iter().map(|pays| format!("{}\n", pays.line)).collect();
         format!(
-            "{first}\n{} agents ({}). {starts} Ctrl-C stops them.\n",
+            "{first}\n{} agents ({}). {starts} Ctrl-C stops them.\n{lines}",
             self.all,
             models.join(", ")
         )

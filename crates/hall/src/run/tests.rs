@@ -165,6 +165,7 @@ fn a_stop_during_cards_saves_only_answers_queued_before_it() {
                         tokens: None,
                         price: None,
                         time: Duration::ZERO,
+                        code: None,
                     };
                     send.send(Event::Ended(0, report())).unwrap();
                     send.send(Event::Stop).unwrap();
@@ -412,6 +413,8 @@ fn the_stop_log_names_the_whole_talk_when_its_limit_comes_first() {
             purpose: "Choose one option.".into(),
             about: 18,
             resumed: false,
+            pays: Vec::new(),
+            chosen: false,
         };
         runner.stopped = Some(Stopped::Signal);
         let (reply, run) = (
