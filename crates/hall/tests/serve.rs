@@ -36,7 +36,7 @@ fn rejects_a_wrong_protocol_without_stopping_the_process() {
     let home = Home::new();
     let _process = home.serve();
     let talk = open(&mut Peer::new(&home), false, "open-one")["talk"].clone();
-    for protocol in [1, 2] {
+    for protocol in [2, 4] {
         let mut old = Peer::raw(&home);
         assert_eq!(old.receive()["protocol"], PROTOCOL);
         // Send only the hello. The process closes this socket after the refusal.
@@ -45,7 +45,9 @@ fn rejects_a_wrong_protocol_without_stopping_the_process() {
         assert_eq!(answer["exit"], 5);
         assert_eq!(
             answer["text"],
-            "The hall uses a different protocol. Run hall serve --stop. Then run the same command again."
+            "Another version of hall still runs in the background. It ends one minute after its last work.\n\
+             An open question is work too. Wait, then run the same command again.\n\
+             Or run hall serve --stop in your own terminal. It saves each open question, and you can go on with it later."
         );
     }
     let mut peer = Peer::new(&home);
@@ -2811,19 +2813,43 @@ fn a_large_why_arrives_whole_and_slow_peers_leave_room_for_a_write() {
 #[cfg(not(debug_assertions))]
 #[test]
 fn a_release_process_has_no_test_switches() {
-    let home = Home::new();
-    let mut process = support::Process(
-        home.command(&["serve", "--detached"])
-            .env("HALL_TEST_EVENTS", home.path.join("missing"))
-            .env("HALL_TEST_HOLD", "before_commit")
-            .spawn()
-            .unwrap_or_else(|error| panic!("{error}")),
-    );
-    assert!(home.wait_for_answer());
-    let mut peer = Peer::new(&home);
-    open(&mut peer, false, "release-open");
-    assert_eq!(peer.call("terminal", json!({"op":"serve_stop"}))["exit"], 0);
-    assert!(process.wait().success());
+    use std::os::unix::net::UnixDatagram;
+
+    for hold in ["before_commit", "before_socket_close"] {
+        let home = Home::new();
+        let events = home.path.with_file_name("events.sock");
+        let sink = UnixDatagram::bind(&events).unwrap();
+        sink.set_nonblocking(true).unwrap();
+        let mut process = support::Process(
+            home.command(&["serve", "--detached"])
+                .env("HALL_TEST_EVENTS", events)
+                .env("HALL_TEST_HOLD", hold)
+                .env("HALL_TEST_HALL_IDLE_MS", "50")
+                .spawn()
+                .unwrap_or_else(|error| panic!("{error}")),
+        );
+        let greeting = home
+            .greeting()
+            .or_else(|| {
+                assert!(home.wait_for_answer());
+                home.greeting()
+            })
+            .unwrap();
+        let greeting: Value = serde_json::from_str(&greeting).unwrap();
+        assert_eq!(greeting["protocol"], 3);
+        assert_eq!(greeting["version"], env!("CARGO_PKG_VERSION"));
+        assert!(!support::wait_within(Duration::from_millis(300), || {
+            process.0.try_wait().unwrap().is_some()
+        }));
+        let mut peer = Peer::new(&home);
+        open(&mut peer, false, "release-open");
+        assert_eq!(peer.call("terminal", json!({"op":"serve_stop"}))["exit"], 0);
+        assert!(process.wait().success());
+        assert_eq!(
+            sink.recv(&mut [0; 64]).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
 }
 
 #[test]

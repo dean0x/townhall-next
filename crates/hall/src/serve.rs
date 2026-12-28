@@ -19,7 +19,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::runtime::Builder;
 use tokio::sync::{Semaphore, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
-use tokio::time::{sleep, timeout};
+use tokio::time::{Instant, sleep, sleep_until, timeout};
 
 use crate::door;
 use crate::host::{self, Error, Home};
@@ -34,6 +34,7 @@ const FIRST_LINE: Duration = Duration::from_secs(3);
 const WHY_WAIT: Duration = Duration::from_secs(3);
 const WHY_SLOTS: usize = 8;
 const IDLE: Duration = Duration::from_secs(15);
+const HALL_IDLE: Duration = Duration::from_secs(60);
 const NEXT_WAIT: Duration = Duration::from_secs(100);
 const _: () = assert!(NEXT_WAIT.as_nanos() < crate::client::WAIT.as_nanos());
 const ACCEPT_PAUSE: Duration = Duration::from_millis(10);
@@ -90,7 +91,12 @@ fn run_locked(home: &Home, lock: &host::Lock, log: &mut File) -> Result<(), Erro
         let hooks = writer::Hooks::default();
         // The system keeps few pending connections, so the process accepts them during the replay.
         let (start, started) = oneshot::channel();
-        let accepted = tokio::spawn(accept(listener, started));
+        let accepted = tokio::spawn(accept(
+            listener,
+            started,
+            #[cfg(debug_assertions)]
+            probe::socket_close_gate(home)?,
+        ));
         #[cfg(debug_assertions)]
         probe::before_replay(home)?;
         let store = crate::store::Store::initialize(home, lock)
@@ -164,10 +170,19 @@ struct Started {
 }
 
 /// Accept clients from the bind to the end. They wait for their greeting until the replay is done.
-async fn accept(listener: UnixListener, started: oneshot::Receiver<Started>) -> Result<(), Error> {
+async fn accept(
+    listener: UnixListener,
+    started: oneshot::Receiver<Started>,
+    #[cfg(debug_assertions)] socket_close: Option<std::os::unix::net::UnixDatagram>,
+) -> Result<(), Error> {
     let slots = peer_slots();
-    let (ready, serving) = watch::channel(None);
+    let (ready, mut serving) = watch::channel(None);
     let mut peers = JoinSet::new();
+    let mut state: Option<watch::Receiver<Arc<writer::Snapshot>>> = None;
+    let mut idle_since = None;
+    let idle = HALL_IDLE;
+    #[cfg(debug_assertions)]
+    let idle = probe::hall_idle(idle);
     #[cfg(debug_assertions)]
     let mut file_full = probe::enabled("file_table");
     let mut end = pin!(async {
@@ -182,10 +197,30 @@ async fn accept(listener: UnixListener, started: oneshot::Receiver<Started>) -> 
         Some((server, joined, result))
     });
     let ended = loop {
+        let quiet = peers.is_empty()
+            && state
+                .as_ref()
+                .is_some_and(|state| state.borrow().open.is_empty());
+        let deadline = if quiet {
+            Some(*idle_since.get_or_insert_with(Instant::now) + idle)
+        } else {
+            idle_since = None;
+            None
+        };
         tokio::select! {
             biased;
             ended = &mut end => break ended,
             done = peers.join_next(), if !peers.is_empty() => drop(done),
+            Ok(()) = async {
+                match &mut state {
+                    Some(state) => state.changed().await,
+                    None => serving.changed().await,
+                }
+            } => {
+                if state.is_none() {
+                    state = serving.borrow_and_update().as_ref().map(|server| server.dispatch.writer.subscribe());
+                }
+            }
             accepted = listener.accept() => {
                 #[cfg(debug_assertions)]
                 let accepted = if std::mem::take(&mut file_full) {
@@ -204,6 +239,15 @@ async fn accept(listener: UnixListener, started: oneshot::Receiver<Started>) -> 
                     }
                 }
             }
+            () = async {
+                if let Some(deadline) = deadline {
+                    sleep_until(deadline).await;
+                }
+            }, if deadline.is_some() => {
+                if let Some(server) = serving.borrow().as_ref() {
+                    server.life.send_replace(Life::Draining);
+                }
+            }
         }
     };
     // The replay failed. Its caller has the reason, and the clients that wait get no greeting.
@@ -219,6 +263,8 @@ async fn accept(listener: UnixListener, started: oneshot::Receiver<Started>) -> 
     }
     .map_err(start_error)
     .and_then(|result| result);
+    #[cfg(debug_assertions)]
+    let result = result.and(probe::before_socket_close(socket_close.as_ref()));
     drop(listener);
     server.life.send_replace(if result.is_ok() {
         Life::Stopped

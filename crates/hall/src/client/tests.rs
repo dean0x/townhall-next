@@ -274,7 +274,13 @@ fn an_open_keeps_its_id_until_an_answer_confirms_the_save() {
 }
 
 #[test]
-fn an_older_process_gets_no_request() {
+fn a_process_with_another_protocol_gets_no_request() {
+    for protocol in [2, 4] {
+        check_protocol_refusal(protocol);
+    }
+}
+
+fn check_protocol_refusal(protocol: u32) {
     let (_dir, home) = home();
     checked(runtime()).block_on(async {
         let listener = checked(UnixListener::bind(home.dir().join("hall.sock")));
@@ -293,7 +299,7 @@ fn an_older_process_gets_no_request() {
         });
         let work = async {
             let (mut peer, _) = checked(listener.accept().await);
-            let greeting = serde_json::json!({"protocol":2,"version":"0.1.0"});
+            let greeting = serde_json::json!({"protocol":protocol,"version":"0.1.0"});
             checked(wire::write(&mut peer, &greeting).await);
             let mut sent = Vec::new();
             checked(peer.read_to_end(&mut sent).await);
@@ -304,7 +310,9 @@ fn an_older_process_gets_no_request() {
         assert_eq!(answer.exit, 5);
         assert_eq!(
             answer.text,
-            "The hall uses a different protocol. Run hall serve --stop. Then run the same command again."
+            "Another version of hall still runs in the background. It ends one minute after its last work.\n\
+             An open question is work too. Wait, then run the same command again.\n\
+             Or run hall serve --stop in your own terminal. It saves each open question, and you can go on with it later."
         );
     });
 }
@@ -347,6 +355,40 @@ fn stop_uses_the_stable_hello_with_a_new_greeting() {
                     .await,
                 );
                 assert_eq!(checked(client.await).exit, 0);
+            })
+            .await,
+        );
+    });
+}
+
+#[test]
+fn serve_tries_again_if_the_first_peer_closes_without_a_greeting() {
+    let (_dir, home) = home();
+    checked(runtime()).block_on(async {
+        let listener = checked(UnixListener::bind(home.dir().join("hall.sock")));
+        let mut client = tokio::task::spawn_blocking(move || greet(&home));
+        checked(
+            timeout(Duration::from_secs(4), async {
+                let (mut first, _) = checked(listener.accept().await);
+                checked(first.shutdown().await);
+                let mut sent = Vec::new();
+                checked(first.read_to_end(&mut sent).await);
+                assert!(sent.is_empty());
+                let (mut second, _) = tokio::select! {
+                    peer = listener.accept() => checked(peer),
+                    _ = &mut client => panic!("Serve ended before the second greeting."),
+                };
+                checked(
+                    wire::write(
+                        &mut second,
+                        &serde_json::json!({"protocol":3,"version":"new"}),
+                    )
+                    .await,
+                );
+                let mut hello = String::new();
+                checked(BufReader::new(second).read_line(&mut hello).await);
+                assert_eq!(hello, "{\"protocol\":3}\n");
+                assert_eq!(checked(checked(client.await)).version, "new");
             })
             .await,
         );
