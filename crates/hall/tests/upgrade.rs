@@ -19,6 +19,10 @@ const STORE: &str = include_str!("fixtures/m1-store.sql");
 /// What that build printed and the tests need: talks, words, and the codes of acts that were open.
 const PRINTED: &str = include_str!("fixtures/m1-codes.txt");
 const TALKS: [&str; 5] = ["ended", "first", "debts", "ruling", "order"];
+/// A review that waits in its vote, with one vote of three. A build with rules number 2 saved it,
+/// before a vote could name findings as the same.
+const REVIEW_STORE: &str = include_str!("fixtures/rules2-review.sql");
+const REVIEW_PRINTED: &str = include_str!("fixtures/rules2-review-codes.txt");
 
 struct Old {
     talk: &'static str,
@@ -41,7 +45,12 @@ impl Old {
         let db = must(Connection::open(&file));
         let mode: String = must(db.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0)));
         assert_eq!(mode, "wal");
-        must(db.execute_batch(STORE));
+        let store = if talk == "review" {
+            REVIEW_STORE
+        } else {
+            STORE
+        };
+        must(db.execute_batch(store));
         must(db.pragma_update(None, "user_version", 1));
         drop(db);
         Self { talk, home }
@@ -111,7 +120,8 @@ fn some<T>(value: Option<T>) -> T {
 }
 
 fn printed(talk: &str, key: &str) -> &'static str {
-    some(PRINTED.lines().find_map(|line| {
+    let mut lines = PRINTED.lines().chain(REVIEW_PRINTED.lines());
+    some(lines.find_map(|line| {
         line.strip_prefix(talk)?
             .strip_prefix(' ')?
             .strip_prefix(key)?
@@ -266,6 +276,46 @@ fn an_old_talk_keeps_its_rules_number_and_a_new_one_gets_the_next() {
     let db = old.db();
     assert_eq!(rules(&db, old.id()), [1]);
     assert_eq!(rules(&db, some(new["data"]["talk"].as_str())), [3]);
+}
+
+#[test]
+fn a_review_with_the_old_vote_goes_on_and_takes_no_same() {
+    let old = Old::new("review");
+    let _server = old.home.serve();
+    let word = printed("review", "s2");
+    let card = old.call(&["next", word]);
+    let text = some(card["text"].as_str());
+    assert!(text.contains("\nhall say "), "{text}");
+    assert!(!text.contains("--same"), "{text}");
+    let code = some(card["data"]["code"].as_str());
+    let mut same = old
+        .home
+        .command(&["say", code, "score", "A=9", "B=8", "C=3"]);
+    same.args(["--same", "A=B"]);
+    let out = support::output_with_input(&mut same, Stdio::null());
+    let refused = "The part --same is not valid here. Leave it out.\n";
+    assert!(support::text(&out.stderr).starts_with(refused), "{out:?}");
+    assert_eq!(out.status.code(), Some(2));
+    old.say(code, &["score", "A=9", "B=8", "C=3"], "");
+    old.act("s3", &["score", "A=8", "B=9", "C=2"]);
+    let result = old.result();
+    assert_eq!(result["outcome"], "ANSWERED");
+    // Three votes: A has 26 points, B has 25 and C has 8.
+    let sums: Vec<_> = some(result["last"]["points"].as_array())
+        .iter()
+        .map(|points| some(points["sum"].as_i64()))
+        .collect();
+    assert_eq!(sums, [26, 25, 8]);
+    assert_eq!(result.get("same"), None);
+    let short = old.home.run(&["result", old.id()]);
+    let short = support::text(&short.stdout);
+    assert!(
+        short.contains("\n3 findings. The heaviest: A 8.7, B 8.3, C 2.7.\n"),
+        "{short}"
+    );
+    let verified = old.home.run(&["verify", old.id()]);
+    assert_eq!(verified.status.code(), Some(0), "{verified:?}");
+    assert_eq!(rules(&old.db(), old.id()), [2]);
 }
 
 const NEWER: &str = "A newer hall wrote this talk.";
