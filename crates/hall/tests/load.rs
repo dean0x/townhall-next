@@ -829,6 +829,19 @@ impl Decision {
         must(fs::read_dir(self.home.dir().join("stub"))).count()
     }
 
+    fn wait_for_stand_ins_to_end(&self) {
+        let bin = self.home.dir().join("bin");
+        let left = || !tool("pgrep", &["-f", &bin.display().to_string()]).is_empty();
+        assert!(wait_until(|| !left()), "A stand-in is left.");
+    }
+
+    fn extra_starts(&self) -> u32 {
+        let (saved, worked) = (self.starts(), must(u32::try_from(self.worked())));
+        saved
+            .checked_sub(worked)
+            .unwrap_or_else(|| panic!("{saved} starts are saved, and {worked} agents worked."))
+    }
+
     /// Kill the process that serves now, and wait until it is gone.
     fn kill_server(&mut self) {
         let pid = self
@@ -863,9 +876,7 @@ impl Decision {
         assert_eq!(rows, asked(self.seats, answering));
         let acts: u32 = rows.iter().map(|round| round.2).sum();
         assert_eq!(must(check_receipts(&db, shown)), acts as usize);
-        let bin = self.home.dir().join("bin");
-        let left = || !tool("pgrep", &["-f", &bin.display().to_string()]).is_empty();
-        assert!(wait_until(|| !left()), "A stand-in is left.");
+        self.wait_for_stand_ins_to_end();
         acts
     }
 }
@@ -1021,6 +1032,7 @@ fn cut_run(seats: u32, width: u32, cuts: &[Cut]) {
     let mut play = Decision::open(seats);
     let mut all = String::new();
     let mut ended = false;
+    let mut extra = 0;
     for &cut in cuts {
         let (Cut::Runner(step) | Cut::Process(step) | Cut::ProcessBack(step)) = cut;
         let runner = play.run(width);
@@ -1051,6 +1063,18 @@ fn cut_run(seats: u32, width: u32, cuts: &[Cut]) {
         };
         let (exit, shown) = runner.end_within(LIMIT);
         assert!(ends.contains(&exit), "{exit:?} {}", tail(&shown));
+        play.wait_for_stand_ins_to_end();
+        let now = play.extra_starts();
+        let allowed = if matches!(cut, Cut::Runner(_)) {
+            width
+        } else {
+            0
+        };
+        assert!(
+            (extra..=extra + allowed).contains(&now),
+            "After the cut in {step:?}, extra starts changed from {extra} to {now}."
+        );
+        extra = now;
         all.push_str(&shown);
         ended = exit == Some(0);
     }
@@ -1060,7 +1084,11 @@ fn cut_run(seats: u32, width: u32, cuts: &[Cut]) {
         all.push_str(&shown);
     }
     play.check(&all);
-    // Each kill can lose the work of one full width.
+    assert_eq!(
+        play.extra_starts(),
+        extra,
+        "The restart changed the extra starts."
+    );
     let lost = must(u32::try_from(cuts.len())) * width;
     let limit = most_acts(seats) + lost;
     number("kills-starts", play.starts().into(), limit.into());
