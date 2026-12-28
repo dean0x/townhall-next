@@ -172,6 +172,10 @@ impl View<'_> {
 
     fn person_why(&self, supporters: &[Visible<'_>], note: &mut Note) -> Result<String, ViewError> {
         let n = supporters.len();
+        // The second choice of each agent can have the best average.
+        if n == 0 {
+            return Ok("No agent gives it the most points. It has the best average.\n".into());
+        }
         let cites = supporters
             .iter()
             .filter_map(|vote| vote.score())

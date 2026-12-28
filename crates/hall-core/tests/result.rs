@@ -324,6 +324,21 @@ fn a_person_sees_when_there_are_no_reasons_or_objections() {
 }
 
 #[test]
+fn a_person_sees_if_the_best_average_is_the_first_choice_of_no_agent() {
+    let mut play = decision(false);
+    for n in 1..=4 {
+        let points = if n % 2 == 0 {
+            "A=10 B=8 C=0"
+        } else {
+            "A=0 B=8 C=10"
+        };
+        play.cast(n, &format!("score {points}"));
+    }
+    play.cast(5, "score A=10 B=8 C=0");
+    person_screen!(play, "second-choice");
+}
+
+#[test]
 fn a_person_sees_the_whole_answer_and_its_reasons() {
     let mut play = decision(false);
     last_vote(&mut play);

@@ -3177,7 +3177,7 @@ fn no_answer_lines(rounds: &[NoAnswer]) -> String {
         .collect()
 }
 
-/// The one option with the most points. A tie has none.
+/// The votes that give no option more points than this one.
 fn agreeing<'a>(
     votes: impl Iterator<Item = Visible<'a>>,
     best: OptionId,
@@ -3185,6 +3185,7 @@ fn agreeing<'a>(
     votes.filter(move |vote| vote.top().is_some_and(|top| top.contains(&best)))
 }
 
+/// The one option with the most points. A tie has none.
 fn winner(top: &[OptionId]) -> Option<OptionId> {
     match top {
         [one] => Some(*one),

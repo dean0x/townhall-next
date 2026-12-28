@@ -714,6 +714,16 @@ fn default_width(seats: u16) -> u16 {
     if seats > 50 { 16 } else { 5 }
 }
 
+/// What a runner needs to go on with an open talk.
+#[derive(serde::Serialize)]
+struct Inputs<'a> {
+    seats: usize,
+    width: u16,
+    format: &'a str,
+    question: &'a str,
+    options: Vec<&'a str>,
+}
+
 /// The answer has data only if a runner has work to do.
 fn can_run(saved: &Loaded) -> Result<Response> {
     let id = saved.talk.id().as_str();
@@ -741,10 +751,12 @@ fn can_run(saved: &Loaded) -> Result<Response> {
         .and_then(|id| saved.talk.entry(id))
         .and_then(|entry| entry.body.as_deref())
         .ok_or(writer::Error::Damaged)?;
-    let options = saved.talk.given_options().ok_or(writer::Error::Damaged)?;
-    response.data = Some(json!({
-        "seats":roster.seats.len(), "width":roster.width,
-        "format":saved.talk.format().name(), "question":question, "options":options
+    response.data = Some(json!(Inputs {
+        seats: roster.seats.len(),
+        width: roster.width,
+        format: saved.talk.format().name(),
+        question,
+        options: saved.talk.given_options().ok_or(writer::Error::Damaged)?,
     }));
     Ok(response)
 }
