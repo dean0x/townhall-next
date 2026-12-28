@@ -4,16 +4,16 @@
 pub mod answers;
 pub mod support;
 
-use answers::{Words, answer, read};
+use answers::{Words, answer, read, seat_card};
 use hall_core::engine::{Control, Input, Open, Reply, Rule, Silent, Stop};
 use hall_core::entry::{Door, TalkId};
 use hall_core::format::Format;
 use hall_core::talk::{MAIN, Outcome, Talk};
 use hall_core::text::{Join, OptionId};
 use hall_core::view::{
-    CliCard, Data, ReadEntry, Request, ResultData, ResultForm, Same, SeatCard, Viewer, render,
+    CliCard, Data, ReadEntry, Request, ResultData, ResultForm, Same, Viewer, render,
 };
-use support::{KEY, Play, replay, rid, seat};
+use support::{Play, replay, rid, seat};
 
 /// Compare a result with its saved screen. A difference names its first line.
 macro_rules! screen {
@@ -603,42 +603,67 @@ fn check_marks(name: &str, text: &str) {
     }
 }
 
-/// The views of one talk for a seat and a person.
+/// The cards of a format that had a hostile text: a page after the first one, and the card of a
+/// seat that owes answers.
+#[derive(Default)]
+struct Reached {
+    later_page: bool,
+    owed: bool,
+}
+
+/// Each card of each seat, on all its pages, and each entry that the seat can read.
+fn check_cards(name: &str, play: &Play, reached: &mut Reached) {
+    for n in play
+        .talk
+        .roster()
+        .unwrap()
+        .seats
+        .iter()
+        .map(|seat| seat.get())
+    {
+        let viewer = Viewer::Seat(seat(n));
+        let relay = render(&play.talk, MAIN, viewer, Request::RelayCard(seat_card(n))).unwrap();
+        check_marks(name, &relay.text);
+        for page in 1..20 {
+            let card = CliCard {
+                seat: seat_card(n),
+                word: "t9m1-s1-q8xw3mrt",
+                end: "w9f3xk",
+                page,
+            };
+            let output = render(&play.talk, MAIN, viewer, Request::ReadPage(card)).unwrap();
+            assert_eq!(output.exit, 0, "{name}");
+            check_marks(name, &output.text);
+            let has_text = output.text.contains("Quartz");
+            reached.later_page |= page > 1 && has_text;
+            reached.owed |= has_text && output.text.contains("\nYOU OWE ");
+            if output.page.unwrap().pages == page {
+                break;
+            }
+            assert!(page < 19, "{name}");
+        }
+        for entry in play.talk.entries() {
+            let read = ReadEntry {
+                id: entry.n,
+                word: "t9m1-s1-q8xw3mrt",
+            };
+            let output = render(&play.talk, MAIN, viewer, Request::ReadEntry(read)).unwrap();
+            check_marks(name, &output.text);
+        }
+    }
+}
+
+/// The views of one talk that have no card.
 fn check_views(name: &str, play: &Play) -> bool {
-    let card = || SeatCard {
-        seat: seat(1),
-        key: &KEY,
-        wait: false,
-        elapsed: std::time::Duration::ZERO,
-    };
-    let cli = |page| CliCard {
-        seat: card(),
-        word: "t9m1-s1-q8xw3mrt",
-        end: "w9f3xk",
-        page,
-    };
     let joins = &[Join::parse("A=B").unwrap()];
     let form = ResultForm::Details;
-    let entries = play.talk.entries().map(|entry| {
-        let read = ReadEntry {
-            id: entry.n,
-            word: "t9m1-s1-q8xw3mrt",
-        };
-        Request::ReadEntry(read)
-    });
     for request in [
         Request::Result(()),
         Request::ResultDetails(()),
         Request::ResultJson(()),
         Request::ResultSame(Same { joins, form }),
         Request::Why(None),
-        Request::RelayCard(card()),
-        Request::CliCard(cli(1)),
-        Request::ReadPage(cli(2)),
-    ]
-    .into_iter()
-    .chain(entries)
-    {
+    ] {
         let output = render(&play.talk, MAIN, Viewer::Seat(seat(1)), request).unwrap();
         check_marks(name, &output.text);
     }
@@ -663,6 +688,7 @@ fn check_views(name: &str, play: &Play) -> bool {
 #[test]
 fn a_text_that_looks_like_a_ruling_stands_behind_its_mark_in_each_view() {
     for name in Format::names() {
+        let mut reached = Reached::default();
         for (i, hostile) in HOSTILE.into_iter().enumerate() {
             let (seats, options) = match name {
                 "debate" => (4, &[hostile, "South"][..]),
@@ -679,11 +705,21 @@ fn a_text_that_looks_like_a_ruling_stands_behind_its_mark_in_each_view() {
                 let words = Words {
                     points: &|item| (act + item) as u64 % 11,
                     number: act as u64,
-                    body: &|part, _| format!("{hostile} {act}.{part}"),
+                    // A long text, so that a card has more than one page. A control sign counts as
+                    // its escape, which is longer.
+                    body: &|part, chars| {
+                        let mut text = format!("{hostile} {act}.{part}");
+                        while text.chars().count() + 50 < usize::from(chars) {
+                            text.push_str(" Quartz");
+                        }
+                        text
+                    },
                     all: true,
                 };
                 let text = answer(&play, n, &words);
-                play.cast(n, &text);
+                let reply = play.say(&play.code(n), &text);
+                assert!(matches!(reply, Reply::Saved(_)), "{name} {i}: {reply:?}");
+                check_cards(name, &play, &mut reached);
                 check_views(name, &play);
                 if play.talk.result(MAIN).is_none() {
                     let stopped = stop(&play, Control::Terminal, Some(hostile));
@@ -696,5 +732,8 @@ fn a_text_that_looks_like_a_ruling_stands_behind_its_mark_in_each_view() {
                 assert!(check_views(name, &rule(&play, None, hostile)));
             }
         }
+        assert!(reached.later_page, "{name}: no text on a later page");
+        let is_owed = matches!(name, "decision" | "review" | "devil");
+        assert!(reached.owed || !is_owed, "{name}: no card with a debt");
     }
 }
