@@ -91,6 +91,57 @@ fn a_question_opens_one_talk_with_five_default_agents() {
     );
 }
 
+fn open_for_ruling(home: &Home, question: &str) -> String {
+    let open = json(
+        home,
+        &[
+            "open", "decision", question, "--seats", "5", "--ruling", "--json",
+        ],
+    );
+    assert_eq!(open["exit"], 0, "{open}");
+    open["data"]["talk"].as_str().unwrap().to_owned()
+}
+
+#[test]
+fn a_question_that_waits_for_a_ruling_names_the_next_command() {
+    let home = Home::new();
+    ask::stand_ins(&home);
+    let _server = home.stop_on_drop();
+    let id = open_for_ruling(&home, QUESTION);
+    fs::write(home.dir().join("stub/draw"), "").unwrap();
+    let (exit, shown) = terminal(&home, &["run", &id, "--claude", "default=5"]);
+    assert_eq!(exit, 0, "{shown}");
+    let before = starts(&home);
+    assert!(before > 0);
+    let (exit, result) = terminal(&home, &["result", &id]);
+    assert_eq!(exit, 0, "{result}");
+    let decision = result.lines().last().unwrap();
+    assert!(
+        decision.starts_with(&format!("You decide. Run hall rule {id}-o")),
+        "{result}"
+    );
+    assert!(decision.contains(" LETTER."), "{result}");
+
+    let (exit, shown) = terminal(&home, &["ask", QUESTION, "--format", "review"]);
+    assert_eq!(exit, 2, "{shown}");
+    assert_eq!(
+        shown,
+        format!(
+            "This question is open already. The agents are done, and it waits for your decision. Nothing started.\nTo decide, run: hall result {id}. Its last lines name the command for your decision.\n"
+        )
+    );
+    let (exit, shown) = terminal(&home, &["ask", QUESTION, "--details"]);
+    assert_eq!(exit, 2, "{shown}");
+    assert_eq!(
+        shown,
+        format!(
+            "This question is open as {id}. It waits for a ruling. No agent started. Run hall result {id}.\n"
+        )
+    );
+    assert_eq!(starts(&home), before);
+    assert_eq!(talk_count(&home), 1);
+}
+
 #[test]
 fn each_agent_call_refuses_before_a_home_exists() {
     let home = Home::new();

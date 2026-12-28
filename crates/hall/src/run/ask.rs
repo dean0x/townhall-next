@@ -1,7 +1,7 @@
 //! Open or find a talk before the runner starts any agent.
 
 use hall_core::engine::normal_form;
-use hall_core::entry::TalkId;
+use hall_core::entry::{SeatId, TalkId};
 use hall_core::format::Format;
 use serde::Deserialize;
 
@@ -129,6 +129,9 @@ fn resume(
         lead: None,
     };
     let reply = client::call_open(home, Request { door, call });
+    if reply.exit == 0 && reply.data.is_none() && waits_for_ruling(home, door, talk) {
+        return Err(ruling(talk, person));
+    }
     let saved: Inputs = reply
         .data
         .filter(|_| reply.exit == 0)
@@ -157,6 +160,39 @@ fn resume(
         ));
     }
     Ok(())
+}
+
+fn waits_for_ruling(home: &Home, door: Source, talk: &str) -> bool {
+    let call = Command::Due {
+        talk: talk.to_owned(),
+        json: true,
+        words: false,
+        lead: None,
+    };
+    let reply = client::call_open(home, Request { door, call });
+    #[derive(Deserialize)]
+    struct Due {
+        talk: String,
+        ruling: bool,
+        seats: Vec<SeatId>,
+    }
+    reply.exit == 0
+        && super::parse::<Due>(reply)
+            .is_ok_and(|due| due.talk == talk && due.ruling && due.seats.is_empty())
+}
+
+fn ruling(talk: &str, person: bool) -> Response {
+    let text = if person {
+        format!(
+            "This question is open already. The agents are done, and it waits for your decision. Nothing started.\n\
+                 To decide, run: hall result {talk}. Its last lines name the command for your decision."
+        )
+    } else {
+        format!(
+            "This question is open as {talk}. It waits for a ruling. No agent started. Run hall result {talk}."
+        )
+    };
+    Response::text(2, text)
 }
 
 fn normalized(options: &[String]) -> Vec<String> {

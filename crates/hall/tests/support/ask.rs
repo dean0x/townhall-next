@@ -16,6 +16,10 @@ pub fn stand_ins(home: &Home) {
     ).replace(
         "sleep 0.2 </dev/null >/dev/null 2>&1 &",
         "printf '%s\\n' \"${0##*/}\" \"$@\" >\"$HOME/stub/$$/args\"\n[ ! -f \"$HOME/stub/fail\" ] || exit 3\nsleep 0.2 </dev/null >/dev/null 2>&1 &",
+    ).replace(
+        "add \"${line//NUMBER/3}\" 1",
+        r#"if [ -f "$HOME/stub/draw" ]; then line=${line/B=NUMBER/B=9}; fi
+        add "${line//NUMBER/3}" 1"#,
     );
     fs::write(&file, script).unwrap_or_else(|error| panic!("{error}"));
     fs::set_permissions(&file, fs::Permissions::from_mode(0o700))
