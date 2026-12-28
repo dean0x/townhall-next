@@ -1190,7 +1190,8 @@ fn a_second_runner_starts_no_second_agent_and_the_cap_holds_over_both() {
     );
     let missing = |n| {
         format!(
-            "\nNot in these totals: {n} starts. Another runner made them, or they gave no number of tokens.\n"
+            "\nNot in these totals: {n} starts. Another runner made them, their agents gave no token count, \
+             or a crash left them counted without agents.\n"
         )
     };
     assert!(shown.contains(&missing(3)), "{shown}");
@@ -1717,8 +1718,8 @@ fn a_new_codex_version_passes_one_check() {
         assert_eq!(out.status.code(), Some(1), "{out:?}");
         text(&out.stdout).to_owned() + text(&out.stderr)
     };
-    let missing =
-        "\nNot in these totals: 1 start. Another runner made it, or it gave no number of tokens.\n";
+    let missing = "\nNot in these totals: 1 start. Another runner made it, its agent gave no token count, \
+                   or a crash left it counted without an agent.\n";
     let shown = run("1");
     assert!(!shown.contains("is new to the hall"));
     assert!(shown.contains(missing), "{shown}");

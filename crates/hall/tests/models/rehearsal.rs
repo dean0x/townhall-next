@@ -723,6 +723,7 @@ fn the_summary_reads_the_lines_of_the_runner() {
     assert_eq!(counted(&killed), 1);
     let ended = format!("{killed}Starts: 12 of 48.\nclaude opus: 240 tokens, $0.5000.\n");
     assert_eq!(counted(&ended), 12);
-    let missing = "Not in these totals: 10 starts. Another runner made them.\n";
+    let missing = "Not in these totals: 10 starts. Another runner made them, \
+                   their agents gave no token count, or a crash left them counted without agents.\n";
     assert_eq!(counted(&(ended + missing)), 2);
 }

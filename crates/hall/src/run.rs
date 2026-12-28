@@ -214,14 +214,6 @@ struct Due {
     next: String,
 }
 
-/// What the check of Codex means for the start of one seat.
-enum Checked {
-    Passed,
-    /// The seat lost a try.
-    Failed,
-    AtCap,
-}
-
 /// Why a try failed.
 enum Cause {
     /// The program did not start, or it ended with an error.
@@ -1001,10 +993,9 @@ If too few other seats answered, hall silent ends the talk."
                 continue;
             }
             self.go_on()?;
-            let program = self.models[seat.model].tool.program;
-            // A Codex seat starts alone, directly after its check.
-            let alone = program == Program::Codex;
-            if alone && !self.start(std::mem::take(&mut group))? {
+            let codex = self.models[seat.model].tool.program == Program::Codex;
+            // Start the group before a Codex check can delay it.
+            if codex && !self.start(std::mem::take(&mut group))? {
                 return Ok(false);
             }
             let text = format!(
@@ -1014,18 +1005,17 @@ If too few other seats answered, hall silent ends the talk."
             let Some(lock) = self.lock(i, Some(text))? else {
                 continue;
             };
-            if alone {
-                match self.check_seat(i, &mut hang)? {
-                    Checked::Passed => (),
-                    Checked::Failed => continue,
-                    Checked::AtCap => return Ok(false),
+            if codex {
+                if !self.start_codex(i, lock, &mut hang)? {
+                    return Ok(false);
                 }
+                continue;
             }
             group.push((i, lock));
             // At the cap one seat still asks, because it can owe nothing.
             let left = self.cap.saturating_sub(self.used).max(1);
             let is_full = group.len() == self.free_places() || group.len() as u64 >= left;
-            if (alone || is_full) && !self.start(std::mem::take(&mut group))? {
+            if is_full && !self.start(std::mem::take(&mut group))? {
                 return Ok(false);
             }
         }
@@ -1062,27 +1052,27 @@ If too few other seats answered, hall silent ends the talk."
         Ok(lock)
     }
 
-    /// Check Codex before the start of one of its seats. `hang` is the reason of a Codex that hung
-    /// in this round. The answers of other seats wait during a hang, so one hang counts for each
-    /// Codex seat of the round.
-    fn check_seat(&mut self, i: usize, hang: &mut Option<String>) -> Step<Checked> {
+    /// Check Codex and start its seat alone. Return false if the cap stops it.
+    /// The answers of other seats wait during a hang, so one hang counts for each Codex seat
+    /// of the round.
+    fn start_codex(&mut self, i: usize, lock: File, hang: &mut Option<String>) -> Step<bool> {
         let checked = match hang.take() {
             Some(reason) => Err(Unchecked::Hang(reason)),
             None => self.check_codex(),
         };
         match checked {
-            Ok(true) => Ok(Checked::Passed),
-            Ok(false) => Ok(Checked::AtCap),
+            Ok(true) => self.start(vec![(i, lock)]),
+            Ok(false) => Ok(false),
             Err(Unchecked::End(end)) => Err(end),
             // Other seats can have agents that work, so only this seat loses a try.
             Err(Unchecked::Fault(reason)) => {
                 self.fail(i, &reason, Cause::Program);
-                Ok(Checked::Failed)
+                Ok(true)
             }
             Err(Unchecked::Hang(reason)) => {
                 self.fail(i, &reason, Cause::Program);
                 *hang = Some(reason);
-                Ok(Checked::Failed)
+                Ok(true)
             }
         }
     }
@@ -1583,10 +1573,12 @@ If too few other seats answered, hall silent ends the talk."
         match missing {
             Ok(0) => (),
             Ok(1) => text.push_str(
-                "\nNot in these totals: 1 start. Another runner made it, or it gave no number of tokens.",
+                "\nNot in these totals: 1 start. Another runner made it, its agent gave no token count, \
+                 or a crash left it counted without an agent.",
             ),
             Ok(n) => text.push_str(&format!(
-                "\nNot in these totals: {n} starts. Another runner made them, or they gave no number of tokens."
+                "\nNot in these totals: {n} starts. Another runner made them, their agents gave no token count, \
+                 or a crash left them counted without agents."
             )),
             Err(error) => text.push_str(&format!("\nStarts can be absent from these totals. {error}")),
         }
