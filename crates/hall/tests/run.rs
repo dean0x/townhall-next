@@ -955,7 +955,12 @@ fn items_without_a_tool_do_not_end_the_seat() {
 s3 codex default: Codex reported an error.
 s3 codex default: Codex reported: Third.
 s3 codex default: Saved as e";
-    assert!(shown.contains(notes), "{shown}");
+    // Answers that are saved together can show a line of another seat between these.
+    let own: Vec<_> = shown
+        .lines()
+        .filter(|line| line.starts_with("s3 "))
+        .collect();
+    assert!(own.join("\n").contains(notes), "{shown}");
     assert!(
         !shown.contains(thought) && !shown.contains("Fourth"),
         "{shown}"
