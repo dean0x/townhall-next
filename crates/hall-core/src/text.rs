@@ -253,7 +253,7 @@ pub fn rows(text: &str, whole: bool) -> String {
     marked
 }
 
-fn brief(text: &str) -> String {
+pub(crate) fn brief(text: &str) -> String {
     let mut lines = text.split('\n').filter(|line| !line.trim().is_empty());
     let line = lines.next().unwrap_or_default();
     let mut is_cut = lines.next().is_some();

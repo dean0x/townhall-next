@@ -1671,3 +1671,42 @@ fn no_view_of_another_viewer_changes_with_the_votes_of_a_seat() {
         );
     }
 }
+
+#[test]
+fn no_viewer_learns_before_the_release_that_a_vote_names_findings_as_the_same() {
+    let format = Format::builtin("review").unwrap();
+    let mut play = Play::open_in(format, 4, false, 1, &[]);
+    for n in 1..=3 {
+        play.cast(n, &format!("finding\nPage {n} has no source."));
+    }
+    act(&mut play, 4, false);
+    let mut other = play.clone();
+    let plain = "score A=9 B=4 C=9";
+    let mine = play.cast(1, plain);
+    assert_eq!(other.cast(1, &format!("{plain} --same A=C")), mine);
+    let viewers = [
+        Viewer::Seat(seat(2)),
+        Viewer::Seat(seat(4)),
+        Viewer::Person,
+        Viewer::Lead,
+    ];
+    for n in [2, 3] {
+        for (at, viewer) in viewers.into_iter().enumerate() {
+            let views = each_view(&play.talk, viewer, &[]);
+            let others = each_view(&other.talk, viewer, &[]);
+            assert_eq!(views.len(), others.len());
+            let changed = views.iter().zip(&others).find(|(one, two)| one != two);
+            assert_eq!(changed.map(|((kind, _), _)| kind), None, "viewer {at}");
+        }
+        play.cast(n, plain);
+        other.cast(n, plain);
+    }
+    // With the release, the word is there.
+    for (at, viewer) in viewers.into_iter().enumerate() {
+        let views = each_view(&other.talk, viewer, &[]);
+        assert!(
+            views.iter().any(|(_, text)| text.contains("same A=C")),
+            "viewer {at}"
+        );
+    }
+}

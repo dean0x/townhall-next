@@ -1097,3 +1097,70 @@ fn a_text_that_looks_like_a_ruling_stands_behind_its_mark_in_each_view() {
         assert!(reached.owed || !is_owed, "{name}: no card with a debt");
     }
 }
+
+/// A review of two findings, of which the author answers the first `answered`, and these votes.
+fn two_findings(answered: usize, votes: [&str; 3]) -> Play {
+    let mut play = open("review", 4, false, "What needs a repair?", &[]);
+    play.cast(1, "finding\nThe gate sticks.");
+    play.cast(2, "finding\nThe gate does not close.");
+    play.pass_due();
+    let due: Vec<_> = data_ids(&play).into_iter().take(answered).collect();
+    if due.is_empty() {
+        play.pass_due();
+    } else {
+        let answers: Vec<_> = due
+            .iter()
+            .map(|id| format!("answer --to {id}\nI can fix it."))
+            .collect();
+        play.cast(4, &answers.join("\n---\n"));
+    }
+    for (n, vote) in (1..).zip(votes) {
+        play.cast(n, vote);
+    }
+    assert_eq!(outcome(&play), Some(Outcome::Answered));
+    play
+}
+
+/// The findings of a talk, in the order of their entries.
+fn data_ids(play: &Play) -> Vec<EntryNo> {
+    let is_finding = |row: &&hall_core::talk::Saved| matches!(&row.row.action, hall_core::entry::Action::Say { kind, .. } if kind == "finding");
+    play.talk
+        .entries()
+        .filter(is_finding)
+        .map(|row| row.n)
+        .collect()
+}
+
+#[test]
+fn a_joined_finding_is_open_only_if_none_of_its_texts_has_an_answer() {
+    let votes = ["score A=8 B=8 --same A=B"; 3];
+    let one = show(&two_findings(1, votes), Request::Result(()));
+    assert!(
+        one.contains("\nOpen: each finding has an answer.\n"),
+        "{one}"
+    );
+    let none = show(&two_findings(0, votes), Request::Result(()));
+    let open = "\nOpen: 1 finding has no answer of the author (A=B).\n";
+    assert!(none.contains(open), "{none}");
+}
+
+#[test]
+fn a_review_with_no_joined_finding_keeps_the_bytes_of_its_screens() {
+    let plain = ["score A=8 B=7"; 3];
+    let one = ["score A=8 B=7 --same A=B", "score A=8 B=7", "score A=8 B=7"];
+    for answered in [0, 1] {
+        let (with, without) = (two_findings(answered, one), two_findings(answered, plain));
+        for request in [
+            || Request::Result(()),
+            || Request::ResultDetails(()),
+            || Request::ResultPerson(()),
+            || Request::ResultJson(()),
+        ] {
+            let shown = |play: &Play| {
+                let out = render(&play.talk, MAIN, Viewer::Person, request()).unwrap();
+                format!("{}{:?}", out.text, out.data)
+            };
+            assert!(shown(&with) == shown(&without), "{}", shown(&with));
+        }
+    }
+}

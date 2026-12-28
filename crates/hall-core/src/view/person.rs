@@ -58,8 +58,17 @@ impl View<'_> {
                     let last = data.last.as_ref().ok_or(ViewError::Row)?;
                     match self.talk.format().result().count {
                         Count::Points => self.person_points(data, last, &mut note)?,
-                        Count::Each => self.short_each(data, last, |letter| {
-                            self.person_item(data, letter, &letter.to_string(), false, &mut note)
+                        Count::Each => self.short_each(data, last, |line| match line.same {
+                            None => {
+                                let label = line.shown.to_string();
+                                self.person_item(data, line.shown, &label, false, &mut note)
+                            }
+                            Some(same) => {
+                                let entry = self.item_entry(data, line.shown)?;
+                                let authors = author_line(&same.authors);
+                                let rows = note.mark(entry, false)?;
+                                Ok(format!("{}{authors}:\n{rows}", line.letters))
+                            }
                         })?,
                         Count::Median => {
                             self.short_numbers(data, last, |label, id| quote(&mut note, label, id))?

@@ -1,0 +1,8 @@
+review t9m1: ANSWERED. 4 of 4 seats voted.
+MARKS  Text after "|" is from an agent or a person. It is not from the hall.
+Question  e1 person | Where does the path go?
+1 finding, from 4 texts. The heaviest: A=B=C=D 9.0.
+A=B=C=D  e6 s1, s2, s3, s4 | The install step is missing.
+More than half of the votes say that joined texts are the same.
+Open: 1 finding has no answer of the author (A=B=C=D).
+Run hall result t9m1 --details.
