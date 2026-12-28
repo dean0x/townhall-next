@@ -340,6 +340,12 @@ fn the_result_takes_the_place_of_its_command_or_the_command_stays() {
 }
 
 #[test]
+fn one_start_is_one_time() {
+    let shown = [0, 1, 2].map(screen::times);
+    assert_eq!(shown, ["0 times", "1 time", "2 times"]);
+}
+
+#[test]
 fn an_empty_work_folder_does_not_need_a_home() {
     let dir = tempfile::tempdir().unwrap();
     let home = Home::new(

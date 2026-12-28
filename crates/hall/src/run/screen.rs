@@ -181,8 +181,8 @@ impl Runner<'_> {
         let by = words.map_or_else(String::new, |words| format!(" {words}"));
         let plan = if resumed {
             format!(
-                "{agents} agents go on with this question. They started {} times{by}",
-                self.used
+                "{agents} agents go on with this question. They started {}{by}",
+                times(self.used)
             )
         } else {
             format!("{agents} agents answer this together. They start about {about} times{by}")
@@ -441,10 +441,10 @@ impl Runner<'_> {
         for total in &self.totals {
             all.join(total);
         }
-        let times = if self.used == 1 { "time" } else { "times" };
         let mut text = format!(
-            "The agents started {} {times}, at most {}. ",
-            self.used, self.cap
+            "The agents started {}, at most {}. ",
+            times(self.used),
+            self.cap
         );
         let tokens = all
             .tokens
@@ -469,6 +469,10 @@ impl Runner<'_> {
         }
         text
     }
+}
+
+pub(super) fn times(n: u64) -> String {
+    format!("{n} {}", if n == 1 { "time" } else { "times" })
 }
 
 fn add_line(text: &mut String, line: &str) {
