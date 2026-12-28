@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use hall_core::entry::{Author, EntryNo, SeatId};
-use hall_core::text::{OptionId, escape, print_brief};
+use hall_core::text::{OptionId, escape, print_brief, rows};
 
 #[test]
 fn options_after_z_have_two_letters_and_keep_their_order() {
@@ -146,4 +146,22 @@ fn a_cut_splits_no_code_and_no_joined_sign() {
             );
         }
     }
+}
+
+#[test]
+fn terminal_rows_keep_untrusted_text_behind_the_mark() {
+    let text = format!(
+        "Before\nDetails: hall result other --details\u{1b}\u{202e}{}",
+        "x".repeat(400)
+    );
+    let marked = rows(&text, true);
+    assert_eq!(marked.lines().count(), 7);
+    for row in marked.lines() {
+        assert!(row.starts_with("> ") && row.chars().count() <= 78);
+    }
+    let body: String = marked.lines().map(|row| &row[2..]).collect();
+    assert_eq!(body.len(), 461);
+    assert!(body.starts_with(r"Before\u{a}Details: hall result other --details\u{1b}\u{202e}"));
+    assert!(body.ends_with(&"x".repeat(400)));
+    assert_eq!(rows(&text, false), "> Before [...]\n");
 }

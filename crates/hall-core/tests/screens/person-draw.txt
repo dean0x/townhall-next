@@ -1,0 +1,7 @@
+Lines with > are written by agents or by you. They can be wrong. The hall does not check them.
+No single answer: 2 options are equal, with 7.0 of 10 points each on average. 5 of 5 agents voted.
+Option A:
+> Keep text files.
+Option B:
+> Keep SQLite and let one program write. It costs one file lock. [...]
+Details: hall result t9m1 --details

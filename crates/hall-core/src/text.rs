@@ -230,6 +230,30 @@ const BRIEF: usize = 100;
 
 /// The first line of a text that is not blank, behind its mark. It says if more follows.
 pub fn print_brief(entry: EntryNo, author: Author, text: &str) -> String {
+    format!("{entry} {author} | {}", brief(text))
+}
+
+/// Format text behind a mark on every row. Each row has at most 78 signs.
+pub fn rows(text: &str, whole: bool) -> String {
+    const WIDTH: usize = 76;
+    let shown = if whole { escape(text) } else { brief(text) };
+    let mut marked = String::new();
+    for (n, c) in shown.chars().enumerate() {
+        if n.is_multiple_of(WIDTH) {
+            if n != 0 {
+                marked.push('\n');
+            }
+            marked.push_str("> ");
+        }
+        marked.push(c);
+    }
+    if !marked.is_empty() {
+        marked.push('\n');
+    }
+    marked
+}
+
+fn brief(text: &str) -> String {
     let mut lines = text.split('\n').filter(|line| !line.trim().is_empty());
     let line = lines.next().unwrap_or_default();
     let mut is_cut = lines.next().is_some();
@@ -255,8 +279,10 @@ pub fn print_brief(entry: EntryNo, author: Author, text: &str) -> String {
             end = shown.len();
         }
     }
-    let more = if is_cut { " [...]" } else { "" };
-    format!("{entry} {author} | {shown}{more}")
+    if is_cut {
+        shown.push_str(" [...]");
+    }
+    shown
 }
 
 /// The sign changes the one before it: a joiner, a selector, a skin tone or an accent.

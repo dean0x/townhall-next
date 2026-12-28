@@ -1,0 +1,2 @@
+No answer. Only 2 of 5 agents voted, and 3 are necessary.
+Details: hall result t9m1 --details

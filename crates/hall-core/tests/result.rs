@@ -8,12 +8,22 @@ use answers::{Words, answer, read, seat_card};
 use hall_core::engine::{Control, Input, Open, Planned, Reply, Rule, Silent, Stop};
 use hall_core::entry::{Door, Draft, EntryNo, TalkId, TrackId};
 use hall_core::format::Format;
-use hall_core::talk::{MAIN, Outcome, Payload, Talk};
+use hall_core::talk::{Act, MAIN, Outcome, Payload, Talk};
 use hall_core::text::{Join, OptionId};
 use hall_core::view::{
     CliCard, Data, ReadEntry, Request, ResultData, ResultForm, Same, Viewer, render,
 };
 use support::{Play, replay, rid, seat};
+
+macro_rules! person_screen {
+    ($play:expr, $name:literal) => {
+        same(
+            $name,
+            &show(&$play, Request::ResultPerson(())),
+            include_str!(concat!("screens/person-", $name, ".txt")),
+        )
+    };
+}
 
 /// Compare a result with its saved screen. A difference names its first line.
 macro_rules! screen {
@@ -149,6 +159,224 @@ fn last_vote(play: &mut Play) {
         };
         play.cast(n, &format!("score {points}{named}\nI looked at the lock."));
     }
+}
+
+fn evidence() -> (Play, [EntryNo; 2]) {
+    let mut play = open("decision", 5, false, "Where do we keep the log?", &LOG);
+    let first = play.cast(1, "fact\nThe first test passed.");
+    let second = play.cast(2, "fact\nThe second test passed.");
+    play.cast(4, "fact\nThe second test passed.");
+    play.pass_due();
+    play.pass_due();
+    for n in 1..=5 {
+        play.cast(n, "score A=0 B=0 C=0");
+    }
+    for (n, text) in [
+        (4, "No estimate."),
+        (1, "It costs too much."),
+        (2, "The file is too big."),
+        (3, "Copies can differ."),
+    ] {
+        play.cast(n, &format!("objection --to B\n{text}"));
+    }
+    play.pass_due();
+    play.pass_due();
+    (play, [first, second])
+}
+
+#[test]
+fn a_person_sees_the_most_named_fact_and_the_oldest_on_a_tie() {
+    let (start, [first, second]) = evidence();
+    for (both, named, reason) in [
+        (false, 2, "The first test passed."),
+        (true, 3, "The second test passed."),
+    ] {
+        let mut play = start.clone();
+        for (n, points, fact) in [(1, 7, second), (2, 6, first), (3, 6, first), (5, 8, second)] {
+            let mut ids = vec![fact];
+            if both && n == 3 {
+                ids.push(second);
+            }
+            play.show(n, ids.clone());
+            let cited = ids
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            play.cast(n, &format!("score A=0 B={points} C=0 --because {cited}"));
+        }
+        play.cast(4, "pass");
+        let text = show(&play, Request::ResultPerson(()));
+        let authors = if both { " (agents: s2, s4)" } else { "" };
+        assert!(text.contains(&format!(
+            "Why, named by {named} of the 4 agents that voted for it:{authors}\n> {reason}\n"
+        )));
+    }
+}
+
+#[test]
+fn a_joined_reason_names_its_visible_writers_in_the_log() {
+    let (mut play, [_, fact]) = evidence();
+    play.show(1, vec![fact]);
+    play.cast(1, &format!("score A=9 B=1 C=0 --because {fact}"));
+    for n in 2..=5 {
+        play.cast(n, "score A=0 B=8 C=0");
+    }
+    for request in [Request::Result(()), Request::ResultDetails(())] {
+        let text = show(&play, request);
+        assert!(text.contains("(agents: s2, s4)"));
+        assert!(text.contains("The second test passed."));
+    }
+    assert_eq!(data(&play).against_authors.as_slice(), &[seat(2), seat(4)]);
+}
+
+#[test]
+fn the_person_result_never_quotes_a_sealed_fact() {
+    let mut play = decision(false);
+    last_vote(&mut play);
+    let talk = &play.talk;
+    let mut projected = Talk::new(talk.id().clone(), talk.format().clone());
+    let foreign = TrackId { panel: 1, grp: 0 };
+    let n = u64::try_from(talk.entries().count()).unwrap();
+    let hidden = EntryNo::new(n + 2).unwrap();
+    for saved in talk.entries() {
+        let mut row = saved.row.clone();
+        if row.place.step == 5
+            && let Payload::Say(Act::Score { because, .. }) = &mut row.data.value
+        {
+            because.push(hidden);
+        }
+        Planned {
+            n: saved.n,
+            draft: Draft {
+                row,
+                body: saved.body.clone(),
+            },
+        }
+        .apply(&mut projected)
+        .unwrap();
+    }
+    let first = || talk.entries().filter(|entry| entry.row.place.step == 1);
+    let start = first()
+        .find(|entry| matches!(entry.row.data.value, Payload::Start(_)))
+        .unwrap();
+    let fact = talk.entry(EntryNo::new(6).unwrap()).unwrap();
+    let close = first()
+        .find(|entry| matches!(entry.row.data.value, Payload::Close(_)))
+        .unwrap();
+    const SECRET: &str = "Quartz at the other gate.";
+    for (offset, entry) in [start, fact, close].into_iter().enumerate() {
+        let mut row = entry.row.clone();
+        row.place.track = foreign;
+        let n = EntryNo::new(n + u64::try_from(offset).unwrap() + 1).unwrap();
+        let body = (n == hidden).then(|| SECRET.to_owned());
+        Planned {
+            n,
+            draft: Draft { row, body },
+        }
+        .apply(&mut projected)
+        .unwrap();
+    }
+    for viewer in [Viewer::Person, Viewer::Lead, Viewer::Seat(seat(1))] {
+        let output = render(&projected, MAIN, viewer, Request::ResultPerson(())).unwrap();
+        assert_eq!(output.exit, 0);
+        assert!(!output.text.contains(SECRET));
+        assert!(
+            output
+                .text
+                .contains("Why, from one of the 3 agents that voted for it:")
+        );
+    }
+}
+
+#[test]
+fn a_person_sees_the_oldest_objection_of_the_lowest_scoring_agent() {
+    let (mut play, _) = evidence();
+    for (n, points) in [(1, 7), (2, 6), (3, 6), (5, 8)] {
+        play.cast(n, &format!("score A=0 B={points} C=0"));
+    }
+    play.cast(4, "pass");
+    let text = show(&play, Request::ResultPerson(()));
+    assert!(text.contains(
+        "An objection, from an agent that gives it 6 of 10 points:\n> The file is too big.\n"
+    ));
+    assert!(!text.contains("No estimate.") && !text.contains("Copies can differ."));
+}
+
+#[test]
+fn a_person_sees_if_the_writer_of_an_objection_did_not_vote() {
+    let mut play = decision(false);
+    play.cast(1, "pass");
+    for n in 2..=5 {
+        play.cast(n, "score A=0 B=7 C=0");
+    }
+    let text = show(&play, Request::ResultPerson(()));
+    assert!(text.contains("An objection, from an agent that did not vote:\n> The lock can stay in place after a crash.\n"));
+}
+
+#[test]
+fn a_person_sees_when_there_are_no_reasons_or_objections() {
+    let mut play = decision(false);
+    for n in 1..=5 {
+        play.cast(n, "score A=7 B=0 C=0");
+    }
+    person_screen!(play, "unopposed");
+}
+
+#[test]
+fn a_person_sees_the_whole_answer_and_its_reasons() {
+    let mut play = decision(false);
+    last_vote(&mut play);
+    person_screen!(play, "winner");
+}
+
+#[test]
+fn a_person_sees_a_draw_without_a_winner() {
+    let mut play = decision(false);
+    for n in 1..=5 {
+        play.cast(n, "score A=7 B=7 C=3");
+    }
+    person_screen!(play, "draw");
+}
+
+#[test]
+fn a_person_sees_how_many_votes_were_necessary() {
+    let mut play = decision(false);
+    for n in 1..=2 {
+        play.cast(n, "score A=7 B=7 C=3");
+    }
+    play.pass_due();
+    person_screen!(play, "few-votes");
+}
+
+#[test]
+fn a_person_sees_why_a_talk_stopped() {
+    let play = stop(
+        &decision(false),
+        Control::Terminal,
+        Some("The room is not free."),
+    );
+    person_screen!(play, "stop");
+}
+
+#[test]
+fn a_person_sees_each_finding_with_its_agents() {
+    person_screen!(joined_review(), "findings");
+}
+
+#[test]
+fn a_person_sees_the_middle_number_and_its_range() {
+    let mut play = forecast();
+    for (n, choice) in [
+        (1, "number 3\nNo new files."),
+        (2, "number 5"),
+        (3, "number 7"),
+        (4, "number 9"),
+        (5, "number 11\nThe new files are large."),
+    ] {
+        play.cast(n, choice);
+    }
+    person_screen!(play, "numbers");
 }
 
 #[test]

@@ -175,6 +175,16 @@ fn preference(ballot: Ballot<'_>) -> Option<OptionId> {
         .map(|(&option, _)| option)
 }
 
+pub(crate) fn most_named(ids: impl Iterator<Item = EntryNo>) -> Option<(EntryNo, usize)> {
+    let mut marks = BTreeMap::new();
+    for id in ids {
+        *marks.entry(id).or_insert(0usize) += 1;
+    }
+    marks
+        .into_iter()
+        .max_by_key(|&(id, count)| (count, std::cmp::Reverse(id)))
+}
+
 fn minority(winner: OptionId, ballots: &[Ballot<'_>]) -> Option<Against> {
     let mut groups: BTreeMap<OptionId, Vec<Ballot<'_>>> = BTreeMap::new();
     for &ballot in ballots {
@@ -187,16 +197,12 @@ fn minority(winner: OptionId, ballots: &[Ballot<'_>]) -> Option<Against> {
     let (option, group) = groups
         .into_iter()
         .max_by_key(|(option, group)| (group.len(), std::cmp::Reverse(*option)))?;
-    let mut marks = BTreeMap::new();
-    for ballot in &group {
-        for &fact in ballot.because {
-            *marks.entry(fact).or_insert(0usize) += 1;
-        }
-    }
-    let fact = marks
-        .into_iter()
-        .max_by_key(|&(id, count)| (count, std::cmp::Reverse(id)))
-        .map(|(id, _)| id);
+    let fact = most_named(
+        group
+            .iter()
+            .flat_map(|ballot| ballot.because.iter().copied()),
+    )
+    .map(|(id, _)| id);
     Some(Against {
         option,
         ballots: group.iter().map(|b| b.id).collect(),

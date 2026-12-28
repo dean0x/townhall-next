@@ -188,7 +188,10 @@ fn examine_counts(out: &Output, stage: Stage, kind: ViewKind, samples: &[Sample]
     let has_points = matches!(stage, Stage::Ruling | Stage::Ruled);
     assert_eq!(
         out.text.contains("Best: "),
-        matches!(kind, ViewKind::Result | ViewKind::ResultSame) && has_points,
+        matches!(
+            kind,
+            ViewKind::Result | ViewKind::ResultPerson | ViewKind::ResultSame
+        ) && has_points,
         "Points: {stage:?} {kind:?}"
     );
     for part in ["A=B: ", "Count with the join: ", "op with the join: "] {
@@ -398,6 +401,7 @@ fn check(talk: &Talk, stage: Stage, samples: &[Sample], refusal: Reply) {
                 ViewKind::DueJson => vec![(Request::DueJson(()), None)],
                 ViewKind::Watch => vec![(Request::Watch(Duration::ZERO), None)],
                 ViewKind::Result => vec![(Request::Result(()), None)],
+                ViewKind::ResultPerson => vec![(Request::ResultPerson(()), None)],
                 ViewKind::ResultDetails => vec![(Request::ResultDetails(()), None)],
                 ViewKind::ResultJson => vec![(Request::ResultJson(()), None)],
                 ViewKind::ResultSame => vec![(same(&joins, ResultForm::Short), None)],
@@ -446,6 +450,7 @@ fn check(talk: &Talk, stage: Stage, samples: &[Sample], refusal: Reply) {
                             stage.on_card(sample, viewer)
                         }
                         ViewKind::Result
+                        | ViewKind::ResultPerson
                         | ViewKind::ResultDetails
                         | ViewKind::ResultJson
                         | ViewKind::ResultSame
@@ -454,7 +459,7 @@ fn check(talk: &Talk, stage: Stage, samples: &[Sample], refusal: Reply) {
                             Seen::Body
                         }
                         // The short result shows the option at the top.
-                        ViewKind::Result | ViewKind::ResultSame
+                        ViewKind::Result | ViewKind::ResultPerson | ViewKind::ResultSame
                             if sample.batch == Options && matches!(stage, Stage::Ruling) =>
                         {
                             Seen::Body
@@ -688,6 +693,7 @@ fn views_without_the_second_seat(talk: &Talk) -> Vec<(ViewKind, String)> {
         look(ViewKind::Due, Request::Due(()));
         look(ViewKind::Watch, Request::Watch(Duration::ZERO));
         look(ViewKind::Result, Request::Result(()));
+        look(ViewKind::ResultPerson, Request::ResultPerson(()));
         look(ViewKind::ResultDetails, Request::ResultDetails(()));
         look(ViewKind::ResultSame, same(&join(), ResultForm::Details));
         look(ViewKind::Why, Request::Why(None));
@@ -829,6 +835,7 @@ fn each_view(talk: &Talk, viewer: Viewer, refusals: &[Reply]) -> Vec<(ViewKind, 
             ViewKind::DueJson => vec![Request::DueJson(())],
             ViewKind::Watch => vec![Request::Watch(Duration::ZERO)],
             ViewKind::Result => vec![Request::Result(())],
+            ViewKind::ResultPerson => vec![Request::ResultPerson(())],
             ViewKind::ResultDetails => vec![Request::ResultDetails(())],
             ViewKind::ResultJson => vec![Request::ResultJson(())],
             ViewKind::ResultSame => [ResultForm::Short, ResultForm::Details, ResultForm::Json]
