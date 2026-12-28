@@ -262,6 +262,18 @@ mod seal {
     use crate::text::{self, OptionId};
     use std::collections::BTreeMap;
 
+    /// The texts of a discussion that `visible` keeps from this viewer.
+    pub(super) fn hidden_texts(talk: &Talk, track: TrackId, viewer: Viewer) -> usize {
+        let is_hidden = |entry: &&Saved| {
+            let place = entry.row.place;
+            matches!(entry.row.data.value, Payload::Say(Act::Text { .. }))
+                && place.track == track
+                && step(talk, place.step).is_some_and(|def| def.kind == StepKind::Discuss)
+                && visible(talk, track, viewer, entry).is_none()
+        };
+        talk.entries().filter(is_hidden).count()
+    }
+
     // Only visible can make the value that carries bodies or vote data.
     #[derive(Clone, Copy)]
     pub(super) struct Visible<'a>(&'a Saved);
@@ -281,9 +293,17 @@ mod seal {
         let show = match (&entry.row.action, &entry.row.data.value) {
             (Action::Say { key, arrival, .. }, Payload::Say(act)) => {
                 let def = step(talk, place.step)?;
+                let roster = talk.roster()?;
+                let is_member = match viewer {
+                    Viewer::Seat(seat) => roster.group(seat) == roster.group(key.seat),
+                    Viewer::Person | Viewer::Lead => roster.groups == 1,
+                };
                 // A pass in a vote stays sealed too.
                 if def.kind == StepKind::Vote || act.is_ballot() {
                     released() || (own(key.seat) && talk.run(track) == Some(place.run))
+                } else if def.kind == StepKind::Discuss && !is_member && !released() {
+                    // A late text and a pass stay in the group too.
+                    false
                 } else if def.kind == StepKind::Collect || *arrival == Arrival::Late {
                     own(key.seat) || talk.close_for(place).is_some()
                 } else {
@@ -627,6 +647,15 @@ impl<'a> View<'a> {
             {
                 text.push_str(&self.history_line(entry)?);
             }
+            let hidden = seal::hidden_texts(self.talk, self.track, self.viewer);
+            if hidden > 0 {
+                let are = by_count(
+                    hidden,
+                    "text of the discussion is",
+                    "texts of the discussion are",
+                );
+                writeln!(text, "{hidden} {are} hidden until the last vote ends.")?;
+            }
         }
         let next = self
             .reopen_command()
@@ -870,9 +899,15 @@ impl View<'_> {
                 .ok_or(ViewError::Row)?;
             let panel = self.talk.start(lap).ok_or(ViewError::Row)?;
             if panel.eligible.contains(&seat) {
+                let roster = self.talk.roster().ok_or(ViewError::Row)?;
+                let group = roster.group(seat);
+                let members = panel
+                    .eligible
+                    .iter()
+                    .filter(|other| roster.group(**other) == group);
                 text = format!(
                     "You are seat {seat}, one of {} seats that discuss.",
-                    panel.eligible.len()
+                    members.count()
                 );
             }
         }

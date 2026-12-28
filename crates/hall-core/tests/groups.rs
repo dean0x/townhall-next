@@ -4,10 +4,13 @@
 
 pub mod support;
 
+use std::time::Duration;
+
 use hall_core::entry::{Entry, EntryNo};
 use hall_core::format::Format;
 use hall_core::talk::{Debt, MAIN, Outcome, Payload, Talk, apply};
-use support::{Play, replay, seat};
+use hall_core::view::{CliCard, Request, SeatCard, Viewer, render};
+use support::{KEY, Play, replay, seat};
 
 const DECISION: &str = include_str!("../formats/decision.toml");
 
@@ -58,6 +61,34 @@ fn an_open_row_with_a_wrong_number_of_groups_is_refused() {
         };
         let is_ok = apply(&mut talk, entry, saved.body.clone()).is_ok();
         assert_eq!(is_ok, expected, "{groups}");
+    }
+}
+
+/// The refusal of a wrong answer shows a right first line.
+#[test]
+fn a_refusal_names_a_fact_from_the_card_of_the_seat() {
+    let mut play = open("forecast", 14, 2);
+    for n in 1..=14 {
+        play.cast(n, &format!("fact\nMap {n} shows a gate."));
+    }
+    for n in due(&play) {
+        play.cast(n, "number 7\nIt is near.");
+    }
+    for n in due(&play) {
+        let reply = play.say(&play.code(n), "objection\nThe map is old.");
+        assert_eq!(reply.exit(), 2);
+        let out = render(
+            &play.talk,
+            MAIN,
+            Viewer::Seat(seat(n)),
+            Request::RelayReceipt(reply),
+        );
+        let text = out.unwrap().text;
+        let (_, id) = text.split_once("objection --to ").unwrap();
+        assert!(
+            card(&play, n).contains(&format!("\n{id} s")),
+            "s{n}: {text}"
+        );
     }
 }
 
@@ -150,7 +181,70 @@ fn an_objection_with_no_other_seat_in_its_group_stays_open() {
     replay(&play.talk);
 }
 
-/// What one seat of the second group does in another way.
+fn card(play: &Play, n: u16) -> String {
+    let request = Request::RelayCard(seat_card(n));
+    let card = render(&play.talk, MAIN, Viewer::Seat(seat(n)), request);
+    card.unwrap().text
+}
+
+#[test]
+fn a_card_shows_no_trace_of_a_discussion_in_another_group() {
+    let objects = |play: &mut Play, writers: &[u16]| {
+        for n in due(play) {
+            if writers.contains(&n) {
+                play.cast(n, "objection --to A\nThe slope is steep.");
+            } else {
+                play.cast(n, "pass");
+            }
+        }
+    };
+    let mut play = open("decision", 6, 2);
+    play.pass_due();
+    play.pass_due();
+    vote(&mut play);
+    for n in due(&play) {
+        assert!(
+            card(&play, n).contains(&format!("You are seat s{n}, one of 3 seats that discuss."))
+        );
+    }
+    let mut quiet = play.clone();
+    objects(&mut quiet, &[]);
+    objects(&mut play, &[2, 4]);
+    assert_eq!((at(&play), at(&quiet)), ((4, 2), (5, 1)));
+    // The seats of the first group have no part in this round, and their card says nothing else.
+    for n in [1, 3, 5] {
+        let card = card(&play, n);
+        for word in ["OBJECTION", "ANSWER", "OWE", "other group", "groups"] {
+            assert!(!card.contains(word), "{word} for s{n}");
+        }
+    }
+    let owners = due(&play);
+    let other = [2, 4, 6].into_iter().find(|n| !owners.contains(n)).unwrap();
+    assert!(card(&play, other).contains("OTHER OBJECTIONS\n"));
+    for n in owners {
+        let ids: Vec<_> = debts(&play)
+            .into_iter()
+            .filter(|debt| debt.seat == seat(n))
+            .collect();
+        let texts: Vec<_> = ids
+            .iter()
+            .map(|debt| format!("answer --to {}\nThe path has steps.", debt.objection))
+            .collect();
+        play.cast(n, &texts.join("\n---\n"));
+    }
+    assert_eq!(at(&play), (5, 1));
+    for n in 1..=6 {
+        let [one, two] = [&play, &quiet].map(|play| card(play, n));
+        assert_eq!(one == two, n % 2 == 1, "s{n}");
+        assert!(!two.contains("OBJECTION"));
+        assert_eq!(
+            one.matches("\nOBJECTION ").count(),
+            if n % 2 == 1 { 0 } else { 2 }
+        );
+    }
+}
+
+/// What one seat of a group does in another way.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Change {
     Ballot,
@@ -160,8 +254,9 @@ enum Change {
     Answer,
 }
 
-/// A talk after each answer. Each seat writes one fact, and one seat of each group objects.
-fn story(name: &str, (seats, groups): (u16, u16), change: Option<Change>) -> Vec<Play> {
+/// A talk after each answer. Each seat writes one fact, and one seat of each group objects. Only
+/// the first seat of `group`, a number from 0, makes the change.
+fn story(name: &str, (seats, groups): (u16, u16), group: u16, change: Option<Change>) -> Vec<Play> {
     let mut play = open(name, seats, groups);
     let mut facts = Vec::new();
     for n in 1..=seats {
@@ -172,22 +267,23 @@ fn story(name: &str, (seats, groups): (u16, u16), change: Option<Change>) -> Vec
     }
     let mut moments = vec![play.clone()];
     let first = [facts[0], facts[seats as usize - 1]];
-    let fact = |n: u16, own: Change| first[usize::from(n == 2 && change == Some(own))];
+    let fact = |is_actor: bool, own: Change| first[usize::from(is_actor && change == Some(own))];
     while play.talk.result(MAIN).is_none() {
         let step = play.talk.format().steps()[usize::from(at(&play).0) - 1]
             .name
             .clone();
-        let owing = due(&play);
-        // The seat with the change is s2, or the seat of its group that can act.
-        let second = owing.iter().copied().find(|n| (n - 1) % groups == 1);
+        let mut owing = due(&play);
+        // This group acts last, so its change moves no number of an entry of the others.
+        owing.sort_by_key(|n| ((n - 1) % groups == group, *n));
+        let actor = owing.iter().copied().find(|n| (n - 1) % groups == group);
         let mut objects: Vec<_> = (0..groups).collect();
         for n in owing {
-            let role = if second == Some(n) { 2 } else { 1 };
+            let is_actor = actor == Some(n);
             play.show(n, first.to_vec());
             let answer = match (step.as_str(), at(&play).1) {
                 ("first_vote" | "last_vote", _) => {
                     let because = if step == "first_vote" {
-                        fact(role, Change::Ballot)
+                        fact(is_actor, Change::Ballot)
                     } else {
                         first[0]
                     };
@@ -201,16 +297,16 @@ fn story(name: &str, (seats, groups): (u16, u16), change: Option<Change>) -> Vec
                 (_, 1) if objects.contains(&((n - 1) % groups)) => {
                     objects.retain(|group| *group != (n - 1) % groups);
                     if name == "forecast" {
-                        let target = fact(role, Change::Target);
+                        let target = fact(is_actor, Change::Target);
                         format!("objection --to {target}\nThe map is old.")
                     } else {
-                        let because = fact(role, Change::Objection);
+                        let because = fact(is_actor, Change::Objection);
                         format!("objection --to A --because {because}\nThe slope is steep.")
                     }
                 }
                 (_, 1) => "pass".into(),
                 _ => {
-                    let because = fact(role, Change::Answer);
+                    let because = fact(is_actor, Change::Answer);
                     let debts = debts(&play);
                     let debt = debts.iter().find(|debt| debt.seat == seat(n)).unwrap();
                     let to = debt.objection;
@@ -225,8 +321,42 @@ fn story(name: &str, (seats, groups): (u16, u16), change: Option<Change>) -> Vec
     moments
 }
 
+fn seat_card(n: u16) -> SeatCard<'static> {
+    SeatCard {
+        seat: seat(n),
+        key: &KEY,
+        wait: false,
+        elapsed: Duration::ZERO,
+    }
+}
+
+/// Each card of a seat, and the history that a call without a word gets.
+fn views(play: &Play, n: u16) -> Vec<String> {
+    let look = |viewer, request| {
+        let out = render(&play.talk, MAIN, viewer, request).unwrap();
+        let page = out.page.map(|page| (page.pages, page.act_code, page.shown));
+        let pages = page.as_ref().map_or(1, |page| page.0);
+        (pages, format!("{}\n{page:?}", out.text))
+    };
+    let cli = |page| {
+        let card = CliCard {
+            seat: seat_card(n),
+            word: "seat",
+            end: "end",
+            page,
+        };
+        look(Viewer::Seat(seat(n)), Request::ReadPage(card))
+    };
+    let (pages, first) = cli(1);
+    let mut views = vec![first];
+    views.extend((2..=pages).map(|page| cli(page).1));
+    views.push(look(Viewer::Seat(seat(n)), Request::RelayCard(seat_card(n))).1);
+    views.push(look(Viewer::Person, Request::Why(None)).1);
+    views
+}
+
 #[test]
-fn the_facts_of_a_group_do_not_depend_on_another_group() {
+fn the_cards_of_a_group_do_not_depend_on_another_group() {
     let changes = [
         ("decision", Change::Ballot),
         ("decision", Change::Objection),
@@ -237,21 +367,30 @@ fn the_facts_of_a_group_do_not_depend_on_another_group() {
     ];
     // Up to 12 seats each card has all facts, and only their order can change.
     for (seats, groups) in [(9, 3), (14, 2), (16, 3)] {
-        for (name, change) in changes {
-            let one = story(name, (seats, groups), None);
-            let two = story(name, (seats, groups), Some(change));
+        for (name, change, group) in changes
+            .iter()
+            .flat_map(|&(name, change)| [(name, change, 0), (name, change, 1)])
+        {
+            let one = story(name, (seats, groups), group, None);
+            let two = story(name, (seats, groups), group, Some(change));
             assert_eq!(one.len(), two.len());
             let mut own = 0;
+            let mut place = None;
             for (one, two) in one.iter().zip(&two) {
-                let plans = [one, two].map(|play| play.talk.current(MAIN).unwrap().1);
-                for group in 1..=groups {
-                    let [a, b] = plans.map(|plan| plan.deal(group).unwrap());
-                    assert!(a == b || group == 2, "{name} {seats} {change:?}: {group}");
-                    own += usize::from(a != b);
+                // The cards change most when a step begins.
+                let now = one.talk.current(MAIN).unwrap().0;
+                if one.talk.result(MAIN).is_some() || place.replace(now) == Some(now) {
+                    continue;
+                }
+                for n in 1..=seats {
+                    let is_equal = views(one, n) == views(two, n);
+                    let is_apart = (n - 1) % groups != group;
+                    assert!(is_equal || !is_apart, "{name} {change:?}: s{n} at {now:?}");
+                    own += usize::from(!is_equal);
                 }
             }
-            // A ballot stays sealed for its own group too.
-            assert_eq!(own > 0, change != Change::Ballot, "{name} {change:?}");
+            // The voter reads its own first vote again. The own group reads each changed text.
+            assert!(own > 0, "{name} {change:?}");
         }
     }
 }

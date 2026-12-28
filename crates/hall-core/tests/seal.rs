@@ -937,6 +937,18 @@ struct Secret {
     marks: Vec<String>,
     /// Other seats can see it now.
     is_open: bool,
+    /// The number of groups, for a text of a discussion. Until the release it is open only in the
+    /// group of the seat.
+    groups: u16,
+}
+
+impl Secret {
+    /// `viewer` is a number as in `found`.
+    fn is_open_to(&self, viewer: u16, seats: u16) -> bool {
+        let is_seat = (1..=seats).contains(&viewer);
+        let is_member = is_seat && viewer % self.groups == self.seat % self.groups;
+        viewer == self.seat || self.is_open && (self.groups == 1 || is_member)
+    }
 }
 
 /// The mark stands in the text, and not only as the start of a longer number.
@@ -957,7 +969,7 @@ fn found(play: &Play, secrets: &[Secret], refusals: &[Reply]) -> Vec<(u16, ViewK
         for (kind, text) in each_view(&play.talk, of, refusals) {
             let hidden = secrets
                 .iter()
-                .filter(|secret| !secret.is_open && secret.seat != viewer);
+                .filter(|secret| !secret.is_open_to(viewer, count));
             let marks = hidden.flat_map(|secret| &secret.marks);
             found.extend(
                 marks
@@ -1019,6 +1031,11 @@ fn hide(play: &mut Play, n: u16, secrets: &mut Vec<Secret>) {
         seat: n,
         marks,
         is_open: step == StepKind::Discuss,
+        groups: if step == StepKind::Discuss {
+            play.talk.roster().unwrap().groups
+        } else {
+            1
+        },
     });
     // The texts of a collect step open when the step closes. A vote opens at the end.
     let is_closed = |place| play.talk.current(MAIN).unwrap().0 != place;
@@ -1051,46 +1068,183 @@ fn due(play: &Play) -> Vec<u16> {
 
 #[test]
 fn each_format_keeps_each_text_and_each_vote_sealed_until_its_release() {
-    for (name, mut play) in open_each(4) {
-        let counted = play.talk.format().result().counted + 1;
-        let mut secrets = Vec::new();
-        let mut is_ordered = false;
-        for _ in 0..40 {
-            let step = play.talk.current(MAIN).unwrap().0.step;
-            let owing = due(&play);
-            // An order comes before the last ballot. The old ballots stay sealed too.
-            if !is_ordered && usize::from(step) == counted && owing.len() == 1 {
-                let reply = play.order(None);
-                assert_eq!(reply.exit(), 0);
-                assert_eq!(found(&play, &secrets, &[reply]), [], "{name}");
-                is_ordered = true;
-                continue;
-            }
-            hide(&mut play, owing[0], &mut secrets);
-            if play.talk.result(MAIN).is_some() {
-                break;
-            }
-            assert_eq!(found(&play, &secrets, &[]), [], "{name}");
-        }
-        assert!(is_ordered && play.talk.result(MAIN).is_some(), "{name}");
+    for (name, play) in open_each(4) {
+        play_sealed(name, play);
+    }
+}
 
-        // After the release each viewer finds each vote of another seat with the same search.
-        let ballots: Vec<_> = secrets.iter().filter(|secret| !secret.is_open).collect();
-        let marks: BTreeSet<_> = ballots.iter().flat_map(|secret| &secret.marks).collect();
-        assert_eq!(marks.len(), 2 * ballots.len(), "{name}");
-        let why: BTreeSet<_> = found(&play, &secrets, &[])
-            .into_iter()
-            .filter_map(|(viewer, kind, mark)| (kind == ViewKind::Why).then_some((viewer, mark)))
-            .collect();
-        for secret in ballots {
-            for viewer in (0..=5).filter(|&viewer| viewer != secret.seat) {
-                for mark in &secret.marks {
-                    let is_found = why.contains(&(viewer, mark.clone()));
-                    assert!(is_found, "{name}: {viewer} does not find {mark}");
-                }
+/// Play a talk to its result, and look at each view after each act.
+fn play_sealed(name: &str, mut play: Play) -> (Play, Vec<Secret>) {
+    let seats = play.talk.roster().unwrap().seats.len() as u16;
+    let counted = play.talk.format().result().counted + 1;
+    let mut secrets = Vec::new();
+    let mut is_ordered = false;
+    for _ in 0..80 {
+        let step = play.talk.current(MAIN).unwrap().0.step;
+        let owing = due(&play);
+        // An order comes before the last ballot. The old ballots stay sealed too.
+        if !is_ordered && usize::from(step) == counted && owing.len() == 1 {
+            let reply = play.order(None);
+            assert_eq!(reply.exit(), 0);
+            assert_eq!(found(&play, &secrets, &[reply]), [], "{name}");
+            is_ordered = true;
+            continue;
+        }
+        hide(&mut play, owing[0], &mut secrets);
+        if play.talk.result(MAIN).is_some() {
+            break;
+        }
+        assert_eq!(found(&play, &secrets, &[]), [], "{name}");
+    }
+    assert!(is_ordered && play.talk.result(MAIN).is_some(), "{name}");
+
+    // After the release each viewer finds each sealed act of another seat with the same search.
+    let ballots = secrets.iter().filter(|secret| !secret.is_open);
+    let marks: BTreeSet<_> = ballots.clone().flat_map(|secret| &secret.marks).collect();
+    assert_eq!(marks.len(), 2 * ballots.count(), "{name}");
+    let why: BTreeSet<_> = found(&play, &secrets, &[])
+        .into_iter()
+        .filter_map(|(viewer, kind, mark)| (kind == ViewKind::Why).then_some((viewer, mark)))
+        .collect();
+    for secret in &secrets {
+        for viewer in (0..=seats + 1).filter(|&viewer| !secret.is_open_to(viewer, seats)) {
+            for mark in &secret.marks {
+                let is_found = why.contains(&(viewer, mark.clone()));
+                assert!(is_found, "{name}: {viewer} does not find {mark}");
             }
         }
     }
+    (play, secrets)
+}
+
+/// A talk with groups. A decision waits for a ruling at its end.
+fn open_groups(name: &str, seats: u16, groups: u16) -> Play {
+    let format = Format::builtin(name).unwrap();
+    Play::open_groups(format, (seats, groups), name == "decision", 1, &[])
+}
+
+#[test]
+fn a_discussion_stays_in_its_group_until_the_release() {
+    for (name, seats, groups) in [
+        ("decision", 6, 2),
+        ("decision", 9, 3),
+        ("forecast", 6, 2),
+        ("cause", 6, 2),
+    ] {
+        let (mut play, secrets) = play_sealed(name, open_groups(name, seats, groups));
+        let texts = secrets.iter().filter(|secret| secret.groups == groups);
+        // Each seat objects, and each group answers. One answer of a seat can have two texts.
+        assert!(texts.count() >= usize::from(seats + groups), "{name}");
+
+        // Only a decision has a ruling, so only it can start again now. The old texts hide again.
+        let again = ["last_vote", "objections"]
+            .iter()
+            .filter(|_| name == "decision");
+        for from in again {
+            let reply = play.order(Some(from));
+            assert_eq!(reply.exit(), 0);
+            assert_eq!(found(&play, &secrets, &[reply]), [], "{name}: {from}");
+        }
+    }
+}
+
+#[test]
+fn a_late_text_of_a_discussion_stays_in_its_group() {
+    for (seats, groups) in [(6, 2), (9, 3)] {
+        let mut play = open_groups("forecast", seats, groups);
+        let fact = play.cast(1, "fact\nOne file took a day.");
+        play.pass_due();
+        for n in due(&play) {
+            play.cast(n, "number 7\nIt is a small file.");
+        }
+        let codes: Vec<_> = (1..=2).map(|n| (n, play.code(n))).collect();
+        for (n, _) in &codes {
+            play.show(*n, vec![fact]);
+        }
+        play.send_at(Input::Limit(MAIN), 600);
+        assert_eq!(play.talk.current(MAIN).unwrap().0.step, 4);
+        let mut secrets = Vec::new();
+        for (n, code) in codes {
+            let marker = format!("Quartz{n}End");
+            let reply = play.say(&code, &format!("objection --to {fact}\n{marker}"));
+            assert!(matches!(reply, Reply::Late(_)));
+            secrets.push(Secret {
+                seat: n,
+                marks: vec![marker],
+                is_open: true,
+                groups,
+            });
+        }
+        assert_eq!(found(&play, &secrets, &[]), []);
+        // The own group sees the late text.
+        let views = each_view(&play.talk, Viewer::Seat(seat(1 + groups)), &[]);
+        let sees = |mark| {
+            let mut texts = views.iter().map(|(_, text)| text);
+            texts.any(|text| holds(text, mark))
+        };
+        assert!(sees("Quartz1End") && !sees("Quartz2End"));
+        for n in due(&play) {
+            play.cast(n, "number 7\nIt is a small file.");
+        }
+        for viewer in [Viewer::Person, Viewer::Lead, Viewer::Seat(seat(3))] {
+            let why = render(&play.talk, MAIN, viewer, Request::Why(None)).unwrap();
+            assert!(why.text.contains("Quartz1End") && why.text.contains("Quartz2End"));
+        }
+    }
+}
+
+#[test]
+fn a_hidden_text_looks_like_a_hidden_vote_and_like_no_entry() {
+    let mut play = open_groups("decision", 6, 2);
+    let has_line = |play: &Play, viewer, line: &str| {
+        let why = render(&play.talk, MAIN, viewer, Request::Why(None)).unwrap();
+        why.text.contains(line)
+    };
+    play.cast(1, "fact\nThe map shows a gate.");
+    assert!(!has_line(&play, Viewer::Person, "hidden"));
+    play.pass_due();
+    play.cast(1, "option\nGo north.");
+    play.cast(2, "option\nGo south.");
+    play.pass_due();
+    let mut vote = None;
+    for n in due(&play) {
+        vote = Some(play.cast(n, "score A=8 B=2\nNorth is level."));
+    }
+    let text = play.cast(2, "objection --to A\nThe slope is steep.");
+    let pass = play.cast(4, "pass");
+    let look = |viewer, request| {
+        let out = render(&play.talk, MAIN, viewer, request).unwrap();
+        (out.exit, out.text, out.page.is_some())
+    };
+    let ids = [text, pass, vote.unwrap(), EntryNo::new(999).unwrap()];
+    for id in ids {
+        for viewer in [Viewer::Seat(seat(1)), Viewer::Person, Viewer::Lead] {
+            let why = "No entry to show.\nRun hall result t9m1.\n";
+            let found = look(viewer, Request::Why(Some(id)));
+            assert_eq!(found, (0, why.into(), false), "{id}");
+        }
+        let read = format!("No entry to show. Run hall next {WORD}.\n");
+        let request = Request::ReadEntry(ReadEntry { id, word: WORD });
+        let found = look(Viewer::Seat(seat(1)), request);
+        assert_eq!(found, (2, read, false), "{id}");
+    }
+
+    // The history counts the texts that it hides, and no pass.
+    let line = "1 text of the discussion is hidden until the last vote ends.\n";
+    for (viewer, expected) in [
+        (Viewer::Person, true),
+        (Viewer::Lead, true),
+        (Viewer::Seat(seat(1)), true),
+        (Viewer::Seat(seat(6)), false),
+    ] {
+        assert_eq!(has_line(&play, viewer, line), expected);
+    }
+    play.cast(1, "objection --to A\nThe road is long.");
+    let lines = "2 texts of the discussion are hidden until the last vote ends.\n";
+    assert!(has_line(&play, Viewer::Person, lines));
+    assert!(has_line(&play, Viewer::Seat(seat(1)), line));
+    stop(&mut play);
+    assert!(!has_line(&play, Viewer::Person, "hidden"));
 }
 
 /// The answer of a seat, or its answer in the other talk. There s1 votes the same. The others give other points,
