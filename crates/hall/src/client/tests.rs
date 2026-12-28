@@ -118,7 +118,7 @@ async fn read_call(peer: UnixStream) -> (BufReader<UnixStream>, Vec<u8>) {
         wire::write(
             lines.get_mut(),
             &Greeting {
-                protocol: 2,
+                protocol: 3,
                 version: "test".into(),
             },
         )
@@ -126,7 +126,7 @@ async fn read_call(peer: UnixStream) -> (BufReader<UnixStream>, Vec<u8>) {
     );
     let mut hello = Vec::new();
     assert!(checked(lines.read_until(b'\n', &mut hello).await) > 0);
-    assert_eq!(checked(serde_json::from_slice::<Hello>(&hello)).protocol, 2);
+    assert_eq!(checked(serde_json::from_slice::<Hello>(&hello)).protocol, 3);
     let mut command = Vec::new();
     assert!(checked(lines.read_until(b'\n', &mut command).await) > 0);
     (lines, command)
@@ -200,6 +200,7 @@ fn an_open_keeps_its_id_until_an_answer_confirms_the_save() {
                             options: Vec::new(),
                             seats: 3,
                             width: 1,
+                            groups: Some(2),
                             ruling: false,
                             stay: false,
                             again: false,
@@ -261,7 +262,7 @@ fn an_older_process_gets_no_request() {
         });
         let work = async {
             let (mut peer, _) = checked(listener.accept().await);
-            let greeting = serde_json::json!({"protocol":1,"version":"0.1.0"});
+            let greeting = serde_json::json!({"protocol":2,"version":"0.1.0"});
             checked(wire::write(&mut peer, &greeting).await);
             let mut sent = Vec::new();
             checked(peer.read_to_end(&mut sent).await);
@@ -381,7 +382,7 @@ fn a_stop_with_lost_contact_reports_that_the_hall_is_not_open() {
                     wire::write(
                         lines.get_mut(),
                         &Greeting {
-                            protocol: 2,
+                            protocol: 3,
                             version: "test".into(),
                         },
                     )
@@ -428,9 +429,9 @@ fn refused_contacts_double_up_to_one_second_and_stop_at_ten() {
 }
 
 #[test]
-fn again_names_another_pending_file() {
+fn again_and_groups_name_another_pending_file() {
     let (dir, home) = home();
-    let args = |again| {
+    let args = |again, groups| {
         checked(wire::encode(&Command::Open {
             id: String::new(),
             format: "decision".into(),
@@ -438,16 +439,22 @@ fn again_names_another_pending_file() {
             options: Vec::new(),
             seats: 3,
             width: 1,
+            groups,
             ruling: false,
             stay: false,
             again,
             families: Vec::new(),
         }))
     };
-    let first = checked(pending::Open::hold(&home, &args(false)));
-    let again = checked(pending::Open::hold(&home, &args(true)));
+    let first = checked(pending::Open::hold(&home, &args(false, None)));
+    let again = checked(pending::Open::hold(&home, &args(true, None)));
+    let groups = checked(pending::Open::hold(&home, &args(false, Some(2))));
     assert_ne!(first.id, again.id);
-    assert_eq!(checked(fs::read_dir(dir.path())).count(), 2);
+    assert_ne!(first.id, groups.id);
+    assert_eq!(checked(fs::read_dir(dir.path())).count(), 3);
+    // An earlier hall can have made the file, and it knew no groups.
+    let bytes = checked(String::from_utf8(args(false, None)));
+    assert!(!bytes.contains("groups"));
 }
 
 #[test]
@@ -463,6 +470,7 @@ fn an_open_keeps_its_request_file_when_the_words_file_is_missing() {
             options: Vec::new(),
             seats: 3,
             width: 1,
+            groups: None,
             ruling: false,
             stay: false,
             again: false,

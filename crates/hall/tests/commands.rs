@@ -487,7 +487,7 @@ async fn watch_exits_quietly_if_its_output_pipe_closes() {
             .unwrap_or_else(|error| panic!("{error}"));
         let mut peer = BufReader::new(socket);
         peer.get_mut()
-            .write_all(b"{\"protocol\":2,\"version\":\"test\"}\n")
+            .write_all(b"{\"protocol\":3,\"version\":\"test\"}\n")
             .await
             .unwrap_or_else(|error| panic!("{error}"));
         let mut line = String::new();

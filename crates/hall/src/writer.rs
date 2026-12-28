@@ -46,6 +46,7 @@ pub struct NewTalk {
     pub options: Vec<String>,
     pub seats: u16,
     pub width: u16,
+    pub groups: u16,
     pub ruling: bool,
     pub stay: bool,
     pub again: bool,
@@ -122,6 +123,7 @@ pub struct Opened {
     pub extent: Extent,
     /// The role with one seat, and this seat.
     pub single: Option<(String, SeatId)>,
+    pub groups: u16,
     pub words_saved: bool,
 }
 
@@ -1081,7 +1083,7 @@ impl Session {
                 options: &options,
                 seats: open.seats,
                 width: open.width,
-                groups: 1,
+                groups: open.groups,
                 ruling: open.ruling,
                 stay: open.stay,
                 again: open.again,
@@ -1340,6 +1342,7 @@ fn deliver(home: &Path, owner: u32, active: Active, reply: Candidate) -> Respons
                 .iter()
                 .map(|&s| (s, word(&id, Some(s), &saved.key), names.next().flatten()))
                 .collect();
+            let groups = roster.groups;
             let lead = word(&id, None, &saved.key);
             let extent = saved.talk.extent().ok_or(Error::Damaged)?;
             let single = saved.talk.single();
@@ -1352,6 +1355,7 @@ fn deliver(home: &Path, owner: u32, active: Active, reply: Candidate) -> Respons
                 seats,
                 extent,
                 single,
+                groups,
                 words_saved,
             }))
         }

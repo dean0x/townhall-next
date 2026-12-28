@@ -54,6 +54,7 @@ fn opening(request: &str, question: &str) -> Request {
         question: question.into(),
         options: vec!["One road".into(), "Another road".into()],
         seats: 3,
+        groups: 1,
         width: 3,
         ruling: false,
         stay: false,

@@ -101,7 +101,7 @@ struct Talk<'a> {
     home: &'a Home,
     talk: &'a str,
     lead: &'a str,
-    words: [&'a str; 3],
+    words: Vec<&'a str>,
 }
 
 impl<'a> Talk<'a> {
@@ -110,7 +110,12 @@ impl<'a> Talk<'a> {
             home,
             talk: string(&opened["talk"]),
             lead: string(&opened["lead"]),
-            words: [0, 1, 2].map(|index| string(&opened["seats"][index]["word"])),
+            words: opened["seats"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|seat| string(&seat["word"]))
+                .collect(),
         }
     }
 
@@ -260,7 +265,7 @@ impl<'a> Talk<'a> {
     fn log_lacks(&self, marks: &[&str]) {
         let log =
             fs::read(self.home.path.join("serve.log")).unwrap_or_else(|error| panic!("{error}"));
-        for marker in marks.iter().copied().chain(self.words).chain([self.lead]) {
+        for marker in marks.iter().chain(&self.words).chain([&self.lead]) {
             lacks(&log, marker, "serve.log");
         }
     }
@@ -624,4 +629,147 @@ fn a_stop_releases_votes_but_not_words() {
         assert!(!answer.contains(play.lead));
     }
     play.log_lacks(&[reason, "A=1 B=9 C=3"]);
+}
+
+/// The texts of a discussion, each with the index of its writer.
+#[derive(Default)]
+struct Discussion(Vec<(usize, String, &'static str)>);
+
+impl Discussion {
+    /// The seats of a group have indexes that are all even or all odd.
+    fn check(&self, play: &Talk<'_>) {
+        let marks: Vec<_> = self.0.iter().map(|(.., mark)| *mark).collect();
+        let words = ["due", play.talk, "--words", "--lead", play.lead];
+        // Only the lead gets the words of the seats.
+        for flag in [None, Some("--json")] {
+            let shown = super::output(play.home.command(&words).args(flag));
+            assert_eq!(shown.status.code(), Some(0));
+            marks
+                .iter()
+                .for_each(|mark| lacks(&raw(&shown), mark, "due"));
+        }
+        for (_, entry, _) in &self.0 {
+            for (args, exit) in play.open_views(entry) {
+                both(play.home, &args, exit, &marks);
+            }
+        }
+        for (reader, word) in play.words.iter().enumerate() {
+            let is_other = |writer: usize| writer % 2 != reader % 2;
+            let texts = self.0.iter().filter(|(writer, ..)| is_other(*writer));
+            let hidden: Vec<_> = texts.map(|(.., mark)| *mark).collect();
+            for args in [&["join", word][..], &["next", word], &["read", word, "1"]] {
+                both(play.home, args, 0, &hidden);
+            }
+            for (writer, entry, mark) in &self.0 {
+                let exit = if is_other(*writer) { 2 } else { 0 };
+                for text in both(play.home, &["read", word, entry], exit, &hidden) {
+                    assert_eq!(text.contains(mark), !is_other(*writer));
+                }
+            }
+        }
+        play.log_lacks(&marks);
+    }
+}
+
+fn due(play: &Talk<'_>) -> Vec<usize> {
+    let due = json(&play.home.run(&["due", play.talk, "--json"]), 0);
+    let seats = due["data"]["seats"].as_array().into_iter().flatten();
+    seats
+        .filter_map(Value::as_u64)
+        .map(|n| n as usize - 1)
+        .collect()
+}
+
+/// The first group gives A the most points, and the second one gives them to B.
+fn vote_by_group(play: &Talk<'_>) {
+    for seat in 0..6 {
+        let points = if seat % 2 == 0 {
+            ["A=8", "B=2", "C=1"]
+        } else {
+            ["A=1", "B=9", "C=3"]
+        };
+        play.act(seat, &[&["score"], &points[..]].concat(), "");
+    }
+}
+
+#[test]
+fn no_command_shows_a_discussion_outside_its_group_until_the_release() {
+    let home = Home::new();
+    let _stop = home.stop_on_drop();
+    let args = [
+        "open",
+        "decision",
+        "Where should we keep the cache?",
+        "--seats",
+        "6",
+        "--groups",
+        "2",
+        "--option",
+        "Use one server.",
+        "--option",
+        "Use a local copy.",
+        "--option",
+        "Keep two copies.",
+        "--ruling",
+        "--json",
+    ];
+    let opened = json(&home.run(&args), 0)["data"].clone();
+    let play = Talk::new(&home, &opened);
+    let all = [0, 1, 2, 3, 4, 5];
+    play.pass(&all);
+    play.pass(&all);
+    vote_by_group(&play);
+
+    let mut texts = Discussion::default();
+    for (writer, mark) in [(0, "Quartz objection one"), (1, "Quartz objection two")] {
+        let entry = play.act(writer, &["objection", "--to", "A"], mark);
+        texts.0.push((writer, entry, mark));
+        texts.check(&play);
+    }
+    play.pass(&[2, 3, 4, 5]);
+    let owners = due(&play);
+    assert_eq!(owners.len(), 2);
+    for (owner, mark) in owners
+        .into_iter()
+        .zip(["Quartz answer one", "Quartz answer two"])
+    {
+        let entry = texts.0[owner % 2].1.clone();
+        let entry = play.act(owner, &["answer", "--to", &entry], mark);
+        texts.0.push((owner, entry, mark));
+    }
+    // The last vote is due, and its cards show the discussion.
+    texts.check(&play);
+    vote_by_group(&play);
+
+    let marks: Vec<_> = texts.0.iter().map(|(.., mark)| *mark).collect();
+    let line = "Top of each group: A, B. The groups differ.";
+    let groups = |could_read: bool| {
+        let group = |n: u16, top: &str| serde_json::json!({"group": n, "ballots": 3, "top": [top], "discussed": true});
+        serde_json::json!({
+            "each": [group(1, "A"), group(2, "B")],
+            "differ": true,
+            "could_read_each_other": could_read,
+        })
+    };
+    released(&play, "why", &marks);
+    released(&play, "result", &[line]);
+    let result = json(&home.run(&["result", play.talk, "--json"]), 0);
+    assert_eq!(result["data"]["groups"], groups(false));
+
+    // A vote that starts again hides the texts again, but the groups had time to read them.
+    let order = [
+        "order",
+        "Look at the cost.",
+        "--talk",
+        play.talk,
+        "--lead",
+        play.lead,
+    ];
+    both(&home, &order, 0, &marks);
+    texts.check(&play);
+    vote_by_group(&play);
+    let sentence = format!("{line} The groups could read each other before this vote.");
+    released(&play, "result", &[&sentence]);
+    let result = json(&home.run(&["result", play.talk, "--json"]), 0);
+    assert_eq!(result["data"]["groups"], groups(true));
 }

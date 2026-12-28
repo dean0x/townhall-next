@@ -514,6 +514,31 @@ fn a_review_runs_from_its_findings_to_the_short_result() {
     assert!(shown.ends_with(&result), "{shown}");
 }
 
+/// An objection of one group and a refused answer of the other one. The runner shows neither.
+#[test]
+fn the_runner_shows_no_text_of_a_group() {
+    let play = Play::open(6, &["--groups", "2"]);
+    // The fourth start of a seat is for its objection.
+    play.mode(
+        "s1.4",
+        "text\nobjection --to A\\nMarker of the first group.",
+    );
+    play.mode("s2.4", "text\nMarker with no right word.");
+    let (code, shown) = play.start(&["--claude", "opus=6"]).end();
+    assert_eq!(code, Some(0), "{shown}");
+    assert!(shown.contains("s2 claude opus: Try 1 of 3 failed. The hall refused the answer."));
+    assert!(!shown.contains("Marker"), "{shown}");
+    let result = play.result();
+    assert!(shown.ends_with(&result), "{shown}");
+    // The stand-in gives each option a 7.
+    let line = " Top of each group: A and B, A and B.\n";
+    assert!(result.contains(line), "{result}");
+    assert!(
+        result.contains("\nOpen: 1 objection has no answer.\n"),
+        "{result}"
+    );
+}
+
 /// The author is an agent with its own window, so the runner has no model for the last seat.
 #[test]
 fn a_review_waits_for_an_author_that_the_runner_does_not_carry() {

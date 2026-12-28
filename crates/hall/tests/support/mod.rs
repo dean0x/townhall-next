@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use rustix::process::{Pid, Signal, getsid, kill_process};
 
 /// The number that the program and its clients must have in common.
-pub const PROTOCOL: u32 = 2;
+pub const PROTOCOL: u32 = 3;
 pub const WAIT: Duration = Duration::from_secs(15);
 const STEP: Duration = Duration::from_millis(10);
 const OUTPUT_CAP: u64 = 32 * 1024 * 1024;

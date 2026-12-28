@@ -225,6 +225,7 @@ impl Dispatch {
                 options,
                 seats,
                 width,
+                groups,
                 ruling,
                 stay,
                 again,
@@ -239,6 +240,7 @@ impl Dispatch {
                             options,
                             seats,
                             width,
+                            groups: groups.unwrap_or(1),
                             ruling,
                             stay,
                             again,
@@ -707,6 +709,12 @@ fn opened(open: writer::Opened) -> Response {
     }
     if let Some((role, seat)) = open.single {
         text.push_str(&format!("{seat} is the {role}.\n"));
+    }
+    if open.groups > 1 {
+        text.push_str(&format!(
+            "The seats are in {} blind groups. The hall shows you their discussion only after the last vote ends.\n",
+            open.groups
+        ));
     }
     text.push_str(&extent(open.extent));
     text.push_str(&format!("Run hall watch {talk}.\n"));

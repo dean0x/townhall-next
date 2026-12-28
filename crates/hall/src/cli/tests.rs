@@ -122,6 +122,28 @@ fn default_open_width_is_five_and_seats_are_a_format_value() {
 }
 
 #[test]
+fn the_number_of_groups_goes_out_as_it_stands() {
+    let groups = |more: &[&str]| {
+        let args = [&["open", "decision", "Where?", "--seats", "9"], more].concat();
+        let args: Vec<_> = args.into_iter().map(OsString::from).collect();
+        match parse(&args, &mut io::empty(), false).0 {
+            Ok(Action::Send(Command::Open { groups, .. })) => Ok(groups),
+            Err(error) => Err(error.text),
+            Ok(_) => panic!("This opens no talk."),
+        }
+    };
+    assert_eq!(groups(&[]), Ok(None));
+    // The process decides if the number is right.
+    for n in [0, 1, 3, 400] {
+        assert_eq!(groups(&["--groups", &n.to_string()]), Ok(Some(n)));
+    }
+    for wrong in ["two", "-1", "70000"] {
+        let error = groups(&["--groups", wrong]);
+        assert!(error.is_err_and(|text| text.starts_with("Give a number for --groups.\n")));
+    }
+}
+
+#[test]
 fn a_ruling_takes_one_or_two_capital_letters_or_none() {
     let choice = |value: &str| {
         let args = ["rule", "tabcd-o0", value].map(OsString::from);

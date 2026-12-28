@@ -258,6 +258,7 @@ fn a_forecast_runs_from_open_to_the_result() {
             "\nRun hall why ",
     ]);
     assert_eq!(data["facts_not_shown"], 0);
+    assert!(data.get("groups").is_none());
     for (end, text) in [
         ("lowest_text", " s1 | Half the size is a fact."),
         ("highest_text", " s3 | It dries now."),
@@ -529,6 +530,18 @@ fn open_refuses_wrong_numbers_with_one_reason_and_saves_nothing() {
             "3",
             vec!["--width", "51"],
             "The width is a number from 1 to 50. Run hall open again with such a number after --width.",
+        ),
+        (
+            "review",
+            "9",
+            vec!["--groups", "3"],
+            "This format takes no groups. Run hall open again without --groups.",
+        ),
+        (
+            "forecast",
+            "8",
+            vec!["--groups", "3"],
+            "A talk has 1 to 3 groups, with at least 3 seats in each. Run hall open again with other numbers after --seats and --groups.",
         ),
     ] {
         let args = [&["open", format, "Which way?", "--seats", seats], &more[..]].concat();

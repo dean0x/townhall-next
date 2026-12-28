@@ -104,11 +104,12 @@ const SPECS: &[Spec] = &[
     Spec::new(
         Name::Open,
         "open",
-        "<format> <question> --seats <n> [--option <text>] [--width <n>] [--ruling] [--stay] [--family <name=n>] [--again]",
+        "<format> <question> --seats <n> [--option <text>] [--width <n>] [--groups <n>] [--ruling] [--stay] [--family <name=n>] [--again]",
         &[
             ("--seats", Value),
             ("--option", Repeat),
             ("--width", Value),
+            ("--groups", Value),
             ("--ruling", Switch),
             ("--stay", Switch),
             ("--family", Repeat),
@@ -200,6 +201,10 @@ fn help() -> String {
     lines.push("A pass takes no reason.".into());
     lines.push(
         "hall result shows the result for one minute. Add --details for all points and full texts. hall why shows each entry."
+            .into(),
+    );
+    lines.push(
+        "Add --groups 2 or --groups 3 to hall open for blind groups. The result then shows the count of each group."
             .into(),
     );
     lines.push(
@@ -557,6 +562,7 @@ fn build(
             options: args.values("--option").map(str::to_owned).collect(),
             seats: args.number("--seats")?.ok_or("Give --seats.")?,
             width: args.number("--width")?.unwrap_or(5),
+            groups: args.number("--groups")?,
             ruling: args.has("--ruling"),
             stay: args.has("--stay"),
             again: args.has("--again"),

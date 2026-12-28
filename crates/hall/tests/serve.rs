@@ -85,17 +85,22 @@ fn rejects_a_wrong_protocol_without_stopping_the_process() {
     let home = Home::new();
     let _process = home.serve();
     let talk = open(&mut Peer::new(&home), false, "open-one")["talk"].clone();
-    let mut old = Peer::raw(&home);
-    assert_eq!(old.receive()["protocol"], PROTOCOL);
-    old.send(json!({"protocol":1}));
-    // The request of the earlier program, with no name of a format.
-    old.send(json!({"door":"agent","call":{"op":"open","id":"open-two","question":"What shall we eat?","seats":3,"width":1}}));
-    let answer = old.receive();
-    assert_eq!(answer["exit"], 5);
-    assert_eq!(
-        answer["text"],
-        "The hall uses a different protocol. Run hall serve --stop. Then run the same command again."
-    );
+    // The requests of earlier programs. The second one is right today too, but not its protocol.
+    let calls = [
+        json!({"op":"open","id":"open-two","question":"What shall we eat?","seats":3,"width":1}),
+        json!({"op":"open","id":"open-two","format":"decision","question":"What shall we eat?","seats":3,"width":1}),
+    ];
+    for (protocol, call) in (1..).zip(calls) {
+        let mut old = Peer::raw(&home);
+        assert_eq!(old.receive()["protocol"], PROTOCOL);
+        old.send(json!({"protocol":protocol}));
+        let answer = old.call("agent", call);
+        assert_eq!(answer["exit"], 5);
+        assert_eq!(
+            answer["text"],
+            "The hall uses a different protocol. Run hall serve --stop. Then run the same command again."
+        );
+    }
     let mut peer = Peer::new(&home);
     let open_talks = peer.ok(json!({"op":"watch"}))["text"].clone();
     assert_eq!(
@@ -106,6 +111,36 @@ fn rejects_a_wrong_protocol_without_stopping_the_process() {
     assert_eq!(
         checked["text"],
         "Checked 1 talks. No damage found. Run hall watch."
+    );
+}
+
+#[test]
+fn a_repeated_open_gives_the_same_talk_with_its_groups() {
+    let home = Home::new();
+    let _process = home.serve();
+    let mut peer = Peer::new(&home);
+    let call = |id: &str, groups: u16| json!({"op":"open","id":id,"format":"decision","question":"Where shall we meet?","seats":6,"width":1,"groups":groups});
+    let first = peer.ok(call("open-one", 2));
+    let line = "The seats are in 2 blind groups. The hall shows you their discussion only after the last vote ends.\n";
+    assert_eq!(first["text"].as_str().unwrap().matches(line).count(), 1);
+    // A client that lost the answer sends the same request on another connection.
+    let again = Peer::new(&home).ok(call("open-one", 2));
+    assert!(first == again, "The repeat has another answer.");
+    // Wrong numbers save nothing, and the process is the one that says so.
+    for (n, groups) in (0..).zip([0, 4]) {
+        let mut call = call(&format!("open-wrong-{n}"), groups);
+        call["again"] = json!(true);
+        let answer = peer.call("agent", call);
+        assert_eq!(answer["exit"], 2);
+        assert_eq!(
+            answer["text"],
+            "A talk has 1 to 3 groups, with at least 3 seats in each. Run hall open again with other numbers after --seats and --groups.\n"
+        );
+    }
+    let open_talks = peer.ok(json!({"op":"watch"}))["text"].clone();
+    assert_eq!(
+        open_talks.as_str().map(|text| text.lines().count()),
+        Some(2)
     );
 }
 

@@ -9,7 +9,7 @@ use serde_json::Value;
 use thiserror::Error;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 
-pub const PROTOCOL: u32 = 2;
+pub const PROTOCOL: u32 = 3;
 pub const LINE_CAP: usize = 1024 * 1024;
 pub const INCOMPATIBLE: &str =
     "The hall uses a different protocol. Run hall serve --stop. Then run the same command again.";
@@ -79,6 +79,9 @@ pub enum Command {
         options: Vec<String>,
         seats: u16,
         width: u16,
+        /// The number of blind groups. Without it the talk has one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        groups: Option<u16>,
         #[serde(default)]
         ruling: bool,
         #[serde(default)]
