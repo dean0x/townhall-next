@@ -842,8 +842,9 @@ impl Tx<'_> {
         }) {
             return Ok(Refusal::Form.into());
         }
-        if self.talk.is_full(1) {
-            return Ok(Refusal::TalkFull.into());
+        let log = self.talk.seats.get(&seat).ok_or(ApplyError::Row)?;
+        if let Some(refusal) = self.talk.refuse_rows(log, 1, self.talk.seat_rows()) {
+            return Ok(refusal.into());
         }
         let place = self.present(track)?;
         let n = self.push(

@@ -379,7 +379,20 @@ fn a_seat_has_a_part_of_half_the_rows_of_the_talk() {
         let last = play.say(&code, "fact\nThe map shows a gate.");
         assert!(matches!(last, Reply::Saved(_)), "{seats} seats");
         assert_eq!(show(&mut play, 1, page(500, true)), Refusal::Full.into());
+        let join = |n| Input::Join {
+            track: MAIN,
+            seat: seat(n),
+            family: None,
+            door: Door::Relay,
+        };
+        assert_eq!(play.send(join(1)), Refusal::Full.into());
         assert_eq!(rows_by_seat(&play, seats)[1], usize::from(most));
+        // A repeat of an earlier join needs no row.
+        fill_seat(&mut play, 3, usize::from(most - 1));
+        let joined = play.send(join(3));
+        assert!(matches!(joined, Reply::Joined(_)));
+        assert_eq!(play.send(join(3)), joined);
+        assert_eq!(rows_by_seat(&play, seats)[3], usize::from(most));
         // The other seats keep their own rows.
         play.cast(2, "fact\nThe gate is open.");
     }
