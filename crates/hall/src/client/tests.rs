@@ -179,6 +179,37 @@ fn the_client_refuses_a_peer_of_a_different_user() {
     drop(peer);
 }
 
+/// Linux lets a client wait for a place, so only the Mac refuses it.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_client_waits_for_a_place_in_a_full_queue() {
+    let (dir, home) = home();
+    let listener = checked(std::os::unix::net::UnixListener::bind(
+        dir.path().join("hall.sock"),
+    ));
+    let mut queue = Vec::new();
+    while let Some(socket) = checked(home.connect()) {
+        queue.push(socket);
+        assert!(queue.len() < 1000, "The queue has no end.");
+    }
+    let accepts = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(200));
+        checked(listener.accept());
+        listener
+    });
+    let call = Command::Next {
+        word: String::new(),
+        wait: false,
+    };
+    assert!(checked(initial(&home, &call, false)).is_some());
+
+    // After the end of the process its socket refuses each client, so the wait has a limit.
+    drop(checked(accepts.join()));
+    let start = Instant::now();
+    assert!(checked(initial(&home, &call, false)).is_none());
+    assert!(start.elapsed() < Duration::from_secs(3));
+}
+
 #[test]
 fn an_open_keeps_its_id_until_an_answer_confirms_the_save() {
     let (_dir, home) = home();
@@ -413,10 +444,10 @@ fn a_stop_with_lost_contact_reports_that_the_hall_is_not_open() {
 fn refused_contacts_double_up_to_one_second_and_stop_at_ten() {
     let start = Instant::now();
     assert_eq!(
-        Retry::new(start, Duration::ZERO).delay(start),
+        Retry::new(start, RETRY, Duration::ZERO).delay(start),
         Some(Duration::from_millis(5))
     );
-    let mut retry = Retry::new(start, Duration::from_millis(45));
+    let mut retry = Retry::new(start, RETRY, Duration::from_millis(45));
     let mut now = start + Duration::from_millis(1000);
     for ms in [50, 100, 200, 400, 800, 1000, 1000] {
         let delay = Duration::from_millis(ms);

@@ -16,6 +16,8 @@ use crate::wire::{self, Command, Greeting, Hello, Lines, Request, Response};
 
 const NO_PROCESS_TO_STOP: &str = "The hall is not open. There is nothing to stop.";
 const RETRY: Duration = Duration::from_secs(10);
+/// How long a client waits for a place in the queue of the process.
+const PLACE: Duration = Duration::from_secs(2);
 const FIRST: Duration = Duration::from_secs(15);
 // The short command waits 10 s for the socket and two times FIRST for the greeting.
 const APART: Duration = Duration::from_secs(45);
@@ -146,8 +148,25 @@ fn initial(home: &Home, call: &Command, may_start: bool) -> Result<Option<Local>
     match home.connect()? {
         None if may_start && goes_on(call) => home.start_apart(Instant::now() + APART).map(Some),
         None if may_start => home.start().map(Some),
-        other => Ok(other),
+        None => wait_for_place(home),
+        socket => Ok(socket),
     }
+}
+
+/// With many clients at the same time, the queue of an open process can be full for a moment. The
+/// socket then refuses a client in the same way as the socket of an ended process.
+fn wait_for_place(home: &Home) -> Result<Option<Local>, Error> {
+    let mut retry = Retry::new(Instant::now(), PLACE, jitter(46));
+    for _ in 0..MAX_TRIES {
+        let Some(delay) = retry.delay(Instant::now()) else {
+            break;
+        };
+        std::thread::sleep(delay);
+        if let Some(socket) = home.connect()? {
+            return Ok(Some(socket));
+        }
+    }
+    Ok(None)
 }
 
 /// The program can work for hours after this call, so it must not start the process itself.
@@ -229,7 +248,7 @@ impl Attempt<'_> {
         &self,
         follow: &mut impl FnMut(&Response) -> io::Result<()>,
     ) -> Result<Response, Error> {
-        let mut retry = Retry::new(Instant::now(), jitter(46));
+        let mut retry = Retry::new(Instant::now(), RETRY, jitter(46));
         let end = retry.end;
         sleep(jitter(1001)).await;
         let mut can_start = self.start;
@@ -285,9 +304,9 @@ struct Retry {
 }
 
 impl Retry {
-    fn new(now: Instant, jitter: Duration) -> Self {
+    fn new(now: Instant, limit: Duration, jitter: Duration) -> Self {
         Self {
-            end: now + RETRY,
+            end: now + limit,
             next: Duration::from_millis(5) + jitter,
         }
     }
