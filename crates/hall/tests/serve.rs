@@ -85,16 +85,12 @@ fn rejects_a_wrong_protocol_without_stopping_the_process() {
     let home = Home::new();
     let _process = home.serve();
     let talk = open(&mut Peer::new(&home), false, "open-one")["talk"].clone();
-    // The requests of earlier programs. The second one is right today too, but not its protocol.
-    let calls = [
-        json!({"op":"open","id":"open-two","question":"What shall we eat?","seats":3,"width":1}),
-        json!({"op":"open","id":"open-two","format":"decision","question":"What shall we eat?","seats":3,"width":1}),
-    ];
-    for (protocol, call) in (1..).zip(calls) {
+    for protocol in [1, 2] {
         let mut old = Peer::raw(&home);
         assert_eq!(old.receive()["protocol"], PROTOCOL);
+        // Send only the hello. The process closes this socket after the refusal.
         old.send(json!({"protocol":protocol}));
-        let answer = old.call("agent", call);
+        let answer = old.receive();
         assert_eq!(answer["exit"], 5);
         assert_eq!(
             answer["text"],
