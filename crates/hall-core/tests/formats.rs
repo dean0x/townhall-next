@@ -40,8 +40,8 @@ const CASES: [Case; 7] = [
         name: "decision",
         least: (3, &[], &[2, 2, 2, 0, 2]),
         least_end: "TIED 5 | 2: 0x2 top AB | 2: 0x2 top AB | open 0",
-        most: (50, &[]),
-        most_end: "TIED 5 | 50: 500x12 top ABCDEFGHIJKL | 50: 500x12 top ABCDEFGHIJKL | open 0",
+        most: (500, &[]),
+        most_end: "TIED 5 | 500: 5000x12 top ABCDEFGHIJKL | 500: 5000x12 top ABCDEFGHIJKL | open 0",
         half: (6, &[]),
         half_end: "ANSWERED 5 | 3: 3 6 9 top C | 3: 27 21 15 top A | open 0",
         order_options: &[],
@@ -84,9 +84,9 @@ const CASES: [Case; 7] = [
         name: "forecast",
         least: (3, &[], &[2, 2, 0, 2]),
         least_end: "ANSWERED 4 | 2: 0 (0 [0 0] 0) 0 | 2: 0 (0 [0 0] 0) 0 | open 0",
-        most: (50, &[]),
-        // The numbers of the first vote are 1 to 50, the last ones are the largest number.
-        most_end: "ANSWERED 4 | 50: 1 (13 [25 26] 38) 50 | 50: 1000000000000 (1000000000000 [1000000000000 1000000000000] 1000000000000) 1000000000000 | open 0",
+        most: (500, &[]),
+        // The numbers of the first vote are 1 to 500, the last ones are the largest number.
+        most_end: "ANSWERED 4 | 500: 1 (126 [250 251] 375) 500 | 500: 1000000000000 (1000000000000 [1000000000000 1000000000000] 1000000000000) 1000000000000 | open 0",
         half: (6, &[]),
         half_end: "ANSWERED 4 | 3: 10 (10 [30 30] 50) 50 | 3: 50 (50 [70 70] 90) 90 | open 0",
         order_options: &[],

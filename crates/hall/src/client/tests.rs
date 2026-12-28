@@ -118,7 +118,7 @@ async fn read_call(peer: UnixStream) -> (BufReader<UnixStream>, Vec<u8>) {
         wire::write(
             lines.get_mut(),
             &Greeting {
-                protocol: 2,
+                protocol: 3,
                 version: "test".into(),
             },
         )
@@ -126,7 +126,7 @@ async fn read_call(peer: UnixStream) -> (BufReader<UnixStream>, Vec<u8>) {
     );
     let mut hello = Vec::new();
     assert!(checked(lines.read_until(b'\n', &mut hello).await) > 0);
-    assert_eq!(checked(serde_json::from_slice::<Hello>(&hello)).protocol, 2);
+    assert_eq!(checked(serde_json::from_slice::<Hello>(&hello)).protocol, 3);
     let mut command = Vec::new();
     assert!(checked(lines.read_until(b'\n', &mut command).await) > 0);
     (lines, command)
@@ -179,6 +179,37 @@ fn the_client_refuses_a_peer_of_a_different_user() {
     drop(peer);
 }
 
+/// Linux lets a client wait for a place, so only the Mac refuses it.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_client_waits_for_a_place_in_a_full_queue() {
+    let (dir, home) = home();
+    let listener = checked(std::os::unix::net::UnixListener::bind(
+        dir.path().join("hall.sock"),
+    ));
+    let mut queue = Vec::new();
+    while let Some(socket) = checked(home.connect()) {
+        queue.push(socket);
+        assert!(queue.len() < 1000, "The queue has no end.");
+    }
+    let accepts = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(200));
+        checked(listener.accept());
+        listener
+    });
+    let call = Command::Next {
+        word: String::new(),
+        wait: false,
+    };
+    assert!(checked(initial(&home, &call, false)).is_some());
+
+    // After the end of the process its socket refuses each client, so the wait has a limit.
+    drop(checked(accepts.join()));
+    let start = Instant::now();
+    assert!(checked(initial(&home, &call, false)).is_none());
+    assert!(start.elapsed() < Duration::from_secs(3));
+}
+
 #[test]
 fn an_open_keeps_its_id_until_an_answer_confirms_the_save() {
     let (_dir, home) = home();
@@ -199,7 +230,8 @@ fn an_open_keeps_its_id_until_an_answer_confirms_the_save() {
                             question: question.into(),
                             options: Vec::new(),
                             seats: 3,
-                            width: 1,
+                            width: Some(1),
+                            groups: Some(2),
                             ruling: false,
                             stay: false,
                             again: false,
@@ -261,7 +293,7 @@ fn an_older_process_gets_no_request() {
         });
         let work = async {
             let (mut peer, _) = checked(listener.accept().await);
-            let greeting = serde_json::json!({"protocol":1,"version":"0.1.0"});
+            let greeting = serde_json::json!({"protocol":2,"version":"0.1.0"});
             checked(wire::write(&mut peer, &greeting).await);
             let mut sent = Vec::new();
             checked(peer.read_to_end(&mut sent).await);
@@ -381,7 +413,7 @@ fn a_stop_with_lost_contact_reports_that_the_hall_is_not_open() {
                     wire::write(
                         lines.get_mut(),
                         &Greeting {
-                            protocol: 2,
+                            protocol: 3,
                             version: "test".into(),
                         },
                     )
@@ -412,10 +444,10 @@ fn a_stop_with_lost_contact_reports_that_the_hall_is_not_open() {
 fn refused_contacts_double_up_to_one_second_and_stop_at_ten() {
     let start = Instant::now();
     assert_eq!(
-        Retry::new(start, Duration::ZERO).delay(start),
+        Retry::new(start, RETRY, Duration::ZERO).delay(start),
         Some(Duration::from_millis(5))
     );
-    let mut retry = Retry::new(start, Duration::from_millis(45));
+    let mut retry = Retry::new(start, RETRY, Duration::from_millis(45));
     let mut now = start + Duration::from_millis(1000);
     for ms in [50, 100, 200, 400, 800, 1000, 1000] {
         let delay = Duration::from_millis(ms);
@@ -428,26 +460,39 @@ fn refused_contacts_double_up_to_one_second_and_stop_at_ten() {
 }
 
 #[test]
-fn again_names_another_pending_file() {
+fn again_groups_and_width_name_another_pending_file() {
     let (dir, home) = home();
-    let args = |again| {
+    let args = |again, groups, width| {
         checked(wire::encode(&Command::Open {
             id: String::new(),
             format: "decision".into(),
             question: "Which room?".into(),
             options: Vec::new(),
             seats: 3,
-            width: 1,
+            width,
+            groups,
             ruling: false,
             stay: false,
             again,
             families: Vec::new(),
         }))
     };
-    let first = checked(pending::Open::hold(&home, &args(false)));
-    let again = checked(pending::Open::hold(&home, &args(true)));
+    let first = checked(pending::Open::hold(&home, &args(false, None, None)));
+    let again = checked(pending::Open::hold(&home, &args(true, None, None)));
+    let groups = checked(pending::Open::hold(&home, &args(false, Some(2), None)));
+    let width = checked(pending::Open::hold(&home, &args(false, None, Some(5))));
     assert_ne!(first.id, again.id);
-    assert_eq!(checked(fs::read_dir(dir.path())).count(), 2);
+    assert_ne!(first.id, groups.id);
+    assert_ne!(first.id, width.id);
+    assert_eq!(checked(fs::read_dir(dir.path())).count(), 4);
+    // The request has only what the person gave. The process sets the rest.
+    let bytes = checked(String::from_utf8(args(false, None, None)));
+    assert!(!bytes.contains("groups") && !bytes.contains("width"));
+    // A repeat after a lost answer finds its file.
+    let id = first.id.clone();
+    drop(first);
+    let repeat = checked(pending::Open::hold(&home, &args(false, None, None)));
+    assert_eq!(id, repeat.id);
 }
 
 #[test]
@@ -462,7 +507,8 @@ fn an_open_keeps_its_request_file_when_the_words_file_is_missing() {
             question: "Which room?".into(),
             options: Vec::new(),
             seats: 3,
-            width: 1,
+            width: Some(1),
+            groups: None,
             ruling: false,
             stay: false,
             again: false,

@@ -536,10 +536,9 @@ async fn ready(
                 return Err(writer::Error::Frozen.into());
             }
             let talk = &active.saved.talk;
-            let due = talk.due(MAIN).ok_or(writer::Error::Damaged)?;
+            let is_due = talk.is_due(MAIN, seat).ok_or(writer::Error::Damaged)?;
             let order = talk.newest_order();
-            if due.seats.contains(&seat) || order != 0 && talk.last_shown_order(seat) != Some(order)
-            {
+            if is_due || order != 0 && talk.last_shown_order(seat) != Some(order) {
                 return Ok(());
             }
         }

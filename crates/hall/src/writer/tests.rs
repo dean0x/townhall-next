@@ -3,8 +3,10 @@ use rusqlite::params;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use hall_core::check::{Numbers, row_bytes};
 use hall_core::engine::Refusal;
-use hall_core::talk::{Outcome, Payload};
+use hall_core::entry::{Data, Draft, Row};
+use hall_core::talk::{Outcome, Payload, Shown};
 
 #[cfg(debug_assertions)]
 use super::start_for_test as start;
@@ -54,6 +56,7 @@ fn opening(request: &str, question: &str) -> Request {
         question: question.into(),
         options: vec!["One road".into(), "Another road".into()],
         seats: 3,
+        groups: 1,
         width: 3,
         ruling: false,
         stay: false,
@@ -1022,6 +1025,7 @@ fn request_size_checks_each_limit() {
         let Request::Open(mut request) = opening("open", "Which road?") else {
             panic!()
         };
+        request.seats = u16::try_from(families).unwrap();
         request.families = vec![("oak".into(), 1); families];
         Request::Open(request)
     };
@@ -1039,9 +1043,10 @@ fn request_size_checks_each_limit() {
             },
         )
     };
+    let max_seats = usize::from(Format::builtin("decision").unwrap().seat_range().1);
     let mut missed = Vec::new();
     for (name, accepted, refused) in [
-        ("families", open(50), open(51)),
+        ("families", open(max_seats), open(max_seats + 1)),
         ("head", say(5, 128, 0), say(5, 129, 0)),
         ("id", say(160, 0, 0), say(161, 0, 0)),
         ("bytes", say(5, 0, 1_049_276), say(5, 0, 1_049_277)),
@@ -1052,6 +1057,31 @@ fn request_size_checks_each_limit() {
         }
     }
     assert!(missed.is_empty(), "Limits not enforced: {missed:?}");
+}
+
+#[test]
+fn a_full_list_of_families_fits_one_wire_request() {
+    use crate::wire;
+
+    let seats = Format::builtin("decision").unwrap().seat_range().1;
+    let request = wire::Request {
+        door: wire::Source::Terminal,
+        call: wire::Command::Open {
+            id: "a".repeat(64),
+            format: "decision".into(),
+            question: "Which road?".into(),
+            options: vec!["One road".into(), "Another road".into()],
+            seats,
+            width: Some(50),
+            groups: Some(3),
+            ruling: false,
+            stay: false,
+            again: false,
+            families: (1..=seats).map(|n| (format!("family{n:058}"), 1)).collect(),
+        },
+    };
+
+    assert!(wire::encode(&request).is_ok());
 }
 
 #[test]
@@ -2089,4 +2119,244 @@ fn a_silent_act_and_the_close_after_it_survive_a_commit_error() {
         let row = talk.entry(EntryNo::new(7).unwrap()).unwrap();
         assert!(row.author() == hall_core::entry::Author::Lead && row.row.door == Door::Relay);
     }
+}
+
+/// A talk of many seats, with each row that it saves.
+struct Large {
+    talk: Talk,
+    rows: Vec<engine::Planned>,
+}
+
+const LARGE_KEY: [u8; 32] = [7; 32];
+
+impl Large {
+    fn open(seats: u16, groups: u16) -> Self {
+        let format = Format::builtin("decision").unwrap();
+        let mut large = Self {
+            talk: Talk::new(TalkId::parse("tbig").unwrap(), format),
+            rows: Vec::new(),
+        };
+        let reply = large.send(Input::Open(Open {
+            id: rid("large"),
+            question: "Which road?",
+            options: &["One road", "Another road"],
+            seats,
+            width: 5,
+            groups,
+            ruling: false,
+            stay: false,
+            again: false,
+            door: Door::Cli,
+        }));
+        assert!(matches!(reply, Reply::Saved(_)));
+        large
+    }
+
+    fn send(&mut self, input: Input<'_>) -> Reply {
+        let env = Env {
+            at: 7,
+            seed: &[3; 32],
+            key: &LARGE_KEY,
+            since_last: Duration::ZERO,
+        };
+        let decision = engine::decide(&self.talk, input, &env).unwrap();
+        for row in &decision.drafts {
+            row.apply(&mut self.talk).unwrap();
+        }
+        self.rows.extend(decision.drafts);
+        decision.reply
+    }
+
+    fn say(&mut self, seat: SeatId, answer: &str) {
+        let card = self.talk.card(MAIN, seat, &LARGE_KEY, false).unwrap();
+        let say = Say {
+            code: &card.code.unwrap(),
+            answer: AnswerInput::Relay(answer),
+            door: Door::Relay,
+        };
+        assert!(matches!(self.send(Input::Say(say)), Reply::Saved(_)));
+    }
+
+    /// Give each seat this many rows with pages.
+    fn fill_seats(&mut self, most: usize) {
+        let mut used = BTreeMap::<SeatId, usize>::new();
+        for row in &self.rows {
+            if let Action::Say { key, .. } = &row.draft.row.action {
+                *used.entry(key.seat).or_default() += 1;
+            }
+        }
+        for seat in self.talk.roster().unwrap().seats.clone() {
+            for n in used.get(&seat).copied().unwrap_or_default()..most {
+                let shown = Shown {
+                    page: u16::try_from(1_000 + n).unwrap(),
+                    ids: Vec::new(),
+                    act_card: true,
+                    version: 2,
+                };
+                let row = engine::Planned {
+                    n: EntryNo::new(self.rows.len() as u64 + 1).unwrap(),
+                    draft: Draft {
+                        row: Row {
+                            talk: self.talk.id().clone(),
+                            place: self.talk.current(MAIN).unwrap().0,
+                            ord: self.talk.newest_order(),
+                            at: 7,
+                            used: Duration::ZERO,
+                            door: Door::Cli,
+                            action: Action::Shown(seat),
+                            data: Data {
+                                rules: self.talk.rules(),
+                                value: Payload::Shown(shown),
+                            },
+                        },
+                        body: None,
+                    },
+                };
+                row.apply(&mut self.talk).unwrap();
+                self.rows.push(row);
+            }
+        }
+    }
+
+    /// Each due seat gives an act with the most parts.
+    fn act(&mut self) {
+        for seat in self.talk.due(MAIN).unwrap().seats {
+            self.say(seat, &self.answers(seat));
+        }
+    }
+
+    fn answers(&self, seat: SeatId) -> String {
+        let (place, plan) = self.talk.current(MAIN).unwrap();
+        let scores: String = plan
+            .options
+            .iter()
+            .map(|o| format!(" {}=5", o.label))
+            .collect();
+        let texts: Vec<_> = match (place.step, place.lap) {
+            (1, _) => (1..=3)
+                .map(|n| format!("fact\nMap {n} of {seat} shows a gate."))
+                .collect(),
+            (2, _) => vec![format!("option\nUse gate {seat}.")],
+            (3 | 5, _) => vec![format!("score{scores}\nIt is level.")],
+            (4, 1) => ["A", "B"]
+                .map(|to| format!("objection --to {to}\nMap {seat} is old."))
+                .into(),
+            _ => plan
+                .debts
+                .iter()
+                .filter(|debt| debt.seat == seat)
+                .map(|debt| format!("answer --to {}\nThe map is new.", debt.objection))
+                .collect(),
+        };
+        texts.join("\n---\n")
+    }
+}
+
+#[test]
+fn the_largest_rows_of_a_talk_are_not_longer_than_open_expects() {
+    let mut sizes = Vec::new();
+    for (seats, groups) in [(12, 1), (500, 1), (500, 3)] {
+        let mut large = Large::open(seats, groups);
+        // The number of each entry then has up to five digits, as in a full talk.
+        large.fill_seats(100.min(10_000 / usize::from(seats)));
+        while large.talk.result(MAIN).is_none() {
+            large.act();
+        }
+        let last = large.talk.result(MAIN).unwrap();
+        assert_eq!(
+            last.last.as_ref().unwrap().counted.len(),
+            usize::from(seats)
+        );
+        let longest = |is_kind: fn(&Payload) -> bool| {
+            let rows = large.rows.iter().map(|row| &row.draft.row.data);
+            let kind = rows.filter(|data| is_kind(&data.value));
+            kind.map(|data| serde_json::to_vec(data).unwrap().len())
+                .max()
+                .unwrap()
+        };
+        let start = longest(|value| matches!(value, Payload::Start(_)));
+        let close = longest(|value| matches!(value, Payload::Close(_)));
+        let result = longest(|value| matches!(value, Payload::Result(_)));
+        let numbers = Numbers {
+            seats,
+            width: 5,
+            options: 2,
+            distinct: 2,
+            ruling: false,
+            groups,
+        };
+        let most = row_bytes(large.talk.format(), &numbers).unwrap();
+        assert!(
+            start.max(close).max(result) <= most,
+            "{start}, {close}, {result} and {most}"
+        );
+        assert!(most < 1024 * 1024);
+        // The formula is no wild guess for a large talk.
+        assert!(seats < 500 || most <= 3 * start, "{start} and {most}");
+        sizes.push((start, most));
+    }
+    // Each group brings lists of its own.
+    let [_, (one, one_most), (three, three_most)] = sizes.try_into().unwrap();
+    assert!(three - one > 10_000 && three_most - one_most >= three - one);
+}
+
+impl Large {
+    /// Save the talk in a new store, and start a writer for it.
+    fn session(&self, home: PathBuf, clock: Clock) -> Session {
+        let mut store = Store::open(&home, owner()).unwrap();
+        let empty = Talk::new(self.talk.id().clone(), self.talk.format().clone());
+        let tx = store.db.transaction().unwrap();
+        let mut sum = store::insert_talk(&tx, &empty, &LARGE_KEY).unwrap();
+        for row in &self.rows {
+            sum = store::append(&tx, row, &sum).unwrap();
+        }
+        tx.commit().unwrap();
+        drop(store);
+        session(home, clock)
+    }
+}
+
+#[test]
+fn full_seats_block_no_close_no_order_and_no_stop_in_the_store() {
+    let mut large = Large::open(500, 3);
+    // The facts and the options are complete, and the first vote waits for each seat.
+    large.act();
+    large.act();
+    large.fill_seats(100);
+    let vote = large.answers(seat(1));
+    let id = large.talk.id().clone();
+    let (_root, home) = home();
+    let (clock, seconds) = clock();
+    let mut session = large.session(home, clock);
+    let vote = say(&id, code(&session, &id, 1), &vote);
+    assert_eq!(act(submit(&mut session, vote)), Refusal::Full.into());
+
+    // The time of the vote ends, and an order starts it again.
+    seconds.store(1_000_000, Ordering::SeqCst);
+    let close = submit(&mut session, target(&id, Call::Limit));
+    assert_eq!(act(close), Reply::Unchanged);
+    assert!(!session.state.open.contains_key(&id));
+    let again = submit(&mut session, order(&id, "again", "Look at the last map."));
+    let Reply::Ordered { restart, .. } = act(again) else {
+        panic!("The order was not saved");
+    };
+    assert_eq!(restart, Some(3));
+    // The talk has no page 99, so this refusal shows that the hall made no card.
+    for page in [1, 99] {
+        let call = Call::Show {
+            seat: seat(1),
+            door: Door::Cli,
+            ask: Ask::Page { page, wait: false },
+        };
+        let reply = act(submit(&mut session, target(&id, call)));
+        assert_eq!(reply, Refusal::Full.into());
+    }
+    let end = submit(&mut session, stop(&id, "stop"));
+    assert!(matches!(act(end), Reply::Saved(_)));
+
+    let store = session.store.as_ref().unwrap();
+    let saved = store.replay(&id).unwrap().unwrap();
+    assert!(saved.ended);
+    let result = saved.talk.result(MAIN).unwrap();
+    assert_eq!(result.outcome, Some(Outcome::Stopped));
 }

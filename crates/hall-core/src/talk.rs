@@ -18,6 +18,15 @@ pub const RULES: u32 = 2;
 pub const MAIN: TrackId = TrackId { panel: 0, grp: 0 };
 pub const SLOT: &str = "";
 pub(crate) const MOST_WIDTH: u16 = 50;
+pub(crate) const MOST_GROUPS: u16 = 3;
+/// The most rows of one talk, and the most bytes of one field of a row. The store takes no more.
+pub const MOST_ROWS: u32 = 100_000;
+pub const MOST_BYTES: usize = 1024 * 1024;
+/// The most rows of one seat. All seats together use at most half of the rows of the talk.
+const MOST_SEAT_ROWS: usize = 200;
+const ALL_SEAT_ROWS: usize = MOST_ROWS as usize / 2;
+/// Seats and orders leave these rows free, so each open round can close and a stop is saved.
+const LAST_ROWS: usize = 100;
 const CHUNK: usize = 64;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -57,9 +66,25 @@ pub struct Roster {
     /// The item that each seat defends, if a step of the format deals them.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub sides: BTreeMap<SeatId, OptionId>,
+    /// The number of blind groups. A row that does not name it has one.
+    #[serde(default = "one", skip_serializing_if = "is_one")]
+    pub groups: u16,
+}
+
+fn one() -> u16 {
+    1
+}
+
+fn is_one(n: &u16) -> bool {
+    *n == 1
 }
 
 impl Roster {
+    /// The group of a seat, from 1. No row can change it later.
+    pub fn group(&self, seat: SeatId) -> u16 {
+        (seat.get() - 1) % self.groups + 1
+    }
+
     /// A role with one seat has the last seat.
     pub(crate) fn role_seats(&self, format: &Format, step: &Step) -> &[SeatId] {
         let single = usize::from(format.single_seats());
@@ -126,6 +151,19 @@ pub struct Start {
     pub facts: Deal,
     pub debts: Vec<Debt>,
     pub discussion: Vec<EntryNo>,
+    /// The deals of the groups after the first one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub more: Vec<Deal>,
+}
+
+impl Start {
+    /// The deal of a group. The first group has `facts`.
+    pub fn deal(&self, group: u16) -> Option<&Deal> {
+        match usize::from(group).checked_sub(2) {
+            None => Some(&self.facts),
+            Some(index) => self.more.get(index),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -259,6 +297,8 @@ pub(crate) struct Track {
     pub used: Duration,
     pub run_used: Duration,
     pub laps: BTreeMap<(u16, u16), Arc<Lap>>,
+    /// The first discussion starts for all groups at once. Keep it across restarts.
+    first_discussion: Option<EntryNo>,
     pub present: Option<(u16, u16)>,
     pub result: Option<EntryNo>,
     stopped: bool,
@@ -428,12 +468,45 @@ impl Talk {
             && !lap.silent.contains_key(&seat)
     }
 
+    /// The most rows that one seat can use. It is a rule for a new row, never for a saved one.
+    pub(crate) fn seat_rows(&self) -> usize {
+        MOST_SEAT_ROWS.min(ALL_SEAT_ROWS / self.seats.len().max(1))
+    }
+
+    /// Whether only the rows for a close and a stop are left.
+    pub(crate) fn is_full(&self, more: usize) -> bool {
+        self.len + more > MOST_ROWS as usize - LAST_ROWS
+    }
+
     pub(crate) fn next_no(&self) -> Result<EntryNo, ApplyError> {
         u64::try_from(self.len)
             .ok()
             .and_then(|n| n.checked_add(1))
             .and_then(EntryNo::new)
             .ok_or(ApplyError::Number)
+    }
+
+    pub(crate) fn discussion_started(&self, track: TrackId) -> bool {
+        self.tracks
+            .get(&track)
+            .is_some_and(|state| state.first_discussion.is_some())
+    }
+
+    /// The group of a late collect text sent after the discussion started.
+    pub(crate) fn late_collect_group(&self, entry: &Saved) -> Option<u16> {
+        let Action::Say {
+            key,
+            arrival: Arrival::Late,
+            ..
+        } = &entry.row.action
+        else {
+            return None;
+        };
+        let place = entry.row.place;
+        let first = self.tracks.get(&place.track)?.first_discussion?;
+        let roster = self.roster()?;
+        (first < entry.n && roster.groups > 1 && definition(self, place)?.kind == StepKind::Collect)
+            .then(|| roster.group(key.seat))
     }
 
     pub(crate) fn act_parts(&self, act: ActRef) -> impl Iterator<Item = &Saved> {
@@ -479,6 +552,7 @@ fn check_start(talk: &Talk, place: Place, plan: &Start) -> Result<(), ApplyError
             .iter()
             .any(|seat| !talk.seats.contains_key(seat))
         || plan.holds.iter().any(|seat| !plan.eligible.contains(seat))
+        || plan.more.len() + 1 != usize::from(roster.groups)
     {
         return Err(ApplyError::Row);
     }
@@ -667,6 +741,7 @@ pub(crate) fn apply_saved(talk: &mut Talk, entry: Saved) -> Result<(), ApplyErro
             if (row.place.run, row.place.step, row.place.lap) != (0, 1, 1)
                 || !(low..=high).contains(&count)
                 || !(1..=MOST_WIDTH).contains(&roster.width)
+                || !(1..=MOST_GROUPS).contains(&roster.groups)
                 || roster.seats.iter().collect::<BTreeSet<_>>().len() != usize::from(count)
                 || !roster.sides_fit(&talk.format)
                 || roster.format_sum
@@ -704,7 +779,12 @@ pub(crate) fn apply_saved(talk: &mut Talk, entry: Saved) -> Result<(), ApplyErro
         (A::Record { kind }, P::Start(plan)) if kind == "start" => {
             check_start(talk, row.place, plan)?;
             let key = (row.place.step, row.place.lap);
+            let discusses =
+                definition(talk, row.place).is_some_and(|def| def.kind == StepKind::Discuss);
             let track = talk.tracks.entry(id).or_default();
+            if discusses {
+                track.first_discussion.get_or_insert(n);
+            }
             track.laps.insert(
                 key,
                 Arc::new(Lap {

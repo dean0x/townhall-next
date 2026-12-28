@@ -54,7 +54,7 @@ fn other_text(play: &Play, n: u16, kind: &str) -> Option<EntryNo> {
     let (_, plan) = play.talk.current(MAIN)?;
     let side = play.talk.roster()?.sides.get(&seat(n));
     let own = plan.options.iter().find(|line| Some(&line.label) == side);
-    plan.facts
+    plan.deal(play.talk.roster()?.group(seat(n)))?
         .by_seat
         .get(&seat(n))?
         .iter()

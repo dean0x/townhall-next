@@ -5,7 +5,7 @@ limit   = "74h"
 laps    = 2
 
 [roles.member]
-seats     = [3, 50]
+seats     = [3, 500]
 panel     = 5
 all_up_to = 7
 

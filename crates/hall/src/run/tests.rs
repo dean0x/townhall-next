@@ -1,4 +1,196 @@
+use std::fs::{self, Permissions};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixListener;
+
+use tokio::io::BufReader;
+use tokio::sync::oneshot;
+
 use super::*;
+use crate::wire;
+
+fn with_runner(test: impl FnOnce(&mut Runner<'_>)) {
+    let dir = tempfile::tempdir().unwrap();
+    fs::set_permissions(dir.path(), Permissions::from_mode(0o700)).unwrap();
+    let home = Home::new(dir.path(), rustix::process::geteuid().as_raw()).unwrap();
+    let talk = "tabcd";
+    let (send, receive) = mpsc::channel();
+    let mut runner = Runner {
+        home: &home,
+        talk: talk.into(),
+        lead: "lead".into(),
+        models: vec![Model {
+            tool: Rc::new(Tool {
+                program: Program::Claude,
+                path: dir.path().join("no-test-agent"),
+                env: Vec::new(),
+            }),
+            name: "stub".into(),
+        }],
+        totals: vec![Total::default()],
+        seats: (1..=3)
+            .map(|n| Seat {
+                name: format!("s{n}"),
+                word: format!("word{n}"),
+                ..Seat::default()
+            })
+            .collect(),
+        work: Work::empty(&home).unwrap(),
+        count: Count::open(&home, talk).unwrap(),
+        used: 0,
+        cap: 36,
+        all: 3,
+        width: 3,
+        retries: 3,
+        stop: Arc::default(),
+        saw_stop: false,
+        ended: 0,
+        send,
+        receive,
+        closed: Closed::default(),
+        progress: Progress::default(),
+        lines: Lines::default(),
+        details: false,
+        show: &mut |_| (),
+    };
+    test(&mut runner);
+}
+
+/// Answer local calls. The fake hall and its calls have a time limit.
+fn with_hall(
+    runner: &mut Runner<'_>,
+    mut reply: impl FnMut(&Command) -> Response + Send,
+    run: impl FnOnce(&mut Runner<'_>),
+) -> Vec<Command> {
+    let listener = UnixListener::bind(runner.home.dir().join("hall.sock")).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let (close, mut closed) = oneshot::channel::<()>();
+    thread::scope(|scope| {
+        let hall = scope.spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                let listener = tokio::net::UnixListener::from_std(listener).unwrap();
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    let mut calls = Vec::new();
+                    for _ in 0..3 {
+                        let (mut peer, _) = tokio::select! {
+                            peer = listener.accept() => peer.unwrap(),
+                            _ = &mut closed => break,
+                        };
+                        wire::write(
+                            &mut peer,
+                            &wire::Greeting {
+                                protocol: wire::PROTOCOL,
+                                version: "test".into(),
+                            },
+                        )
+                        .await
+                        .unwrap();
+                        let (input, mut output) = peer.split();
+                        let mut lines = wire::Lines::new(BufReader::new(input));
+                        lines.read::<wire::Hello>().await.unwrap().unwrap();
+                        let request = lines.read::<Request>().await.unwrap().unwrap();
+                        wire::write(&mut output, &reply(&request.call))
+                            .await
+                            .unwrap();
+                        calls.push(request.call);
+                    }
+                    calls
+                })
+                .await
+                .unwrap()
+            })
+        });
+        run(runner);
+        drop(close);
+        hall.join().unwrap()
+    })
+}
+
+#[test]
+fn a_stop_between_silent_calls_sends_no_more() {
+    with_runner(|runner| {
+        for seat in &mut runner.seats {
+            seat.barred = true;
+        }
+        let due = serde_json::from_value(json!({
+            "run":0,"step":1,"lap":1,"seats":[1,2,3],"holding":[1,2,3],
+            "ruling":false,"name":"facts","order":0,"no_answer":[],"next":""
+        }))
+        .unwrap();
+        let (stop, send) = (runner.stop.clone(), runner.send.clone());
+        let calls = with_hall(
+            runner,
+            move |call| {
+                if matches!(call, Command::Silent { seat, .. } if seat.get() == 1) {
+                    send.send(Event::Stop).unwrap();
+                    stop.store(true, Ordering::Relaxed);
+                }
+                Response::text(0, "Saved.")
+            },
+            |runner| drop(runner.say_silent(&due)),
+        );
+        assert_eq!(calls.len(), 1, "Only the first silence may go out.");
+    });
+}
+
+#[test]
+fn a_stop_during_cards_saves_only_answers_queued_before_it() {
+    with_runner(|runner| {
+        for (i, seat) in runner.seats[..2].iter_mut().enumerate() {
+            seat.running = Some(Running {
+                act: seat.act,
+                order: seat.order,
+                code: format!("answer-{i}"),
+                halt: Halt::default(),
+                lock: None,
+            });
+        }
+        let (stop, send) = (runner.stop.clone(), runner.send.clone());
+        let mut ended = 0;
+        let calls = with_hall(
+            runner,
+            move |call| {
+                if matches!(call, Command::Next { .. }) {
+                    let report = || Report {
+                        result: Ok("fact\nA spare key is on the map.".into()),
+                        notes: Vec::new(),
+                        error: None,
+                        reported: false,
+                        tokens: None,
+                        price: None,
+                        time: Duration::ZERO,
+                    };
+                    send.send(Event::Ended(0, report())).unwrap();
+                    send.send(Event::Stop).unwrap();
+                    stop.store(true, Ordering::Relaxed);
+                    send.send(Event::Ended(1, report())).unwrap();
+                    let mut card = Response::text(0, "A card.");
+                    card.data = Some(json!({"code":"new","left":1,"due":true}));
+                    return card;
+                }
+                Response::text(0, "Saved.")
+            },
+            |runner| {
+                let lock = runner.lock(2, None).unwrap_or_else(|_| panic!()).unwrap();
+                assert!(runner.start(vec![(2, lock)]).is_err());
+                ended = runner.end_agents();
+            },
+        );
+        let answers: Vec<_> = calls
+            .iter()
+            .filter_map(|call| match call {
+                Command::Say { code, .. } => Some(code.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(answers, ["answer-0"]);
+        assert_eq!(ended, 1);
+        assert_eq!(runner.count.read().unwrap(), 0);
+    });
+}
 
 fn round(run: u32, step: u16, lap: u16, name: &str, seats: &[u16]) -> NoAnswer {
     serde_json::from_value(json!({"run":run,"step":step,"lap":lap,"name":name,"seats":seats,"by_lead":[],"by_person":[]}))
@@ -95,6 +287,22 @@ fn a_step_gets_one_line_and_a_long_step_says_who_still_works() {
     assert_eq!(at(due(1, &[3]), 91), line("Step 1 (facts) waits for s3."));
     assert_eq!(at(due(2, &[]), 92), None);
     assert_eq!(at(due(2, &[1]), 93), line("Step 2 (facts) waits for s1."));
+}
+
+#[test]
+fn the_lines_of_a_large_talk_have_ranges() {
+    let seats: Vec<u16> = (1..=500).filter(|&n| n != 481).collect();
+    let due = serde_json::from_value(json!({"run":0,"step":1,"lap":1,"seats":seats,"holding":seats,"ruling":false,"name":"facts","order":0,"no_answer":[],"next":""}))
+        .unwrap();
+    assert_eq!(
+        Progress::default().news(&due, Instant::now()).as_deref(),
+        Some("Step 1 (facts) waits for s1 to s480, s482 to s500.")
+    );
+    let mut closed = Closed(Some(Vec::new()));
+    assert_eq!(
+        closed.news(&[round(0, 1, 1, "facts", &seats)]),
+        ["Step 1 (facts) closed with no answer from s1 to s480, s482 to s500."]
+    );
 }
 
 #[test]

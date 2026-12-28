@@ -5,7 +5,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, Weak, mpsc};
+use std::sync::{Arc, LazyLock, Mutex, Weak, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -31,6 +31,11 @@ const MAX_OPEN: u32 = 200;
 const MAX_BATCH: usize = 1_024;
 const MAX_BYTES: usize = 4 * 1024 * 1024;
 const MAX_REQUEST: usize = 1024 * 1024 + 1024;
+static MAX_FAMILIES: LazyLock<Result<usize, FormatError>> = LazyLock::new(|| {
+    Format::names().try_fold(0, |most, name| {
+        Ok(most.max(usize::from(Format::builtin(name)?.seat_range().1)))
+    })
+});
 const MIN_DISK: u64 = 64 * 1024 * 1024;
 const QUEUE: usize = 4096;
 const RESERVED: usize = 32;
@@ -46,6 +51,7 @@ pub struct NewTalk {
     pub options: Vec<String>,
     pub seats: u16,
     pub width: u16,
+    pub groups: u16,
     pub ruling: bool,
     pub stay: bool,
     pub again: bool,
@@ -122,6 +128,7 @@ pub struct Opened {
     pub extent: Extent,
     /// The role with one seat, and this seat.
     pub single: Option<(String, SeatId)>,
+    pub groups: u16,
     pub words_saved: bool,
 }
 
@@ -1081,6 +1088,7 @@ impl Session {
                 options: &options,
                 seats: open.seats,
                 width: open.width,
+                groups: open.groups,
                 ruling: open.ruling,
                 stay: open.stay,
                 again: open.again,
@@ -1221,6 +1229,11 @@ impl Session {
             return Err(Error::Frozen);
         }
         let mut work = self.decide(active, Input::Limit(MAIN))?;
+        // A seat at its limit costs the one writer no card.
+        if let Some(refusal) = work.active.saved.talk.refuse_page(MAIN, seat) {
+            work.reply = Candidate::Act(refusal.into());
+            return Ok(work);
+        }
         let saved = &work.active.saved;
         let seat_word = word(saved.talk.id(), Some(seat), &saved.key);
         let end = format!("w{}", tag(&store::entropy().map_err(|_| Error::NotSaved)?));
@@ -1339,6 +1352,7 @@ fn deliver(home: &Path, owner: u32, active: Active, reply: Candidate) -> Respons
                 .iter()
                 .map(|&s| (s, word(&id, Some(s), &saved.key), names.next().flatten()))
                 .collect();
+            let groups = roster.groups;
             let lead = word(&id, None, &saved.key);
             let extent = saved.talk.extent().ok_or(Error::Damaged)?;
             let single = saved.talk.single();
@@ -1351,6 +1365,7 @@ fn deliver(home: &Path, owner: u32, active: Active, reply: Candidate) -> Respons
                 seats,
                 extent,
                 single,
+                groups,
                 words_saved,
             }))
         }
@@ -1520,8 +1535,11 @@ impl Request {
 
     fn size(&self) -> Result<usize, Error> {
         match self {
-            Self::Open(open) if open.families.len() > 50 => {
-                return Err(Error::Input);
+            Self::Open(open) if !open.families.is_empty() => {
+                let max = MAX_FAMILIES.as_ref().copied().map_err(Clone::clone)?;
+                if open.families.len() > max {
+                    return Err(Error::Input);
+                }
             }
             Self::Talk { id, call }
                 if id.as_str().len() > 160

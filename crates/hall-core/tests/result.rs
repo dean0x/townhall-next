@@ -51,6 +51,7 @@ fn open(name: &str, seats: u16, ruling: bool, question: &str, options: &[&str]) 
         seats,
         width: 5,
         ruling,
+        groups: 1,
         stay: false,
         again: false,
         door: Door::Terminal,
@@ -544,6 +545,7 @@ fn the_data_has_a_field_only_if_the_format_has_the_value() {
     let decision = data(&decision);
     assert_eq!((decision.lowest_text, decision.highest_text), (None, None));
     assert_eq!(decision.facts_not_shown, Some(0));
+    assert!(decision.groups.is_none());
 
     let review = data(&stop(&review(), Control::Terminal, None));
     assert_eq!(review.facts_not_shown, None);

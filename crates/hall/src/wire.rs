@@ -9,7 +9,7 @@ use serde_json::Value;
 use thiserror::Error;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 
-pub const PROTOCOL: u32 = 2;
+pub const PROTOCOL: u32 = 3;
 pub const LINE_CAP: usize = 1024 * 1024;
 pub const INCOMPATIBLE: &str =
     "The hall uses a different protocol. Run hall serve --stop. Then run the same command again.";
@@ -78,7 +78,12 @@ pub enum Command {
         #[serde(default)]
         options: Vec<String>,
         seats: u16,
-        width: u16,
+        /// The number of agents at a time. Without it the process takes one that fits the seats.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        width: Option<u16>,
+        /// The number of blind groups. Without it the talk has one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        groups: Option<u16>,
         #[serde(default)]
         ruling: bool,
         #[serde(default)]
@@ -233,7 +238,33 @@ pub struct Response {
     pub more: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Limit {
+    Seat,
+    Talk,
+}
+
 impl Response {
+    pub fn with_limit(mut self, limit: Limit) -> Self {
+        let name = match limit {
+            Limit::Seat => "seat",
+            Limit::Talk => "talk",
+        };
+        self.data = Some(serde_json::json!({"limit": name}));
+        self
+    }
+
+    pub fn limit(&self) -> Option<Limit> {
+        if self.exit != 5 {
+            return None;
+        }
+        match self.data.as_ref()?.get("limit")?.as_str()? {
+            "seat" => Some(Limit::Seat),
+            "talk" => Some(Limit::Talk),
+            _ => None,
+        }
+    }
+
     pub fn text(exit: u8, text: impl Into<String>) -> Self {
         Self {
             exit,

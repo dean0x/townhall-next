@@ -27,6 +27,7 @@ fn open(seats: u16, width: u16, options: &'static [&'static str]) -> Open<'stati
         seats,
         width,
         ruling: false,
+        groups: 1,
         stay: false,
         again: false,
         door: Door::Terminal,
@@ -184,11 +185,11 @@ fn open_accepts_only_the_seat_width_and_option_limits() {
         TalkId::parse("t9m1").unwrap(),
         Format::builtin("decision").unwrap(),
     );
-    let seat_limits = OpenFault::Seats { low: 3, high: 50 };
+    let seat_limits = OpenFault::Seats { low: 3, high: 500 };
     let many = OpenFault::ManyOptions { seats: 3, most: 12 };
     for (seats, width, option_count, fault) in [
         (2, 1, 2, seat_limits),
-        (51, 1, 2, seat_limits),
+        (501, 1, 2, seat_limits),
         (3, 0, 2, OpenFault::Width),
         (3, 51, 2, OpenFault::Width),
         (3, 1, 13, many),
@@ -197,7 +198,7 @@ fn open_accepts_only_the_seat_width_and_option_limits() {
             p.send(Input::Open(open(seats, width, &OPTIONS[..option_count])))
         });
     }
-    for (seats, width) in [(3, 1), (50, 50)] {
+    for (seats, width) in [(3, 1), (500, 50)] {
         let mut play = template.clone();
         assert!(matches!(
             play.send(Input::Open(open(seats, width, &OPTIONS[..12]))),
@@ -253,23 +254,25 @@ fn reading_pages_cannot_use_the_rows_reserved_for_an_act_or_its_card() {
         assert!(matches!(shown(&mut play, page, false), Reply::Shown(_)));
     }
     refuse(&mut play, Refusal::Full, |p| shown(p, 151, false));
-    for page in 151..=200 {
+    // A card leaves room for three facts, the largest answer of this step.
+    for page in 151..=197 {
         assert!(matches!(shown(&mut play, page, true), Reply::Shown(_)));
     }
-    refuse(&mut play, Refusal::Full, |p| shown(p, 201, true));
+    refuse(&mut play, Refusal::Full, |p| shown(p, 198, true));
 }
 
 #[test]
 fn an_act_can_fill_the_200th_row_but_not_go_past_it() {
     let mut play = Play::open(3, false, 1);
-    for page in 1..=199 {
+    for page in 1..=197 {
         assert!(matches!(shown(&mut play, page, true), Reply::Shown(_)));
     }
-    let code = play.code(1);
     let first = "fact\nThe map shows a gate.";
-    let two = format!("{first}\n---\nfact\nThe guide shows a bridge.");
-    refuse(&mut play, Refusal::Full, |p| p.say(&code, &two));
-    assert!(matches!(play.say(&code, first), Reply::Saved(_)));
+    let three =
+        format!("{first}\n---\nfact\nThe guide shows a bridge.\n---\nfact\nThe note shows a road.");
+    assert!(matches!(play.say(&play.code(1), &three), Reply::Saved(_)));
+    refuse(&mut play, Refusal::Full, |p| shown(p, 198, true));
+    refuse(&mut play, Refusal::Full, |p| shown(p, 198, false));
     assert!(matches!(play.say(&play.code(2), first), Reply::Saved(_)));
 }
 

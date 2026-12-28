@@ -108,17 +108,42 @@ fn standard_input_refuses_non_utf8() {
 }
 
 #[test]
-fn default_open_width_is_five_and_seats_are_a_format_value() {
-    let args = ["open", "decision", "Where?", "--seats", "2"].map(OsString::from);
-    let (result, _) = parse(&args, &mut io::empty(), false);
-    assert!(matches!(
-        result,
-        Ok(Action::Send(Command::Open {
-            width: 5,
-            seats: 2,
-            ..
-        }))
-    ));
+fn the_width_and_the_seats_of_an_open_go_out_as_they_stand() {
+    let sent = |more: &[&str]| {
+        let args = [&["open", "decision", "Where?", "--seats", "2"], more].concat();
+        let args: Vec<_> = args.into_iter().map(OsString::from).collect();
+        match parse(&args, &mut io::empty(), false).0 {
+            Ok(Action::Send(Command::Open { seats, width, .. })) => (seats, width),
+            _ => panic!("This opens no talk."),
+        }
+    };
+    assert_eq!(sent(&[]), (2, None));
+    // The process decides if the numbers are right.
+    for width in [0, 1, 50, 51] {
+        assert_eq!(sent(&["--width", &width.to_string()]), (2, Some(width)));
+    }
+}
+
+#[test]
+fn the_number_of_groups_goes_out_as_it_stands() {
+    let groups = |more: &[&str]| {
+        let args = [&["open", "decision", "Where?", "--seats", "9"], more].concat();
+        let args: Vec<_> = args.into_iter().map(OsString::from).collect();
+        match parse(&args, &mut io::empty(), false).0 {
+            Ok(Action::Send(Command::Open { groups, .. })) => Ok(groups),
+            Err(error) => Err(error.text),
+            Ok(_) => panic!("This opens no talk."),
+        }
+    };
+    assert_eq!(groups(&[]), Ok(None));
+    // The process decides if the number is right.
+    for n in [0, 1, 3, 400] {
+        assert_eq!(groups(&["--groups", &n.to_string()]), Ok(Some(n)));
+    }
+    for wrong in ["two", "-1", "70000"] {
+        let error = groups(&["--groups", wrong]);
+        assert!(error.is_err_and(|text| text.starts_with("Give a number for --groups.\n")));
+    }
 }
 
 #[test]
@@ -140,13 +165,26 @@ fn a_ruling_takes_one_or_two_capital_letters_or_none() {
 }
 
 #[test]
-fn a_runner_has_at_most_five_agents_at_a_time_by_default() {
-    let args = ["run", "tabcd", "--claude", "opus=9"].map(OsString::from);
-    let (result, _) = parse(&args, &mut io::empty(), false);
-    assert!(matches!(
-        result,
-        Ok(Action::Carry(Options { width: 5, .. }))
-    ));
+fn a_runner_has_a_width_of_its_own_only_if_the_line_names_one() {
+    let width = |more: &[&str]| {
+        let args = [&["run", "tabcd", "--claude", "opus=9"], more].concat();
+        let args: Vec<_> = args.into_iter().map(OsString::from).collect();
+        match parse(&args, &mut io::empty(), false).0 {
+            Ok(Action::Carry(Options { width, .. })) => Ok(width),
+            Err(error) => Err(error.text),
+            Ok(_) => panic!("This runs no talk."),
+        }
+    };
+    assert_eq!(width(&[]), Ok(None));
+    for n in [1, 50] {
+        assert_eq!(width(&["--width", &n.to_string()]), Ok(Some(n)));
+    }
+    for wrong in ["0", "51"] {
+        let error = width(&["--width", wrong]);
+        assert!(
+            error.is_err_and(|text| text.starts_with("Give a number from 1 to 50 for --width.\n"))
+        );
+    }
 }
 
 #[test]
@@ -161,10 +199,17 @@ fn a_result_is_short_until_the_line_asks_for_the_details() {
     assert_eq!(details("result tabcd"), (false, false));
     assert_eq!(details("result tabcd --details"), (true, false));
     assert_eq!(details("result --details tabcd --json"), (true, true));
-    // The same word means less in another command.
-    let help = help();
-    assert!(help.contains("\nhall result shows the result for one minute. Add --details for all points and full texts. hall why shows each entry.\n"));
-    assert!(help.contains("\nWith hall run, --details only adds a line for each try.\n"));
+    assert!(help().contains("\nhall result shows the result for one minute. Add --details for all points and full texts. hall why shows each entry.\n"));
+}
+
+#[test]
+fn help_names_what_run_details_show() {
+    assert!(help().contains("\nWith hall run, --details lists each seat in the plan. It shows all faults and each saved, refused or late answer.\n"));
+}
+
+#[test]
+fn help_says_what_the_result_shows_for_each_group() {
+    assert!(help().contains("\nAdd --groups 2 or --groups 3 to hall open for blind groups. The result shows the top option or the middle number of each group.\n"));
 }
 
 #[test]

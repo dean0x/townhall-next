@@ -11,7 +11,9 @@ use hall_core::entry::{Door, TalkId};
 use hall_core::format::Format;
 use hall_core::talk::{MAIN, Outcome, Talk};
 use hall_core::text::{AnswerInput, OptionId};
-use hall_core::view::{CliCard, Output, Receipt, Request, SeatCard, Viewer, render};
+use hall_core::view::{
+    CliCard, Data, Output, Receipt, Request, SeatCard, Viewer, render, seat_list,
+};
 use support::{KEY, Play, rid, seat};
 
 const BALLOT: &str = "score A=8 B=3\nNorth is level.";
@@ -179,6 +181,7 @@ fn a_saved_cli_answer_says_to_stop_or_wait_as_requested_at_open() {
                 options: &["North", "South"],
                 seats: 3,
                 width: 5,
+                groups: 1,
                 ruling: false,
                 stay,
                 again: false,
@@ -315,6 +318,75 @@ fn a_seat_of_an_ended_talk_gets_no_more_command() {
     };
     assert_eq!(receipt(Some("card-word")), end);
     assert!(receipt(None).ends_with("Run hall result t9m1.\n"));
+}
+
+#[test]
+fn a_long_list_of_seats_has_ranges_and_a_short_one_names_each_seat() {
+    let names = |seats: &[u16]| seat_list(&seats.iter().map(|&n| seat(n)).collect::<Vec<_>>());
+    let without = |gaps: &[u16]| {
+        let seats: Vec<_> = (1..=500).filter(|n| !gaps.contains(n)).collect();
+        names(&seats)
+    };
+    for (seats, expected) in [
+        (&[][..], "none"),
+        (&[7], "s7"),
+        (&[1, 2], "s1, s2"),
+        (&[1, 2, 3, 4, 5], "s1, s2, s3, s4, s5"),
+        // A short list keeps its order.
+        (&[4, 2, 3], "s4, s2, s3"),
+        (&[1, 2, 3, 4, 5, 6], "s1 to s6"),
+        (&[6, 2, 5, 1, 4, 3], "s1 to s6"),
+        (&[1, 3, 5, 7, 9, 11], "s1, s3, s5, s7, s9, s11"),
+        // Two neighbours are no range, and three are one.
+        (&[1, 2, 4, 5, 6, 8], "s1, s2, s4 to s6, s8"),
+        (&[1, 3, 4, 5, 7, 8], "s1, s3 to s5, s7, s8"),
+        (
+            &[65_530, 65_531, 65_532, 65_533, 65_534, 65_535],
+            "s65530 to s65535",
+        ),
+    ] {
+        assert_eq!(names(seats), expected);
+    }
+    for (gaps, expected) in [
+        (&[][..], "s1 to s500"),
+        (&[1], "s2 to s500"),
+        (&[2], "s1, s3 to s500"),
+        (&[3], "s1, s2, s4 to s500"),
+        (&[481], "s1 to s480, s482 to s500"),
+        (&[499], "s1 to s498, s500"),
+        (&[500], "s1 to s499"),
+        (
+            &[100, 102, 105],
+            "s1 to s99, s101, s103, s104, s106 to s500",
+        ),
+    ] {
+        assert_eq!(without(gaps), expected);
+    }
+}
+
+#[test]
+fn the_view_of_due_seats_has_ranges_and_its_data_has_each_seat() {
+    let mut play = Play::open(500, false, 1);
+    for n in [4, 481] {
+        play.cast(n, "fact\nThe map shows a gate.");
+    }
+    let due = |play: &Play| render(&play.talk, MAIN, Viewer::Person, Request::DueJson(())).unwrap();
+    let out = due(&play);
+    let names = "s1 to s3, s5 to s480, s482 to s500";
+    assert!(
+        out.text
+            .contains(&format!("\nDue: {names}.\nHolds the step: {names}.\n"))
+    );
+    let Some(Data::Due(data)) = out.data else {
+        panic!("No data.");
+    };
+    assert_eq!((data.seats.len(), data.holding.len()), (498, 498));
+    play.send_at(Input::Limit(MAIN), 6 * 3600);
+    let text = due(&play).text;
+    assert!(
+        text.contains(&format!("\nNo answer in step 1 (facts): {names}.\n")),
+        "{text}"
+    );
 }
 
 /// Play a talk of 4 seats to its end, and look at the cards of each step. If `has_texts` is false,

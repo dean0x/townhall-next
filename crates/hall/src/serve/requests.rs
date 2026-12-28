@@ -16,7 +16,7 @@ use tokio::sync::Semaphore;
 
 use crate::door::{self, Access, Needs};
 use crate::store::{self, Loaded, Store};
-use crate::wire::{Command, ReadItem, Response, Source};
+use crate::wire::{Command, Limit, ReadItem, Response, Source};
 use crate::writer::{
     self, Active, Answer, Answered, Ask, Call, NewTalk, Request, Snapshot, Writer,
 };
@@ -196,7 +196,14 @@ impl Dispatch {
             Answered::Opened(open) => Ok(opened(open)),
             Answered::View(view) => output(*view),
             Answered::Act(Reply::Refused(Refusal::Code), _) => Err(Refused::Code),
-            Answered::Act(reply, saved) => receipt(&saved, reply, who),
+            Answered::Act(reply, saved) => {
+                let response = receipt(&saved, reply, who)?;
+                Ok(match reply {
+                    Reply::Refused(Refusal::Full) => response.with_limit(Limit::Seat),
+                    Reply::Refused(Refusal::TalkFull) => response.with_limit(Limit::Talk),
+                    _ => response,
+                })
+            }
         }
     }
 
@@ -225,6 +232,7 @@ impl Dispatch {
                 options,
                 seats,
                 width,
+                groups,
                 ruling,
                 stay,
                 again,
@@ -238,7 +246,8 @@ impl Dispatch {
                             question,
                             options,
                             seats,
-                            width,
+                            width: width.unwrap_or(default_width(seats)),
+                            groups: groups.unwrap_or(1),
                             ruling,
                             stay,
                             again,
@@ -628,6 +637,24 @@ pub enum Who {
 
 /// The answer to a runner.
 fn relayed(saved: &Loaded, reply: Reply, code: &str) -> Result<Response> {
+    match reply {
+        Reply::Refused(Refusal::Full) => {
+            return Ok(Response::text(
+                reply.exit(),
+                "Not saved. The seat has reached its limit.",
+            ));
+        }
+        Reply::Refused(Refusal::TalkFull) => {
+            return Ok(Response::text(
+                reply.exit(),
+                format!(
+                    "Not saved. The talk has reached its limit. Run hall stop {}.",
+                    saved.talk.id().as_str()
+                ),
+            ));
+        }
+        _ => (),
+    }
     let viewer = saved
         .talk
         .act_seat(code, &saved.key)
@@ -637,6 +664,11 @@ fn relayed(saved: &Loaded, reply: Reply, code: &str) -> Result<Response> {
         response.data = Some(json!({"entry":id}));
     }
     Ok(response)
+}
+
+/// With 5 agents at a time, a step of a large talk would take too many rounds.
+fn default_width(seats: u16) -> u16 {
+    if seats > 50 { 16 } else { 5 }
 }
 
 /// The answer has data only if a runner has work to do.
@@ -660,7 +692,7 @@ fn can_run(saved: &Loaded) -> Result<Response> {
         ));
     }
     let mut response = Response::text(0, format!("{id} is open. Run hall due {id}."));
-    response.data = Some(json!({"seats":roster.seats.len()}));
+    response.data = Some(json!({"seats":roster.seats.len(),"width":roster.width}));
     Ok(response)
 }
 
@@ -707,6 +739,13 @@ fn opened(open: writer::Opened) -> Response {
     }
     if let Some((role, seat)) = open.single {
         text.push_str(&format!("{seat} is the {role}.\n"));
+    }
+    if open.groups > 1 {
+        text.push_str(&format!(
+            "The seats are in {} blind groups. The hall keeps discussions in their groups until the last vote ends.\n\
+             A seat word lets you read that seat's card, with its group's discussion. To stay blind, do not use the seat words yourself.\n",
+            open.groups
+        ));
     }
     text.push_str(&extent(open.extent));
     text.push_str(&format!("Run hall watch {talk}.\n"));

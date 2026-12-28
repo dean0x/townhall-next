@@ -19,7 +19,7 @@ use hall_core::entry::{
 };
 use hall_core::format::Format;
 use hall_core::integrity::{body_sum, format_sum, row_sum, talk_sum};
-use hall_core::talk::{self, MAIN, Payload, RULES, Talk};
+use hall_core::talk::{self, MAIN, MOST_BYTES, MOST_ROWS, Payload, RULES, Talk};
 use rusqlite::{Connection, OpenFlags as Flags, OptionalExtension, config::DbConfig, params};
 use thiserror::Error;
 
@@ -28,8 +28,8 @@ use crate::host;
 const NAME: &str = "hall.db";
 const STAGE: &str = ".hall.db.stage";
 const VERSION: i64 = 1;
-const MAX_ROWS: i64 = 100_000;
-const MAX_FIELD: usize = 1024 * 1024;
+const MAX_ROWS: i64 = MOST_ROWS as i64;
+const MAX_FIELD: usize = MOST_BYTES;
 const MAX_SQL_FIELD: i32 = 1024 * 1024;
 const FLAGS: Flags = Flags::SQLITE_OPEN_NOFOLLOW.union(Flags::SQLITE_OPEN_NO_MUTEX);
 const READ: Flags = FLAGS.union(Flags::SQLITE_OPEN_READ_ONLY);

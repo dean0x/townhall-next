@@ -14,13 +14,13 @@ const REVIEW: &str = include_str!("../formats/review.toml");
 
 /// Each file with its name, its seats and its number of steps.
 const FILES: [(&str, &str, (u16, u16), usize); 7] = [
-    ("decision", DECISION, (3, 50), 6),
+    ("decision", DECISION, (3, 500), 6),
     ("review", REVIEW, (3, 14), 3),
     ("devil", include_str!("../formats/devil.toml"), (3, 14), 3),
     (
         "forecast",
         include_str!("../formats/forecast.toml"),
-        (3, 50),
+        (3, 500),
         4,
     ),
     ("cause", include_str!("../formats/cause.toml"), (3, 50), 5),
@@ -293,6 +293,7 @@ close = {{ when = "all", need = 1, limit = "5m", short = "stop" }}
             Problem::Discussion,
             DECISION,
             &[
+                ("[3, 500]", "[3, 50]"),
                 (discuss, "who = \"member\""),
                 ("max = 2, chars = 300", "max = 1, chars = 50"),
                 ("\"debts\", chars = 300", "\"debts\", chars = 50"),
@@ -330,6 +331,12 @@ close = {{ when = "all", need = 1, limit = "5m", short = "stop" }}
             Problem::CardTooLong,
             REVIEW,
             &[("chars = 400", "chars = 415")],
+        ),
+        // The mark has more signs if a talk has 100 seats or more.
+        (
+            Problem::CardTooLong,
+            DECISION,
+            &[("max = 3, chars = 300", "max = 3, chars = 600")],
         ),
         // The seal: no card and no answer names a vote.
         (
@@ -371,6 +378,11 @@ close = {{ when = "all", need = 1, limit = "5m", short = "stop" }}
         .collect();
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 
+    let long_facts = ("max = 3, chars = 300", "max = 3, chars = 600");
+    assert_eq!(
+        check(&changed(DECISION, &[long_facts, ("[3, 500]", "[3, 99]")])),
+        []
+    );
     // The same ruling at the end is right, and so is a step between two others.
     assert_eq!(
         check(&changed(
@@ -412,6 +424,7 @@ fn numbers(seats: u16, options: usize) -> Numbers {
         options,
         distinct: options,
         ruling: false,
+        groups: 1,
     }
 }
 
@@ -423,9 +436,18 @@ fn open_takes_only_numbers_that_fit_the_format() {
     let length = Format::parse(LENGTH).unwrap();
     let many = changed(SURVEY, &[("max = 2", "max = 7")]);
     let needy = changed(SURVEY, &[("need = 1", "need = 3")]);
+    let large = changed(DECISION, &[("[3, 500]", "[3, 5000]")]);
     let no_deal = changed(ROUTES, &[("deal  = \"route\"\n", "")]);
     let at = |seats, options| numbers(seats, options);
     let width = |width| Numbers { width, ..at(3, 0) };
+    let groups = |seats, groups| Numbers {
+        groups,
+        ..at(seats, 0)
+    };
+    // A second collect step comes after the discussion.
+    let collect = step("more", "more").replace("walker", "member");
+    let last_vote = "[[step]]\nname  = \"last_vote\"";
+    let late = changed(DECISION, &[(last_vote, &(collect + last_vote))]);
     let ruling = |seats, options| Numbers {
         ruling: true,
         ..at(seats, options)
@@ -436,10 +458,10 @@ fn open_takes_only_numbers_that_fit_the_format() {
     };
     let seats = |low, high| Err(OpenFault::Seats { low, high });
     let cases: &[(&Format, Numbers, Result<(), OpenFault>)] = &[
-        (&decision, at(2, 0), seats(3, 50)),
+        (&decision, at(2, 0), seats(3, 500)),
         (&decision, at(3, 0), Ok(())),
-        (&decision, ruling(50, 12), Ok(())),
-        (&decision, at(51, 0), seats(3, 50)),
+        (&decision, ruling(500, 12), Ok(())),
+        (&decision, at(501, 0), seats(3, 500)),
         // The one warden is a seat too.
         (&survey, at(2, 0), seats(3, 7)),
         (&survey, at(3, 0), Ok(())),
@@ -449,6 +471,16 @@ fn open_takes_only_numbers_that_fit_the_format() {
         (&decision, width(1), Ok(())),
         (&decision, width(50), Ok(())),
         (&decision, width(51), Err(OpenFault::Width)),
+        (&decision, groups(5, 2), Err(OpenFault::Groups)),
+        (&decision, groups(6, 2), Ok(())),
+        (&decision, groups(8, 3), Err(OpenFault::Groups)),
+        (&decision, groups(9, 3), Ok(())),
+        (&decision, groups(50, 0), Err(OpenFault::Groups)),
+        (&decision, groups(50, 4), Err(OpenFault::Groups)),
+        // One seat discusses for all.
+        (&survey, groups(7, 2), Err(OpenFault::NoGroups)),
+        (&late, groups(9, 2), Err(OpenFault::NoGroups)),
+        (&late, groups(9, 1), Ok(())),
         (&survey, ruling(3, 0), Err(OpenFault::NoRuling)),
         (&survey, at(3, 1), Err(OpenFault::NoOptions)),
         (&length, at(3, 1), Err(OpenFault::NoOptions)),
@@ -468,6 +500,8 @@ fn open_takes_only_numbers_that_fit_the_format() {
             Err(OpenFault::ManyOptions { seats: 8, most: 4 }),
         ),
         (&no_deal, at(4, 12), Ok(())),
+        (&large, at(2_000, 0), Ok(())),
+        (&large, at(5_000, 0), Err(OpenFault::Rows { seats: 5_000 })),
         (
             &decision,
             equal(13, 1),
@@ -496,8 +530,29 @@ fn open_takes_only_numbers_that_fit_the_format() {
 }
 
 #[test]
+fn only_a_format_with_a_panel_that_discusses_takes_groups() {
+    let takes_groups = |name: &&str| {
+        let two = Numbers {
+            groups: 2,
+            ..numbers(12, if *name == "debate" { 2 } else { 0 })
+        };
+        open(&Format::builtin(name).unwrap(), &two) == Ok(())
+    };
+    let names: Vec<_> = Format::names().filter(takes_groups).collect();
+    assert_eq!(names, ["decision", "forecast", "cause"]);
+}
+
+#[test]
 fn a_refusal_of_open_says_what_to_change() {
     for (fault, text) in [
+        (
+            OpenFault::NoGroups,
+            "This format takes no groups. Run hall open again without --groups.",
+        ),
+        (
+            OpenFault::Groups,
+            "A talk has 1 to 3 groups, with at least 3 seats in each. Run hall open again with other numbers after --seats and --groups.",
+        ),
         (
             OpenFault::Seats { low: 3, high: 14 },
             "This format takes 3 to 14 seats. Run hall open again with a number from 3 to 14 after --seats.",
@@ -505,6 +560,10 @@ fn a_refusal_of_open_says_what_to_change() {
         (
             OpenFault::ManyOptions { seats: 5, most: 2 },
             "With 5 seats, this format takes at most 2 options. Run hall open again with fewer.",
+        ),
+        (
+            OpenFault::Rows { seats: 5_000 },
+            "With 5000 seats, a step of this talk can be too long to save. Run hall open again with fewer seats.",
         ),
         (
             OpenFault::Items {

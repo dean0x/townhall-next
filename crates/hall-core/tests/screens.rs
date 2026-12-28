@@ -58,6 +58,7 @@ fn open(seats: u16, question: &str, options: &[&str]) -> Talk {
                 seats,
                 width: 5,
                 ruling: false,
+                groups: 1,
                 stay: false,
                 again: false,
                 door: Door::Terminal
@@ -313,6 +314,7 @@ impl Fixture {
                     seats,
                     width: 5,
                     ruling: false,
+                    groups: 1,
                     stay: false,
                     again: false,
                     door: Door::Terminal
@@ -473,6 +475,7 @@ fn start(eligible: &[u16], choices: &[u64]) -> Start {
         facts: Deal::default(),
         debts: vec![],
         discussion: vec![],
+        more: vec![],
     }
 }
 

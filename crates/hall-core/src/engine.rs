@@ -12,12 +12,12 @@ use crate::entry::{
     TrackId,
 };
 use crate::format::{
-    Count, Effect, Form, Format, Maximum, Role, Say as SayRule, Short, Step, StepKind, Use,
+    Count, Effect, Form, Format, Maximum, Role, Say as SayRule, Scope, Short, Step, StepKind, Use,
 };
 use crate::pick::{self, Fact};
 use crate::talk::{
     self, Act, ApplyError, Close, Deal, Debt, Lap, MAIN, OptionLine, Order, Outcome, Payload,
-    ResultData, Roster, SLOT, Saved, Shown, Start, Talk, record,
+    ResultData, Roster, SLOT, Saved, SeatLog, Shown, Start, Talk, record,
 };
 use crate::text::{
     self, Answer, AnswerError, AnswerInput, CheckedAnswer, Fault, Field, OptionId, Rest, Target,
@@ -37,6 +37,8 @@ pub struct Open<'a> {
     pub options: &'a [&'a str],
     pub seats: u16,
     pub width: u16,
+    /// The number of blind groups, or 1.
+    pub groups: u16,
     pub ruling: bool,
     pub stay: bool,
     pub again: bool,
@@ -140,6 +142,7 @@ pub enum Refusal {
         newest: u32,
     },
     OrderStep,
+    SealedCollectRestart,
     OrdersFull,
     Retire,
     LeadRestart,
@@ -148,7 +151,10 @@ pub enum Refusal {
     },
     NoRuling,
     NotDue,
+    /// The seat has no row left.
     Full,
+    /// The talk has no row left for a seat or an order.
+    TalkFull,
     Open,
 }
 
@@ -162,7 +168,7 @@ impl Refusal {
             | Self::NoSeat
             | Self::NoTalk => 2,
             Self::NewOrder { .. } => 4,
-            Self::Full => 5,
+            Self::Full | Self::TalkFull => 5,
             Self::Ended(Outcome::Stopped) => 6,
             _ => 3,
         }
@@ -284,6 +290,8 @@ pub struct Card<'a> {
     pub place: Place,
     pub order: u32,
     pub plan: &'a Start,
+    /// The deal of the group of this seat.
+    pub deal: &'a Deal,
     pub facts: &'a [EntryNo],
     pub debts: Vec<&'a Debt>,
     pub code: Option<String>,
@@ -332,6 +340,7 @@ impl Talk {
         let log = self.seats.get(&seat)?;
         let lap = self.lap(track)?;
         let plan = self.start(lap)?;
+        let deal = plan.deal(self.roster()?.group(seat))?;
         let step = step(self, lap.place.step)?;
         let current = lap.latest.get(&(seat, SLOT.into()));
         let previous = current.and_then(|act| self.entry(act.first));
@@ -378,7 +387,8 @@ impl Talk {
             place: lap.place,
             order: self.order,
             plan,
-            facts: plan.facts.by_seat.get(&seat).map_or(&[], Vec::as_slice),
+            deal,
+            facts: deal.by_seat.get(&seat).map_or(&[], Vec::as_slice),
             debts: plan.debts.iter().filter(|debt| debt.seat == seat).collect(),
             code: if step.is_ruling() { None } else { code },
             due,
@@ -386,6 +396,18 @@ impl Talk {
             own_first,
             first_superseded,
         })
+    }
+
+    /// Whether this seat owes an answer now. A wait asks it after each change.
+    pub fn is_due(&self, track: TrackId, seat: SeatId) -> Option<bool> {
+        let lap = self.lap(track)?;
+        let plan = self.start(lap)?;
+        let is_active = lap.close.is_none() && self.result(track).is_none();
+        Some(
+            is_active
+                && plan.eligible.contains(&seat)
+                && !lap.latest.contains_key(&(seat, SLOT.into())),
+        )
     }
 
     pub fn due(&self, track: TrackId) -> Option<Due> {
@@ -461,6 +483,10 @@ impl Talk {
     }
 
     pub fn close_for(&self, place: Place) -> Option<&Close> {
+        if let Some(lap) = self.round(place) {
+            return self.closed(lap);
+        }
+        // A restart takes a round out of the state, so only its rows are left.
         self.entries().rev().find_map(|entry| {
             if entry.row.place == place
                 && let Payload::Close(close) = &entry.row.data.value
@@ -473,14 +499,56 @@ impl Talk {
     }
 
     pub fn in_force(&self, place: Place) -> bool {
-        self.tracks
-            .get(&place.track)
-            .and_then(|t| t.laps.get(&(place.step, place.lap)))
-            .is_some_and(|l| l.place == place)
+        self.round(place).is_some()
+    }
+
+    fn round(&self, place: Place) -> Option<&Lap> {
+        let laps = &self.tracks.get(&place.track)?.laps;
+        let lap = laps.get(&(place.step, place.lap))?;
+        (lap.place == place).then_some(lap)
     }
 
     pub fn ballots_released(&self, track: TrackId) -> bool {
         self.result(track).is_some()
+    }
+
+    /// A card may come again without a page row, but its answer still needs room.
+    pub fn refuse_page(&self, track: TrackId, seat: SeatId) -> Option<Refusal> {
+        let log = self.seats.get(&seat)?;
+        let lap = self.lap(track)?;
+        let answer = if self.is_due(track, seat)? {
+            self.answer_rows(lap, seat)?
+        } else {
+            0
+        };
+        let most = self.seat_rows();
+        self.refuse_rows(log, 1 + answer, most)?;
+        let has_page = log.shown.iter().filter_map(|&n| self.entry(n)).any(|row| {
+            row.row.place == lap.place
+                && row.row.ord == self.order
+                && matches!(&row.row.data.value, Payload::Shown(page) if answer == 0 || page.act_card)
+        });
+        self.refuse_rows(log, usize::from(!has_page) + answer, most)
+    }
+
+    fn answer_rows(&self, lap: &Lap, seat: SeatId) -> Option<usize> {
+        let plan = self.start(lap)?;
+        let step = step(self, lap.place.step)?;
+        Some(
+            step.rules(lap.place.lap)
+                .filter(|rule| matches!(rule.form, Form::Text { .. }))
+                .fold(1, |most, rule| most.max(text_rows(rule, plan, seat))),
+        )
+    }
+
+    fn refuse_rows(&self, log: &SeatLog, more: usize, most: usize) -> Option<Refusal> {
+        if more == 0 {
+            None
+        } else if log.rows + more > most {
+            Some(Refusal::Full)
+        } else {
+            self.is_full(more).then_some(Refusal::TalkFull)
+        }
     }
 
     pub(crate) fn reopen_step(&self, track: TrackId) -> Option<&Step> {
@@ -712,12 +780,12 @@ impl Tx<'_> {
             options: options.len(),
             distinct,
             ruling: open.ruling,
+            groups: open.groups,
         };
         if let Err(fault) = check::open(f, &numbers) {
             return Ok(Refusal::Numbers(fault).into());
         }
-        let extent =
-            extent(f, open.seats, distinct, open.width, open.ruling).ok_or(ApplyError::Rules)?;
+        let extent = extent(f, &numbers).ok_or(ApplyError::Rules)?;
         let limits = extent
             .time
             .checked_add(extent.ruling)
@@ -731,6 +799,7 @@ impl Tx<'_> {
             run_limit: f.limit().max(limits),
             format_sum: crate::integrity::format_sum(f.source().as_bytes()),
             sides: BTreeMap::new(),
+            groups: open.groups,
         };
         let place = Place {
             track: MAIN,
@@ -792,6 +861,10 @@ impl Tx<'_> {
         }) {
             return Ok(Refusal::Form.into());
         }
+        let log = self.talk.seats.get(&seat).ok_or(ApplyError::Row)?;
+        if let Some(refusal) = self.talk.refuse_rows(log, 1, self.talk.seat_rows()) {
+            return Ok(refusal.into());
+        }
         let place = self.present(track)?;
         let n = self.push(
             place,
@@ -819,20 +892,33 @@ impl Tx<'_> {
         let Some(log) = self.talk.seats.get(&seat) else {
             return Ok(Refusal::NoSeat.into());
         };
-        if let Some(&n) = log.shown.iter().find(|&&n| {
+        let previous = log.shown.iter().copied().find(|&n| {
             self.talk.entry(n).is_some_and(|row| {
                 row.row.place == place
                     && row.row.ord == order
-                    && row.row.data.value == Payload::Shown(shown.clone())
+                    && matches!(&row.row.data.value, Payload::Shown(page) if *page == shown)
             })
-        }) {
-            return Ok(Reply::Shown(n));
-        }
-        if shown.ids.len() > 200 || shown.ids.iter().any(|&id| self.talk.entry(id).is_none()) {
+        });
+        if previous.is_none()
+            && (shown.ids.len() > 200 || shown.ids.iter().any(|&id| self.talk.entry(id).is_none()))
+        {
             return Ok(Refusal::Form.into());
         }
-        if log.rows >= if shown.act_card { 200 } else { 150 } {
-            return Ok(Refusal::Full.into());
+        let page = usize::from(previous.is_none());
+        let most = self.talk.seat_rows();
+        let (more, most) = if shown.act_card {
+            let lap = self.talk.round(place).ok_or(ApplyError::Row)?;
+            let answer = self.talk.answer_rows(lap, seat).ok_or(ApplyError::Rules)?;
+            (page + answer, most)
+        } else {
+            // Pages to read leave room for acts and their cards.
+            (page, most / 4 * 3)
+        };
+        if let Some(refusal) = self.talk.refuse_rows(log, more, most) {
+            return Ok(refusal.into());
+        }
+        if let Some(n) = previous {
+            return Ok(Reply::Shown(n));
         }
         let n = self.push(
             place,
@@ -890,10 +976,18 @@ pub struct Extent {
     pub ruling: Duration,
 }
 
-fn extent(format: &Format, seats: u16, given: usize, width: u16, ruling: bool) -> Option<Extent> {
+fn extent(format: &Format, numbers: &Numbers) -> Option<Extent> {
+    let &Numbers {
+        seats,
+        width,
+        distinct,
+        ruling,
+        groups,
+        ..
+    } = numbers;
     let mut extent = Extent::default();
     for step in format.steps() {
-        let asked = format.asked(step, seats, given)?;
+        let asked = format.asked(step, seats, distinct, groups)?;
         let rounds = u32::from(format.rounds(step));
         let limit = step_limit(step, asked, width).checked_mul(rounds)?;
         if !step.is_ruling() {
@@ -910,13 +1004,15 @@ impl Talk {
     pub fn extent(&self) -> Option<Extent> {
         let roster = self.roster()?;
         let seats = u16::try_from(roster.seats.len()).ok()?;
-        extent(
-            self.format(),
+        let numbers = Numbers {
             seats,
-            distinct_given(self),
-            roster.width,
-            roster.ruling,
-        )
+            width: roster.width,
+            options: self.given.len(),
+            distinct: distinct_given(self),
+            ruling: roster.ruling,
+            groups: roster.groups,
+        };
+        extent(self.format(), &numbers)
     }
 
     /// The role with one seat, and this seat.
@@ -1016,8 +1112,12 @@ impl Tx<'_> {
             .iter()
             .map(|part| part.body.map_or(0, str::len))
             .sum::<usize>();
-        if log.rows + parts.len() > 200 || log.bytes + bytes > 1024 * 1024 {
+        if log.bytes + bytes > 1024 * 1024 {
             return Ok(Refusal::Full.into());
+        }
+        let most = self.talk.seat_rows();
+        if let Some(refusal) = self.talk.refuse_rows(log, parts.len(), most) {
+            return Ok(refusal.into());
         }
         let first = self.talk.next_no()?;
         for (n, part) in parts.into_iter().enumerate() {
@@ -1075,6 +1175,21 @@ impl Tx<'_> {
             Ok(text) => text.as_str(),
             Err(e) => return Ok(Refusal::Answer(e).into()),
         };
+        if self.talk.discussion_started(input.track)
+            && !self.talk.ballots_released(input.track)
+            && self.talk.roster().ok_or(ApplyError::Row)?.groups > 1
+            && input.from.is_some_and(|name| {
+                self.talk
+                    .format()
+                    .steps()
+                    .iter()
+                    .any(|def| def.name == name && def.kind == StepKind::Collect)
+            })
+        {
+            // A refused order saves no rows. The clock can close the step separately.
+            self.drafts.clear();
+            return Ok(Refusal::SealedCollectRestart.into());
+        }
         let same = self.talk.order_with_text(body);
         if end.is_none()
             && let Some((order, entry)) = same
@@ -1135,6 +1250,9 @@ impl Tx<'_> {
             if lines >= 12 || chars + printed_chars(body) > 1500 {
                 return Ok(Refusal::OrdersFull.into());
             }
+        }
+        if self.talk.is_full(1) {
+            return Ok(Refusal::TalkFull.into());
         }
         let voided = restart.map_or(0, |s| {
             track
@@ -1307,6 +1425,9 @@ impl Tx<'_> {
         if !self.talk.can_be_silent(lap, input.seat) {
             return Ok(Refusal::NotDue.into());
         }
+        if self.talk.is_full(1) {
+            return Ok(Refusal::TalkFull.into());
+        }
         let n = self.push(
             place,
             self.talk.order,
@@ -1362,6 +1483,13 @@ fn printed_chars(text: &str) -> usize {
         .map(|line| text::escape(line).chars().count() + 1)
         .sum::<usize>()
         .saturating_sub(1)
+}
+
+fn text_rows(rule: &SayRule, plan: &Start, seat: SeatId) -> usize {
+    match rule.max {
+        Maximum::Fixed(n) => usize::from(n),
+        Maximum::Debts => plan.debts.iter().filter(|d| d.seat == seat).count(),
+    }
 }
 
 struct Part<'a> {
@@ -1455,10 +1583,7 @@ fn checked_act<'a>(
         }
         (Form::Number { .. }, _) => Err(Fault::Number.into()),
         (Form::Text { chars, to, effect }, Answer::Texts { parts, .. }) => {
-            let max = match rule.max {
-                Maximum::Fixed(n) => usize::from(n),
-                Maximum::Debts => plan.debts.iter().filter(|d| d.seat == code.seat).count(),
-            };
+            let max = text_rows(rule, plan, code.seat);
             if parts.is_empty() || parts.len() > max {
                 return Err(Fault::ManyTexts(max).into());
             }
@@ -1549,7 +1674,14 @@ fn named(
         }
         Target::Entry(id) => id,
     };
-    let row = &talk.entry(id)?.row;
+    let entry = talk.entry(id)?;
+    let row = &entry.row;
+    if let Some(group) = talk.late_collect_group(entry)
+        && !talk.ballots_released(row.place.track)
+        && group != talk.roster()?.group(code.seat)
+    {
+        return None;
+    }
     let fits =
         matches!(&row.action, Action::Say { kind: k, .. } if k == kind) && talk.in_force(row.place);
     let given = if owed {
@@ -1749,19 +1881,27 @@ fn make_start(
         .copied()
         .filter(|seat| restarted || !silent(talk, place, *seat))
         .collect();
-    if holds.is_empty() {
+    let asked = u16::try_from(eligible.len()).map_err(|_| ApplyError::Rules)?;
+    // A vote with fewer ballots than it needs ends the talk, so a few seats do not close it alone.
+    let least = if def.kind == StepKind::Vote {
+        def.close.need.required(asked)
+    } else {
+        1
+    };
+    if holds.len() < usize::from(least) {
         holds.clone_from(&eligible);
     }
     let voters = if def.is_ruling() {
         u16::from(roster.ruling)
     } else {
-        u16::try_from(eligible.len()).map_err(|_| ApplyError::Rules)?
+        asked
     };
     let limit = step_limit(def, voters, roster.width);
     let discussion = texts(talk, place.track, |kind| {
         matches!(talk.format().use_of(kind), Some(Use::Against | Use::Answer))
     });
-    let facts = make_deal(talk, place, def, &eligible, &discussion, seed)?;
+    let mut deals = group_deals(talk, place, &eligible, &discussion, seed)?.into_iter();
+    let facts = deals.next().ok_or(ApplyError::Row)?;
     Ok(Start {
         lot,
         eligible,
@@ -1771,7 +1911,33 @@ fn make_start(
         facts,
         debts,
         discussion,
+        more: deals.collect(),
     })
+}
+
+/// The facts on a card can show what a discussion names, so each group has a deal of its own.
+fn group_deals(
+    talk: &Talk,
+    place: Place,
+    eligible: &[SeatId],
+    discussion: &[EntryNo],
+    seed: &[u8; 32],
+) -> Result<Vec<Deal>, ApplyError> {
+    let def = step(talk, place.step).ok_or(ApplyError::Rules)?;
+    let roster = talk.roster().ok_or(ApplyError::Row)?;
+    (1..=roster.groups)
+        .map(|group| {
+            let is_member = |seat: &SeatId| roster.group(*seat) == group;
+            let readers: Vec<_> = eligible.iter().copied().filter(is_member).collect();
+            let wrote = |id: &EntryNo| {
+                talk.entry(*id)
+                    .and_then(row_seat)
+                    .is_some_and(|s| is_member(&s))
+            };
+            let texts: Vec<_> = discussion.iter().copied().filter(wrote).collect();
+            make_deal(talk, place, def, &readers, &texts, seed)
+        })
+        .collect()
 }
 
 /// The lot of all seats of the role, and the seats that the first round of a step asks.
@@ -1783,17 +1949,35 @@ fn asked_seats(
 ) -> Result<(Vec<SeatId>, Vec<SeatId>), ApplyError> {
     let roster = talk.roster().ok_or(ApplyError::Row)?;
     let n = u16::try_from(roster.seats.len()).map_err(|_| ApplyError::Rules)?;
-    let take = talk
-        .format()
-        .asked(def, n, distinct_given(talk))
-        .ok_or(ApplyError::Rules)?;
     let lot = pick::lot(
         seed,
         &domain("seats", place, None),
         roster.role_seats(talk.format(), def).iter().copied(),
         |s| u64::from(SeatId::get(s)),
     );
-    let asked = lot.iter().take(usize::from(take)).copied().collect();
+    if def.who.scope != Scope::Panel {
+        let take = talk
+            .format()
+            .asked(def, n, distinct_given(talk), roster.groups)
+            .ok_or(ApplyError::Rules)?;
+        let asked = lot.iter().take(usize::from(take)).copied().collect();
+        return Ok((lot, asked));
+    }
+    // There is one lot, and each group takes its own panel from it.
+    let role = talk.format().role(def).ok_or(ApplyError::Rules)?;
+    let mut asked = Vec::new();
+    for group in 1..=roster.groups {
+        let members = || {
+            lot.iter()
+                .copied()
+                .filter(|&seat| roster.group(seat) == group)
+        };
+        let size = u16::try_from(members().count())
+            .ok()
+            .and_then(|n| role.panel_size(n))
+            .ok_or(ApplyError::Rules)?;
+        asked.extend(members().take(usize::from(size)));
+    }
     Ok((lot, asked))
 }
 
@@ -2177,8 +2361,8 @@ fn texts(talk: &Talk, track: TrackId, is_wanted: impl Fn(&str) -> bool) -> Vec<E
         .collect()
 }
 
-/// Each text that the next round answers gets one seat of that round: the author of its target, or
-/// one by lot. With no such seat the text stays open.
+/// Each text that the next round answers gets one seat of that round, from the group of its writer:
+/// the author of its target, or one by lot. With no such seat the text stays open.
 fn assign_debts(
     talk: &Talk,
     place: Place,
@@ -2193,6 +2377,7 @@ fn assign_debts(
     let Some(kind) = def.rules(next.lap).find_map(SayRule::answers) else {
         return Ok(Vec::new());
     };
+    let roster = talk.roster().ok_or(ApplyError::Row)?;
     let seats = if next.step == place.step {
         plan.eligible.clone()
     } else {
@@ -2204,7 +2389,13 @@ fn assign_debts(
         if row_kind(row) != Some(kind) {
             continue;
         }
-        let writer = row_seat(row);
+        let writer = row_seat(row).ok_or(ApplyError::Row)?;
+        // The other groups do not see this text, so none of their seats can answer it.
+        let seats = seats
+            .iter()
+            .copied()
+            .filter(|&seat| roster.group(seat) == roster.group(writer))
+            .collect::<Vec<_>>();
         let author = row_target(row)
             .and_then(|target| talk.entry(target))
             .and_then(row_seat)
@@ -2213,7 +2404,7 @@ fn assign_debts(
             pick::lot(
                 seed,
                 &domain("debt", place, Some(id)),
-                seats.iter().copied().filter(|&seat| Some(seat) != writer),
+                seats.into_iter().filter(|&seat| seat != writer),
                 |s| u64::from(s.get()),
             )
         } else {

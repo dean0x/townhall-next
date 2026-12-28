@@ -128,6 +128,7 @@ fn open_refuses_numbers_that_do_not_fit_the_format_with_one_reason() {
             seats,
             width: 5,
             ruling,
+            groups: 1,
             stay: false,
             again: false,
             door: Door::Terminal,

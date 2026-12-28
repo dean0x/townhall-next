@@ -52,6 +52,17 @@ impl Play {
     }
 
     pub fn open_in(format: Format, seats: u16, ruling: bool, seed: u16, options: &[&str]) -> Self {
+        Self::open_groups(format, (seats, 1), ruling, seed, options)
+    }
+
+    /// A talk with this many seats, in this many blind groups.
+    pub fn open_groups(
+        format: Format,
+        (seats, groups): (u16, u16),
+        ruling: bool,
+        seed: u16,
+        options: &[&str],
+    ) -> Self {
         let mut play = Self {
             talk: Talk::new(
                 TalkId::parse("t9m1").unwrap_or_else(|| panic!("Invalid talk ID")),
@@ -68,6 +79,7 @@ impl Play {
             seats,
             width: 5,
             ruling,
+            groups,
             stay: false,
             again: false,
             door: Door::Terminal,

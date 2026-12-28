@@ -5,23 +5,31 @@ use std::collections::BTreeSet;
 use std::fmt;
 
 use crate::format::{
-    Count, Form, Format, Maximum, Need, ResultList, Role, Say, Step, StepKind, Use,
+    Count, Form, Format, Maximum, Need, ResultList, Role, Say, Scope, Step, StepKind, Use,
 };
 use crate::pick::{ALL_FACTS_UP_TO, FACTS_PER_CARD};
-use crate::talk::MOST_WIDTH;
+use crate::talk::{MOST_BYTES, MOST_GROUPS, MOST_WIDTH};
 use crate::text::MOST_LINES;
 
 pub(crate) const MOST_ITEMS: usize = 40;
 const MOST_OPTIONS: usize = 12;
 pub(crate) const OPTION_CHARS: usize = 400;
 const MOST_IN_DISCUSSION: u16 = 14;
+/// With fewer seats, an objection can find no other seat in its group.
+const LEAST_IN_GROUP: u16 = 3;
 /// The largest card of `review`, with 78 texts of eight lines.
 const CARD_CHARS: usize = 46_000;
 const TITLE_CHARS: usize = 50;
-/// The mark at the start of each line of a text, for example `e1234 s13 | `.
-const MARK_CHARS: usize = 12;
 /// The question, the brief, the first vote of the seat and the answer form. Orders come on top.
 const FRAME_CHARS: usize = 3_000;
+
+/// The bytes of the parts of a saved row, each with its comma. An entry number has six digits.
+const ID_BYTES: usize = 7;
+const SEAT_BYTES: usize = 6;
+/// One seat of a deal or a debt without its lists, or the points of one item.
+const PART_BYTES: usize = 64;
+/// The names of the fields and each single value.
+const ROW_BYTES: usize = 2_000;
 
 /// A rule that a format breaks.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -91,18 +99,22 @@ pub struct Numbers {
     /// Equal options count as one.
     pub distinct: usize,
     pub ruling: bool,
+    pub groups: u16,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OpenFault {
     Seats { low: u16, high: u16 },
     Width,
+    NoGroups,
+    Groups,
     NoRuling,
     NoOptions,
     FewOptions,
     ManyOptions { seats: u16, most: usize },
     Need { seats: u16 },
     Items { seats: u16, items: usize },
+    Rows { seats: u16 },
 }
 
 impl fmt::Display for OpenFault {
@@ -115,6 +127,13 @@ impl fmt::Display for OpenFault {
             Self::Width => write!(
                 f,
                 "The width is a number from 1 to {MOST_WIDTH}. Run hall open again with such a number after --width."
+            ),
+            Self::NoGroups => {
+                f.write_str("This format takes no groups. Run hall open again without --groups.")
+            }
+            Self::Groups => write!(
+                f,
+                "A talk has 1 to {MOST_GROUPS} groups, with at least {LEAST_IN_GROUP} seats in each. Run hall open again with other numbers after --seats and --groups."
             ),
             Self::NoRuling => {
                 f.write_str("This format has no ruling. Run hall open again without --ruling.")
@@ -137,6 +156,10 @@ impl fmt::Display for OpenFault {
                 f,
                 "With {seats} seats, a vote can have {items} texts to compare. The limit is {MOST_ITEMS}. Run hall open again with fewer seats."
             ),
+            Self::Rows { seats } => write!(
+                f,
+                "With {seats} seats, a step of this talk can be too long to save. Run hall open again with fewer seats."
+            ),
         }
     }
 }
@@ -149,6 +172,7 @@ pub fn open(format: &Format, numbers: &Numbers) -> Result<(), OpenFault> {
         options,
         distinct,
         ruling,
+        groups,
     } = numbers;
     let (low, high) = format.seat_range();
     if !(low..=high).contains(&seats) {
@@ -156,6 +180,14 @@ pub fn open(format: &Format, numbers: &Numbers) -> Result<(), OpenFault> {
     }
     if !(1..=MOST_WIDTH).contains(&width) {
         return Err(OpenFault::Width);
+    }
+    if groups != 1 && !takes_groups(format) {
+        return Err(OpenFault::NoGroups);
+    }
+    if !(1..=MOST_GROUPS).contains(&groups)
+        || groups > 1 && (seats - format.single_seats()) / groups < LEAST_IN_GROUP
+    {
+        return Err(OpenFault::Groups);
     }
     if ruling && !format.steps().iter().any(Step::is_ruling) {
         return Err(OpenFault::NoRuling);
@@ -170,9 +202,10 @@ pub fn open(format: &Format, numbers: &Numbers) -> Result<(), OpenFault> {
     if options > MOST_OPTIONS || distinct > most {
         return Err(OpenFault::ManyOptions { seats, most });
     }
-    let items = items(format, seats, distinct).ok_or(OpenFault::Need { seats })?;
+    let items = items(format, seats, distinct, groups).ok_or(OpenFault::Need { seats })?;
     let has_enough = |step: &Step| {
-        format.asked(step, seats, distinct).is_some_and(|asked| {
+        let asked = format.asked(step, seats, distinct, groups);
+        asked.is_some_and(|asked| {
             // Given options count for the need of the step that collects more of them.
             let answers = if step.close.given {
                 items
@@ -192,7 +225,71 @@ pub fn open(format: &Format, numbers: &Numbers) -> Result<(), OpenFault> {
     if items > MOST_ITEMS {
         return Err(OpenFault::Items { seats, items });
     }
+    if row_bytes(format, numbers).is_none_or(|bytes| bytes > MOST_BYTES) {
+        return Err(OpenFault::Rows { seats });
+    }
     Ok(())
+}
+
+/// The bytes that the largest start, close or result row of a talk can have. The lists of a row
+/// hold only entries of the present run, and each text stands at most one time in each list.
+pub fn row_bytes(format: &Format, numbers: &Numbers) -> Option<usize> {
+    let &Numbers {
+        seats,
+        options,
+        distinct,
+        groups,
+        ..
+    } = numbers;
+    let items = items(format, seats, distinct, groups)?;
+    let (mut texts, mut debts) = (options, 0);
+    for (index, step) in format.steps().iter().enumerate() {
+        for say in &step.say {
+            let Form::Text { to, .. } = &say.form else {
+                continue;
+            };
+            texts += match (say.max, to) {
+                (Maximum::Fixed(_), _) => texts_of(format, index, say, seats, groups)?,
+                (Maximum::Debts, Some(to)) => {
+                    let answers = fixed_texts(format, to, seats, groups)?;
+                    let asked = format.asked(step, seats, 0, groups)?;
+                    debts += answers * (PART_BYTES + usize::from(asked) * SEAT_BYTES);
+                    answers
+                }
+                (Maximum::Debts, None) => return None,
+            };
+        }
+    }
+    let (seats, groups) = (usize::from(seats), usize::from(groups));
+    let card = if seats > ALL_FACTS_UP_TO {
+        FACTS_PER_CARD
+    } else {
+        texts
+    };
+    // Each list of texts: the discussion, and for each group the lot, the named and the common ones.
+    let start = (1 + 3 * groups) * texts * ID_BYTES
+        + seats * (3 * SEAT_BYTES + PART_BYTES + card * ID_BYTES)
+        + items * PART_BYTES
+        + debts;
+    // The ballots stand in the count and in the view against it.
+    let tally = 2 * seats * ID_BYTES + 2 * items * PART_BYTES;
+    // The counted texts, and the same ones in a list for each group of equal texts.
+    let close = 3 * texts * ID_BYTES + tally + debts;
+    let result = texts * ID_BYTES + 2 * tally;
+    Some(ROW_BYTES + start.max(close).max(result))
+}
+
+/// Only a panel can discuss in groups. A text of a later collect step would carry the discussion of
+/// a group to the others.
+fn takes_groups(format: &Format) -> bool {
+    let is_discuss = |step: &&Step| step.kind == StepKind::Discuss;
+    let steps = || format.steps().iter();
+    steps()
+        .filter(is_discuss)
+        .any(|step| step.who.scope == Scope::Panel)
+        && !steps()
+            .skip_while(|step| !is_discuss(step))
+            .any(|step| step.kind == StepKind::Collect)
 }
 
 fn uses_kind_too_early(format: &Format) -> bool {
@@ -347,7 +444,7 @@ fn has_large_discussion(format: &Format) -> bool {
             .filter(|step| step.kind == StepKind::Discuss)
             .any(|step| {
                 format
-                    .asked(step, seats, 0)
+                    .asked(step, seats, 0, 1)
                     .is_none_or(|n| n > MOST_IN_DISCUSSION)
             })
     })
@@ -430,20 +527,21 @@ fn option_range(format: &Format, seats: u16) -> (usize, usize) {
     }
 }
 
-fn items(format: &Format, seats: u16, given: usize) -> Option<usize> {
+fn items(format: &Format, seats: u16, given: usize, groups: u16) -> Option<usize> {
     let Some(item) = format.item() else {
         return Some(0);
     };
     makers(format, item).try_fold(given, |sum, (index, say)| {
         let step = format.steps().get(index)?;
-        Some(sum + most_texts(say)? * usize::from(format.asked(step, seats, given)?))
+        let asked = format.asked(step, seats, given, groups)?;
+        Some(sum + most_texts(say)? * usize::from(asked))
     })
 }
 
 fn most_items(format: &Format, seats: u16) -> Option<usize> {
     let (least, most) = option_range(format, seats);
     (least..=most)
-        .map(|given| items(format, seats, given))
+        .map(|given| items(format, seats, given, 1))
         .try_fold(0, |most, n| Some(most.max(n?)))
 }
 
@@ -476,8 +574,8 @@ fn shown(format: &Format, kind: &str, seats: u16) -> Option<(usize, usize)> {
             (Maximum::Debts, Some(to)) if Some(to.as_str()) == format.item() => {
                 most_items(format, seats)?
             }
-            (Maximum::Debts, Some(to)) => fixed_texts(format, to, seats)?,
-            _ => texts_of(format, index, say, seats)?,
+            (Maximum::Debts, Some(to)) => fixed_texts(format, to, seats, 1)?,
+            _ => texts_of(format, index, say, seats, 1)?,
         };
         Some(sum.saturating_add(count))
     })?;
@@ -494,20 +592,25 @@ fn shown(format: &Format, kind: &str, seats: u16) -> Option<(usize, usize)> {
 }
 
 /// Each of these texts can get one answer. A kind that is an answer itself has no number.
-fn fixed_texts(format: &Format, kind: &str, seats: u16) -> Option<usize> {
+fn fixed_texts(format: &Format, kind: &str, seats: u16, groups: u16) -> Option<usize> {
     makers(format, kind).try_fold(0_usize, |sum, (index, say)| {
-        Some(sum.saturating_add(texts_of(format, index, say, seats)?))
+        Some(sum.saturating_add(texts_of(format, index, say, seats, groups)?))
     })
 }
 
-fn texts_of(format: &Format, index: usize, say: &Say, seats: u16) -> Option<usize> {
+fn texts_of(format: &Format, index: usize, say: &Say, seats: u16, groups: u16) -> Option<usize> {
     let step = format.steps().get(index)?;
     let rounds = say.lap.map_or_else(|| format.rounds(step), |_| 1);
     Some(
         most_texts(say)?
-            .saturating_mul(usize::from(format.asked(step, seats, 0)?))
+            .saturating_mul(usize::from(format.asked(step, seats, 0, groups)?))
             .saturating_mul(usize::from(rounds)),
     )
+}
+
+/// The mark at the start of each line of a text, for example `e1234 s13 | ` or `e12345 s130 | `.
+fn mark_chars(seats: u16) -> usize {
+    if seats < 100 { 12 } else { 14 }
 }
 
 fn card_chars(format: &Format, step: &Step, seats: u16) -> Option<usize> {
@@ -517,7 +620,7 @@ fn card_chars(format: &Format, step: &Step, seats: u16) -> Option<usize> {
         .try_fold(FRAME_CHARS, |sum, kind| {
             let (count, chars) = shown(format, kind, seats)?;
             Some(sum.saturating_add(
-                count.saturating_mul(chars + TITLE_CHARS + MOST_LINES * MARK_CHARS),
+                count.saturating_mul(chars + TITLE_CHARS + MOST_LINES * mark_chars(seats)),
             ))
         })
 }

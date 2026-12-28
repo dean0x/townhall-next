@@ -88,6 +88,28 @@ fn open(home: &Home) -> Value {
 }
 
 #[test]
+fn open_accepts_one_family_for_each_of_51_seats() {
+    let home = Home::new();
+    let _server = home.serve();
+    let names: Vec<_> = (1..=51).map(|n| format!("family-{n}")).collect();
+    let mut command = home.command(&["--json", "open", "decision", "Which road?", "--seats", "51"]);
+    for name in &names {
+        command.arg("--family").arg(format!("{name}=1"));
+    }
+
+    let opened = json(&output(&mut command), 0);
+    let seats = opened["data"]["seats"].as_array().unwrap();
+    let families: Vec<_> = seats.iter().map(|seat| seat["family"].as_str()).collect();
+    assert_eq!(
+        families,
+        names
+            .iter()
+            .map(|name| Some(name.as_str()))
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
 fn a_pass_saves_without_waiting_for_input_or_saving_it() {
     let home = Home::new();
     let _stop = home.stop_on_drop();
@@ -487,7 +509,7 @@ async fn watch_exits_quietly_if_its_output_pipe_closes() {
             .unwrap_or_else(|error| panic!("{error}"));
         let mut peer = BufReader::new(socket);
         peer.get_mut()
-            .write_all(b"{\"protocol\":2,\"version\":\"test\"}\n")
+            .write_all(b"{\"protocol\":3,\"version\":\"test\"}\n")
             .await
             .unwrap_or_else(|error| panic!("{error}"));
         let mut line = String::new();

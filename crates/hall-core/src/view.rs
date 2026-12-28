@@ -6,12 +6,12 @@ use std::time::Duration;
 
 use serde::Serialize;
 
-use crate::count::{self, JoinedLine, Spread, Tally};
+use crate::count::{self, Ballot, JoinedLine, Spread, Tally};
 use crate::engine::{Card, NoAnswer, Refusal, Reply};
 use crate::entry::{Action, Arrival, Author, EntryNo, Place, SeatId, TrackId};
 use crate::format::{Count, Form, Format, ResultList, Role, Say, Scope, Step, StepKind, Use};
 use crate::pick::ALL_FACTS_UP_TO;
-use crate::talk::{Debt, Order, Outcome, Payload, SLOT, Saved, Shown, Start, Talk};
+use crate::talk::{Deal, Debt, Order, Outcome, Payload, Roster, SLOT, Saved, Shown, Start, Talk};
 use crate::text::{AnswerError, Join, MOST_NUMBER, OptionId};
 
 const PAGE_LIMIT: usize = 6_000;
@@ -24,7 +24,10 @@ const SHORT_MARKS: &str =
 const FEW: usize = 5;
 /// What a ruling is. The runner shows it too.
 pub const RULING: &str = "A ruling is the final decision. A person, or an agent with the lead word, can choose each option, also one that is not at the top, or none.";
+/// With many seats, one text can come hundreds of times. A page takes 200 entries.
+const MOST_EQUAL: usize = 3;
 const SEAT_FULL: &str = "Not saved. The seat has reached its limit.";
+const TALK_FULL: &str = "Not saved. The talk has reached its limit.";
 const RELAY_START: &str = "You are one seat in a group decision. Read all of this. Then give one answer.\nYou have no command to run. The program that started you sends your answer.\n\n";
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -175,10 +178,38 @@ pub struct ResultData {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub facts_not_shown: Option<usize>,
     pub no_answer: Vec<NoAnswer>,
+    /// Only a talk with two or three groups has it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub groups: Option<GroupsData>,
     /// The count of a view with joins. Each other field has the saved count.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub joined: Option<Vec<JoinedLine>>,
     pub next: String,
+}
+
+/// The last vote, counted for each blind group.
+#[derive(Debug, Serialize)]
+pub struct GroupsData {
+    pub each: Vec<GroupData>,
+    /// Two groups do not have the same options at the top. Without a top there is no answer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub differ: Option<bool>,
+    /// The talk started again after a release, which shows each discussion to all.
+    pub could_read_each_other: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct GroupData {
+    pub group: u16,
+    /// The ballots of its seats that count.
+    pub ballots: usize,
+    /// More than one option is a tie. With no ballot there is none.
+    pub top: Vec<OptionId>,
+    /// The two numbers in the middle. Only a vote for a number has it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub middle: Option<(u64, u64)>,
+    /// A seat of the group answered in the discussion. A pass is an answer.
+    pub discussed: bool,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -262,6 +293,19 @@ mod seal {
     use crate::text::{self, OptionId};
     use std::collections::BTreeMap;
 
+    /// The texts that the discussion keeps from this viewer.
+    pub(super) fn hidden_texts(talk: &Talk, track: TrackId, viewer: Viewer) -> usize {
+        let is_hidden = |entry: &&Saved| {
+            let place = entry.row.place;
+            matches!(entry.row.data.value, Payload::Say(Act::Text { .. }))
+                && place.track == track
+                && (step(talk, place.step).is_some_and(|def| def.kind == StepKind::Discuss)
+                    || talk.late_collect_group(entry).is_some())
+                && visible(talk, track, viewer, entry).is_none()
+        };
+        talk.entries().filter(is_hidden).count()
+    }
+
     // Only visible can make the value that carries bodies or vote data.
     #[derive(Clone, Copy)]
     pub(super) struct Visible<'a>(&'a Saved);
@@ -281,9 +325,19 @@ mod seal {
         let show = match (&entry.row.action, &entry.row.data.value) {
             (Action::Say { key, arrival, .. }, Payload::Say(act)) => {
                 let def = step(talk, place.step)?;
+                let roster = talk.roster()?;
+                let is_member = match viewer {
+                    Viewer::Seat(seat) => roster.group(seat) == roster.group(key.seat),
+                    Viewer::Person | Viewer::Lead => roster.groups == 1,
+                };
                 // A pass in a vote stays sealed too.
                 if def.kind == StepKind::Vote || act.is_ballot() {
                     released() || (own(key.seat) && talk.run(track) == Some(place.run))
+                } else if talk.late_collect_group(entry).is_some() {
+                    is_member || released()
+                } else if def.kind == StepKind::Discuss && !is_member && !released() {
+                    // A late text and a pass stay in the group too.
+                    false
                 } else if def.kind == StepKind::Collect || *arrival == Arrival::Late {
                     own(key.seat) || talk.close_for(place).is_some()
                 } else {
@@ -323,6 +377,9 @@ mod seal {
                     .filter_map(|(&option, score)| (score == best).then_some(option))
                     .collect(),
             )
+        }
+        pub(super) fn late_collect_time(self, talk: &Talk) -> Option<i64> {
+            talk.late_collect_group(self.0).map(|_| self.0.row.at)
         }
         pub(super) fn printed(self) -> Option<String> {
             Some(text::print(
@@ -568,6 +625,9 @@ impl<'a> View<'a> {
             " (does not count)"
         };
         let mut text = format!("{id} {}{state}", crate::text::escape(entry.kind()));
+        if let Some(at) = entry.late_collect_time(self.talk) {
+            write!(text, " [saved at Unix time {at}]")?;
+        }
         if let Some(line) = vote_line(entry) {
             write!(text, ": {line}")?;
         }
@@ -626,6 +686,15 @@ impl<'a> View<'a> {
                 .filter(|e| e.result().is_none())
             {
                 text.push_str(&self.history_line(entry)?);
+            }
+            let hidden = seal::hidden_texts(self.talk, self.track, self.viewer);
+            if hidden > 0 {
+                let are = by_count(
+                    hidden,
+                    "text of the discussion is",
+                    "texts of the discussion are",
+                );
+                writeln!(text, "{hidden} {are} hidden until the last vote ends.")?;
             }
         }
         let next = self
@@ -870,9 +939,15 @@ impl View<'_> {
                 .ok_or(ViewError::Row)?;
             let panel = self.talk.start(lap).ok_or(ViewError::Row)?;
             if panel.eligible.contains(&seat) {
+                let roster = self.talk.roster().ok_or(ViewError::Row)?;
+                let group = roster.group(seat);
+                let members = panel
+                    .eligible
+                    .iter()
+                    .filter(|other| roster.group(**other) == group);
                 text = format!(
                     "You are seat {seat}, one of {} seats that discuss.",
-                    panel.eligible.len()
+                    members.count()
                 );
             }
         }
@@ -1069,19 +1144,49 @@ impl View<'_> {
 
     /// The material that the deal gives to this seat.
     fn facts(&self, blocks: &mut Vec<Block>, card: &Card<'_>, kind: &str) -> Result<(), ViewError> {
+        let facts = self.dealt_facts(card.deal, card.facts, kind)?;
+        let name = kind.to_uppercase();
+        for (first, tail) in [(true, ", read first"), (false, "")] {
+            let mut heading = format!("{name}S{tail}\n");
+            for fact in facts.iter().filter(|fact| fact.is_first == first) {
+                if fact.entry.target().is_some() {
+                    writeln!(heading, "{}", numbered(card.plan, fact.entry))?;
+                }
+                let mut block = Block::entry(&heading, fact.entry)?;
+                if fact.equal > 1 {
+                    let ids = list(&fact.ids, ", ");
+                    let more = match fact.equal - fact.ids.len() {
+                        0 => String::new(),
+                        rest => format!(" and {rest} more"),
+                    };
+                    writeln!(block.text, "{} equal {kind}s: {ids}{more}.", fact.equal)?;
+                }
+                block.ids.clone_from(&fact.ids);
+                blocks.push(block);
+                heading.clear();
+            }
+        }
+        if !facts.is_empty() {
+            blocks.push(Block::text("\n"));
+        }
+        Ok(())
+    }
+
+    /// Each text of the deal one time, with the equal ones. The texts to read first stand first.
+    fn dealt_facts(
+        &self,
+        deal: &Deal,
+        ids: &[EntryNo],
+        kind: &str,
+    ) -> Result<Vec<Fact<'_>>, ViewError> {
         let roster = self.talk.roster().ok_or(ViewError::Row)?;
-        let exclude_author = match self.viewer {
-            Viewer::Seat(seat) if roster.seats.len() > ALL_FACTS_UP_TO => Some(seat),
-            _ => None,
+        let is_own = |entry: Visible<'_>| {
+            entry
+                .seat()
+                .is_some_and(|seat| self.viewer == Viewer::Seat(seat))
         };
-        let priority: BTreeSet<_> = card
-            .plan
-            .facts
-            .named
-            .iter()
-            .chain(&card.plan.facts.common)
-            .copied()
-            .collect();
+        let has_own = roster.seats.len() <= ALL_FACTS_UP_TO;
+        let priority: BTreeSet<_> = deal.named.iter().chain(&deal.common).collect();
         let groups: Vec<_> = self
             .talk
             .tracks
@@ -1091,52 +1196,63 @@ impl View<'_> {
             .filter_map(|lap| self.talk.closed(lap))
             .flat_map(|close| &close.joined)
             .collect();
-        let mut shown = BTreeSet::new();
-        let name = kind.to_uppercase();
-        for (first, tail) in [(true, ", read first"), (false, "")] {
-            let mut heading = format!("{name}S{tail}\n");
-            for &id in card
-                .facts
-                .iter()
-                .filter(|id| priority.contains(id) == first)
-            {
-                if shown.contains(&id) {
-                    continue;
-                }
-                let Some(entry) = self.entry(id).filter(|entry| entry.kind() == kind) else {
+        let of_kind = |id: &EntryNo| self.entry(*id).filter(|entry| entry.kind() == kind);
+        let mut seen = BTreeSet::new();
+        let mut facts = Vec::new();
+        for is_first in [true, false] {
+            for id in ids.iter().filter(|id| priority.contains(id) == is_first) {
+                let Some(entry) = of_kind(id).filter(|_| seen.insert(*id)) else {
                     continue;
                 };
-                if entry.target().is_some() {
-                    writeln!(heading, "{}", numbered(card.plan, entry))?;
+                let group = groups.iter().find(|group| group.contains(id));
+                let group = group.map_or(&[][..], |group| group.as_slice());
+                seen.extend(group);
+                let mut others: Vec<_> = group
+                    .iter()
+                    .filter(|other| *other != id)
+                    .filter_map(of_kind)
+                    .filter(|other| has_own || !is_own(*other))
+                    .collect();
+                let equal = others.len() + 1;
+                if equal > MOST_EQUAL {
+                    // The texts that the discussion names come first, and the own ones last.
+                    others.sort_by_key(|other| (!priority.contains(&other.id()), is_own(*other)));
+                    others.truncate(MOST_EQUAL - 1);
                 }
-                let mut block = Block::entry(&heading, entry)?;
-                if let Some(group) = groups.iter().find(|group| group.contains(&id)) {
-                    block.ids.extend(group.iter().copied().filter(|&other| {
-                        other != id
-                            && self.entry(other).is_some_and(|entry| {
-                                entry.kind() == kind
-                                    && exclude_author.is_none_or(|seat| entry.seat() != Some(seat))
-                            })
-                    }));
-                    if block.ids.len() > 1 {
-                        writeln!(
-                            block.text,
-                            "{} equal {kind}s: {}.",
-                            block.ids.len(),
-                            list(&block.ids, ", ")
-                        )?;
-                    }
-                }
-                shown.extend(block.ids.iter().copied());
-                blocks.push(block);
-                heading.clear();
+                facts.push(Fact {
+                    entry,
+                    is_first,
+                    ids: [entry].into_iter().chain(others).map(Visible::id).collect(),
+                    equal,
+                });
             }
         }
-        if !shown.is_empty() {
-            blocks.push(Block::text("\n"));
-        }
-        Ok(())
+        Ok(facts)
     }
+
+    /// The texts of the deal that the card prints. An example names one of these.
+    fn printed_facts(
+        &self,
+        deal: &Deal,
+        ids: &[EntryNo],
+        kind: &str,
+    ) -> Result<Vec<Visible<'_>>, ViewError> {
+        let facts = self.dealt_facts(deal, ids, kind)?;
+        let printed: BTreeSet<_> = facts.iter().flat_map(|fact| &fact.ids).collect();
+        let printed = ids.iter().filter(|id| printed.contains(id));
+        Ok(printed.filter_map(|&id| self.entry(id)).collect())
+    }
+}
+
+/// A text of the material on a card.
+struct Fact<'a> {
+    entry: Visible<'a>,
+    /// The discussion names it, or each member of the group reads it.
+    is_first: bool,
+    /// The text and the equal ones that the card names.
+    ids: Vec<EntryNo>,
+    /// The number of equal texts, with this one.
+    equal: usize,
 }
 
 fn say_rule(def: &Step, lap: u16) -> Option<&Say> {
@@ -1164,17 +1280,23 @@ struct Example {
 impl View<'_> {
     /// A text on the card that an answer can name, and that this seat did not write. A seat with a
     /// position gets a text for another one.
-    fn target(&self, plan: &Start, facts: &[EntryNo], kind: &str) -> Option<EntryNo> {
+    fn target(
+        &self,
+        plan: &Start,
+        deal: &Deal,
+        ids: &[EntryNo],
+        kind: &str,
+    ) -> Result<Option<EntryNo>, ViewError> {
         let Viewer::Seat(seat) = self.viewer else {
-            return None;
+            return Ok(None);
         };
         let side = self.talk.side(seat);
-        facts.iter().copied().find(|&id| {
-            self.entry(id).is_some_and(|entry| {
-                let to = entry.target().and_then(|to| label(plan, to));
-                entry.kind() == kind && entry.seat() != Some(seat) && (side.is_none() || to != side)
-            })
-        })
+        let facts = self.printed_facts(deal, ids, kind)?;
+        let other = facts.into_iter().find(|entry| {
+            let to = entry.target().and_then(|to| label(plan, to));
+            entry.seat() != Some(seat) && (side.is_none() || to != side)
+        });
+        Ok(other.map(Visible::id))
     }
 
     fn is_item(&self, kind: &str) -> bool {
@@ -1222,8 +1344,11 @@ impl View<'_> {
                         format!("{kind} --to {}", self.dealt(def).or_else(first)?)
                     }
                     Some(to) => {
-                        let facts = plan.facts.by_seat.get(&seat)?;
-                        format!("{kind} --to {}", self.target(plan, facts, to)?)
+                        let group = self.talk.roster()?.group(seat);
+                        let deal = plan.deal(group)?;
+                        let ids = deal.by_seat.get(&seat)?;
+                        let target = self.target(plan, deal, ids, to).ok()?;
+                        format!("{kind} --to {}", target?)
                     }
                     None => kind.clone(),
                 };
@@ -1297,10 +1422,8 @@ fn template(view: &View<'_>, card: &Card<'_>, def: &Step) -> Result<Template, Vi
     let mut cite = "";
     // A card with nothing to name does not ask for it.
     if let Some(because) = &rule.because
-        && let Some(id) = card.facts.iter().find(|id| {
-            let entry = view.entry(**id);
-            entry.is_some_and(|entry| entry.kind() == because.kind)
-        })
+        && let facts = view.printed_facts(card.deal, card.facts, &because.kind)?
+        && let Some(id) = facts.first().map(|entry| entry.id())
     {
         cite = " --because ID";
         let kind = &because.kind;
@@ -1356,7 +1479,7 @@ fn template(view: &View<'_>, card: &Card<'_>, def: &Step) -> Result<Template, Vi
                     }
                     Some(to) => {
                         let example = view
-                            .target(card.plan, card.facts, to)
+                            .target(card.plan, card.deal, card.facts, to)?
                             .map(|id| format!(", for example {id}"))
                             .unwrap_or_default();
                         hint.insert_str(0, &format!("The ID after --to is one {to}{example}.\n"));
@@ -1670,6 +1793,9 @@ impl View<'_> {
             Reply::Refused(Refusal::Full) if request.word.is_some() => {
                 format!("{SEAT_FULL}\nStop here.\n")
             }
+            Reply::Refused(Refusal::TalkFull) if request.word.is_some() => {
+                format!("{TALK_FULL}\nStop here.\n")
+            }
             Reply::Refused(error) => {
                 let (message, next) = match error {
                     Refusal::Answer(error) => (self.wrong_answer(error, false), next()?),
@@ -1680,6 +1806,10 @@ impl View<'_> {
                     Refusal::Closed => ("Not saved. This step is closed.".into(), next()?),
                     Refusal::Ended(outcome) => (format!("This talk ended: {}.", outcome.name()), result()),
                     Refusal::OrderStep => (self.wrong_step(), self.reopen_command().unwrap_or_else(|| format!("hall due {}", self.name()))),
+                    Refusal::SealedCollectRestart => (
+                        "Not saved. The groups could read each other if this step starts again.".into(),
+                        format!("hall order \"TEXT\" --talk {}, or open a new talk", self.name()),
+                    ),
                     Refusal::OrdersFull => ("Not saved. The orders are full.".into(), format!("hall order TEXT --talk {} --retire ID", self.name())),
                     Refusal::Retire => ("Not saved. You can not retire that order.".into(), format!("hall why {}", self.name())),
                     Refusal::LeadRestart => ("The lead has used its restart for this step. A person can give this order.".into(), format!("hall order TEXT --talk {}", self.name())),
@@ -1692,6 +1822,8 @@ impl View<'_> {
                         format!("hall due {}", self.name())
                     }),
                     Refusal::Full => (SEAT_FULL.into(), format!("hall due {}", self.name())),
+                    Refusal::TalkFull if self.ended().is_some() => (TALK_FULL.into(), result()),
+                    Refusal::TalkFull => (TALK_FULL.into(), format!("hall stop {}", self.name())),
                     Refusal::Open => ("This talk is already open.".into(), format!("hall watch {}", self.name())),
                     Refusal::NewOrder { .. } | Refusal::Numbers(_) => return Err(ViewError::Row),
                 };
@@ -1825,8 +1957,8 @@ impl View<'_> {
                 due.step,
                 due.lap,
                 due.answered,
-                seats(&due.seats),
-                seats(&due.holding),
+                seat_list(&due.seats),
+                seat_list(&due.holding),
                 no_answer_lines(&due.no_answer),
                 if due.ruling { "A ruling is due.\n" } else { "" },
                 due.next
@@ -1960,6 +2092,9 @@ impl View<'_> {
                 text.push('\n');
             }
         }
+        if let Some(line) = data.groups.as_ref().and_then(groups_line) {
+            writeln!(text, "{line}")?;
+        }
         text.push_str(&no_answer_lines(&data.no_answer));
         if let Some(kind) = format.answered().next()
             && lists(ResultList::OpenObjections)
@@ -1972,9 +2107,14 @@ impl View<'_> {
             writeln!(text, "Open {kind}s: {open}.")?;
         }
         if let (Some(kind), Some(n)) = (format.kinds(Use::Material).next(), data.facts_not_shown) {
+            let group = if data.groups.is_some() {
+                "any group"
+            } else {
+                "the group"
+            };
             writeln!(
                 text,
-                "{}s the hall showed to no member of the group: {n}.",
+                "{}s the hall showed to no member of {group}: {n}.",
                 capital(kind)
             )?;
         }
@@ -2123,6 +2263,7 @@ impl View<'_> {
                     open_objection_texts: Vec::new(),
                     facts_not_shown: self.facts_not_shown(0),
                     no_answer: self.talk.no_answers(self.track),
+                    groups: None,
                     joined: None,
                     next,
                 })));
@@ -2337,6 +2478,7 @@ impl View<'_> {
             open_objection_texts,
             facts_not_shown: self.facts_not_shown(saved.facts_not_shown),
             no_answer: self.talk.no_answers(self.track),
+            groups: self.groups(last)?,
             joined: None,
             next: if saved.outcome.is_none() {
                 format!("hall rule {}-o{} {choice}", self.name(), self.run()?)
@@ -2345,6 +2487,78 @@ impl View<'_> {
                     .unwrap_or_else(|| format!("hall why {}", self.name()))
             },
         })
+    }
+
+    /// Count the ballots of the last vote again for each group.
+    fn groups(&self, last: Option<&Tally>) -> Result<Option<GroupsData>, ViewError> {
+        let roster = self.talk.roster().ok_or(ViewError::Row)?;
+        if roster.groups == 1 {
+            return Ok(None);
+        }
+        let is_number = self.talk.format().result().count == Count::Median;
+        // A vote with too few ballots has no top, so no group has one.
+        let has_count = last.is_some_and(|last| !last.top.is_empty() || last.spread.is_some());
+        let points = last.map_or(&[][..], |last| &last.points);
+        let options: Vec<_> = points.iter().map(|points| points.option).collect();
+        let votes = last.map(|last| self.counted_votes(last)).transpose()?;
+        let votes = votes.unwrap_or_default();
+        let discussed = self.discussed(roster);
+        let each: Vec<_> = (1..=roster.groups)
+            .map(|group| {
+                let is_own = |seat: &SeatId| roster.group(*seat) == group;
+                let own = votes.iter().filter(|(seat, _)| is_own(seat));
+                let own = own.map(|(_, vote)| *vote);
+                let tally = if is_number {
+                    let numbers = own.filter_map(|vote| Some((vote.id(), vote.number()?.0)));
+                    count::median(&numbers.collect::<Vec<_>>(), has_count)
+                } else {
+                    let ballots = own.filter_map(|vote| {
+                        let (scores, because) = vote.score()?;
+                        let id = vote.id();
+                        Some(Ballot {
+                            id,
+                            scores,
+                            because,
+                        })
+                    });
+                    count::tally(&options, &ballots.collect::<Vec<_>>(), has_count)
+                };
+                GroupData {
+                    group,
+                    ballots: tally.counted.len(),
+                    top: tally.top,
+                    middle: tally.spread.map(|spread| spread.middle),
+                    discussed: discussed.contains(&group),
+                }
+            })
+            .collect();
+        let mut tops = each.iter().map(|line| &line.top).filter(|t| !t.is_empty());
+        let differ = tops.next().map(|first| tops.any(|top| top != first));
+        let could_read_each_other = self
+            .talk
+            .orders
+            .values()
+            .filter_map(|&id| self.entry(id)?.order())
+            .any(|order| order.restart.is_some() && order.after_release);
+        Ok(Some(GroupsData {
+            each,
+            differ,
+            could_read_each_other,
+        }))
+    }
+
+    /// The groups with an answer in the discussion before the last vote.
+    fn discussed(&self, roster: &Roster) -> BTreeSet<u16> {
+        let laps = self.talk.tracks.get(&self.track).map(|t| t.laps.values());
+        laps.into_iter()
+            .flatten()
+            .filter(|lap| {
+                step(self.talk, lap.place.step).is_some_and(|def| def.kind == StepKind::Discuss)
+            })
+            .flat_map(|lap| lap.latest.values())
+            .filter_map(|act| self.entry(act.first)?.seat())
+            .map(|seat| roster.group(seat))
+            .collect()
     }
 
     /// The long result: each number of the count, and each text that explains it.
@@ -2538,6 +2752,9 @@ impl View<'_> {
         {
             write!(text, " {DIFFERS}")?;
         }
+        if let Some(line) = data.groups.as_ref().and_then(groups_line) {
+            write!(text, " {line}")?;
+        }
         text.push('\n');
         match data.ruling {
             Some((_, Some(choice))) => text.push_str(&self.quote_item(data, choice)?),
@@ -2614,6 +2831,9 @@ impl View<'_> {
         let mut text = format!("Middle number: {}.", middle(spread.middle));
         if let Some(first) = data.first.as_ref().and_then(|first| first.spread) {
             write!(text, " First vote: {}.", middle(first.middle))?;
+        }
+        if let Some(line) = data.groups.as_ref().and_then(groups_line) {
+            write!(text, " {line}")?;
         }
         if spread.lowest == spread.highest {
             text.push_str("\nAll numbers are equal.\n");
@@ -2692,6 +2912,52 @@ fn ruled(choice: Option<OptionId>) -> String {
     choice.map_or_else(|| "none".into(), |letter| letter.to_string())
 }
 
+/// The count of each group in one line, in the order of the groups. Without a count there is none.
+fn groups_line(groups: &GroupsData) -> Option<String> {
+    let value = |line: &GroupData| match (line.middle, line.top.as_slice()) {
+        (Some(numbers), _) => Some(middle(numbers)),
+        (None, []) => None,
+        (None, top) => Some(tie(top)),
+    };
+    let values: Vec<_> = groups.each.iter().map(value).collect();
+    if values.iter().all(Option::is_none) {
+        return None;
+    }
+    let what = match groups.differ {
+        Some(_) => "Top",
+        None => "Middle number",
+    };
+    let values = values
+        .iter()
+        .map(|value| value.as_deref().unwrap_or("no vote"));
+    let mut text = format!("{what} of each group: {}.", list(values, ", "));
+    if groups.differ == Some(true) {
+        text.push_str(" The groups differ.");
+    }
+    let quiet = groups.each.iter().filter(|line| !line.discussed);
+    let quiet: Vec<_> = quiet.map(|line| line.group).collect();
+    if !quiet.is_empty() {
+        let name = by_count(quiet.len(), "Group", "Groups");
+        text.push_str(&format!(
+            " {name} {} did not discuss.",
+            in_words(&quiet, "and")
+        ));
+    }
+    if groups.could_read_each_other {
+        text.push_str(" The groups could read each other before this vote.");
+    }
+    Some(text)
+}
+
+/// Equal options at the top of a group. A comma would look like the next group.
+fn tie(top: &[OptionId]) -> String {
+    let text = list(top.iter().take(FEW), " and ");
+    match top.len().saturating_sub(FEW) {
+        0 => text,
+        more => format!("{text} and {more} more"),
+    }
+}
+
 /// Without a top there is no count to differ from.
 fn differs(top: &[OptionId], choice: Option<OptionId>) -> bool {
     !top.is_empty() && (winner(top).is_none() || choice != winner(top))
@@ -2725,11 +2991,11 @@ fn averages(tally: &Tally) -> Vec<(OptionId, f64)> {
         .collect()
 }
 
-/// Letters in a sentence, with `and` or `or` before the last one.
-fn in_words(letters: &[OptionId], word: &str) -> String {
-    match letters {
+/// Names in a sentence, with `and` or `or` before the last one.
+fn in_words(names: &[impl fmt::Display], word: &str) -> String {
+    match names {
         [start @ .., last] if !start.is_empty() => format!("{} {word} {last}", list(start, ", ")),
-        _ => list(letters, ", "),
+        _ => list(names, ", "),
     }
 }
 
@@ -2757,12 +3023,25 @@ fn range_line(spread: Spread) -> String {
     )
 }
 
-fn seats(seats: &[SeatId]) -> String {
+/// The names of seats in a text. In a list with more than a few names, three or more seats in a row
+/// become a range, for example `s1 to s480, s482`.
+pub fn seat_list(seats: &[SeatId]) -> String {
     if seats.is_empty() {
-        "none".into()
-    } else {
-        list(seats, ", ")
+        return "none".into();
     }
+    if seats.len() <= FEW {
+        return list(seats, ", ");
+    }
+    let mut seats = seats.to_vec();
+    seats.sort_unstable();
+    let rows = seats.chunk_by(|a, b| a.get().checked_add(1) == Some(b.get()));
+    list(
+        rows.map(|row| match row {
+            [first, _, .., last] => format!("{first} to {last}"),
+            _ => list(row, ", "),
+        }),
+        ", ",
+    )
 }
 
 fn no_answer_lines(rounds: &[NoAnswer]) -> String {
@@ -2773,11 +3052,11 @@ fn no_answer_lines(rounds: &[NoAnswer]) -> String {
                 "No answer in step {} ({}): {}.",
                 round.step,
                 round.name,
-                seats(&round.seats)
+                seat_list(&round.seats)
             );
             for (who, said) in [("The lead", &round.by_lead), ("A person", &round.by_person)] {
                 if !said.is_empty() {
-                    line.push_str(&format!(" {who} saved this for {}.", seats(said)));
+                    line.push_str(&format!(" {who} saved this for {}.", seat_list(said)));
                 }
             }
             line.push('\n');

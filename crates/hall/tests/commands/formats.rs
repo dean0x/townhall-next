@@ -258,6 +258,7 @@ fn a_forecast_runs_from_open_to_the_result() {
             "\nRun hall why ",
     ]);
     assert_eq!(data["facts_not_shown"], 0);
+    assert!(data.get("groups").is_none());
     for (end, text) in [
         ("lowest_text", " s1 | Half the size is a fact."),
         ("highest_text", " s3 | It dries now."),
@@ -530,6 +531,18 @@ fn open_refuses_wrong_numbers_with_one_reason_and_saves_nothing() {
             vec!["--width", "51"],
             "The width is a number from 1 to 50. Run hall open again with such a number after --width.",
         ),
+        (
+            "review",
+            "9",
+            vec!["--groups", "3"],
+            "This format takes no groups. Run hall open again without --groups.",
+        ),
+        (
+            "forecast",
+            "8",
+            vec!["--groups", "3"],
+            "A talk has 1 to 3 groups, with at least 3 seats in each. Run hall open again with other numbers after --seats and --groups.",
+        ),
     ] {
         let args = [&["open", format, "Which way?", "--seats", seats], &more[..]].concat();
         assert_eq!(run(&home, &args, 2), format!("{reason}\n"), "{format}");
@@ -543,10 +556,10 @@ fn open_refuses_wrong_numbers_with_one_reason_and_saves_nothing() {
 #[test]
 fn format_lists_each_format_and_touches_nothing() {
     const LIST: &str = "\
-decision, 3 to 50 seats: Choose one option. Keep the reasons and the view against it.
+decision, 3 to 500 seats: Choose one option. Keep the reasons and the view against it.
 review, 3 to 14 seats: Find what is wrong with a work. The author answers. The reviewers say how heavy each finding is.
 devil, 3 to 14 seats: Try to break one proposal before it costs something. The owner answers each attack.
-forecast, 3 to 50 seats: Estimate one number. Keep the spread, and the reasons for the lowest and the highest number.
+forecast, 3 to 500 seats: Estimate one number. Keep the spread, and the reasons for the lowest and the highest number.
 cause, 3 to 50 seats: Find the most likely cause of a failure, and the test that can show it wrong.
 debate, 4 to 12 seats: Give each position a defender. Then see which position is the strongest. Write each position after --option.
 retro, 3 to 20 seats: Look back on finished work. Choose the changes for the next time.

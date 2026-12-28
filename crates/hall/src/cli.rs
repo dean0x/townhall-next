@@ -104,11 +104,12 @@ const SPECS: &[Spec] = &[
     Spec::new(
         Name::Open,
         "open",
-        "<format> <question> --seats <n> [--option <text>] [--width <n>] [--ruling] [--stay] [--family <name=n>] [--again]",
+        "<format> <question> --seats <n> [--option <text>] [--width <n>] [--groups <n>] [--ruling] [--stay] [--family <name=n>] [--again]",
         &[
             ("--seats", Value),
             ("--option", Repeat),
             ("--width", Value),
+            ("--groups", Value),
             ("--ruling", Switch),
             ("--stay", Switch),
             ("--family", Repeat),
@@ -203,9 +204,16 @@ fn help() -> String {
             .into(),
     );
     lines.push(
+        "Add --groups 2 or --groups 3 to hall open for blind groups. The result shows the top option or the middle number of each group."
+            .into(),
+    );
+    lines.push(
         "Add --same C=D to read two options as one. No vote changes, and nothing is saved.".into(),
     );
-    lines.push("With hall run, --details only adds a line for each try.".into());
+    lines.push(
+        "With hall run, --details lists each seat in the plan. It shows all faults and each saved, refused or late answer."
+            .into(),
+    );
     lines.push("Add --json for one JSON answer.".into());
     lines.join("\n")
 }
@@ -556,7 +564,8 @@ fn build(
             question: args.position(1, "question")?.to_owned(),
             options: args.values("--option").map(str::to_owned).collect(),
             seats: args.number("--seats")?.ok_or("Give --seats.")?,
-            width: args.number("--width")?.unwrap_or(5),
+            width: args.number("--width")?,
+            groups: args.number("--groups")?,
             ruling: args.has("--ruling"),
             stay: args.has("--stay"),
             again: args.has("--again"),
@@ -690,7 +699,7 @@ fn options(args: &Args<'_>) -> Result<Options, String> {
         lead: args.string("--lead"),
         models,
         dir: args.string("--dir"),
-        width: number("--width", 1, 50)?.unwrap_or(5),
+        width: number("--width", 1, 50)?,
         retries: number("--retries", 0, 5)?.unwrap_or(2),
         starts: number("--starts", 1, u16::MAX)?,
         details: args.has("--details"),
