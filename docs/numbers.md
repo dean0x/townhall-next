@@ -45,7 +45,10 @@ On the same computer and day, with the release build. A small program stands in 
 | CPU of other programs during the run: average, highest | 212%, 509% | 203%, 511% | 191%, 601% | average below 300% |
 | Engine alone, decision: average for one act | 0.13 ms | 0.13 ms | 0.13 ms | 0.5 ms |
 | The same: slowest act | 66 ms | 68 ms | 66 ms | 250 ms |
-| Engine alone, forecast: slowest act | 67 ms | 69 ms | 64 ms | 250 ms |
+| Engine alone, forecast: average for one act | 0.13 ms | 0.13 ms | 0.12 ms | 0.5 ms |
+| The same: slowest act | 67 ms | 69 ms | 64 ms | 250 ms |
+| Slowest print of a card of the last vote: decision | 0.32 ms | 0.36 ms | 0.34 ms | 20 ms |
+| The same: forecast | 0.48 ms | 0.27 ms | 0.27 ms | 20 ms |
 | 500 connections write into one talk: slowest write | 57 ms | 63 ms | 60 ms | 250 ms |
 | The same: slowest write in another talk | 54 ms | 59 ms | 38 ms | 300 ms |
 | All 500 write the same fact: last card after the last write | 70 ms | 68 ms | 75 ms | 1 s |
@@ -60,7 +63,7 @@ On the same computer and day, with the release build. A small program stands in 
 
 Each decision had 1,520 to 1,522 starts and came to its answer. In a fourth talk of each run, the runner was killed one time and the process two times. No act was lost, doubled or refused.
 
-**The missed goals:** a width of 50 is hardly faster than 16 here. At most 19 of 50 places had an agent at the same time. The probable cause is that the runner starts its agents one after the other, and the first ones end before the last ones start. An agent that works longer than 0.2 seconds fills more places. The time of a run at width 50 can not be used to forecast the time at width 16: the difference was 61% to 64%, and the goal was 20%.
+**The missed goals:** a width of 50 is hardly faster than 16 here. At most 19 of 50 places had an agent at the same time. The cause is not measured yet. The time of a run at width 50 can not be used to forecast the time at width 16: the difference was 61% to 64%, and the goal was 20%.
 
 Run it again:
 
