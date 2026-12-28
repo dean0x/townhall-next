@@ -420,6 +420,11 @@ fn a_review_that_finds_nothing_says_so_in_each_view() {
     assert!(show(&play, Request::ResultDetails(())).contains("\nSUMMARY\n0 findings.\n"));
     // A talk that stopped did not look.
     let early = open("review", 5, false, question, &[]);
+    let mut silence = early.clone();
+    for n in 1..=4 {
+        silent(&mut silence, n);
+    }
+    screen!(silence, "review-no-answers");
     let early = stop(&early, Control::Terminal, None);
     for request in [
         Request::Result(()),
