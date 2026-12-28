@@ -523,6 +523,15 @@ impl Dispatch {
             };
             data.insert("asked".into(), json!(plan.eligible.len()));
             data.insert("kind".into(), json!(kind));
+            if matches!(source, Source::Relay) {
+                let closed = saved
+                    .talk
+                    .last_closed(MAIN)
+                    .map(|place| (place.run, place.step, place.lap));
+                data.insert("last_closed".into(), json!(closed));
+                let outcome = saved.talk.result(MAIN).and_then(|result| result.outcome);
+                data.insert("outcome".into(), json!(outcome));
+            }
             if let Some((left, ends)) = active.remaining(Instant::now()) {
                 data.insert("left".into(), json!(left.as_secs()));
                 data.insert("ends".into(), json!(ends));
@@ -722,6 +731,7 @@ struct Inputs<'a> {
     format: &'a str,
     question: &'a str,
     options: Vec<&'a str>,
+    starts: u32,
 }
 
 /// The answer has data only if a runner has work to do.
@@ -757,6 +767,7 @@ fn can_run(saved: &Loaded) -> Result<Response> {
         format: saved.talk.format().name(),
         question,
         options: saved.talk.given_options().ok_or(writer::Error::Damaged)?,
+        starts: saved.talk.extent().ok_or(writer::Error::Damaged)?.starts,
     }));
     Ok(response)
 }

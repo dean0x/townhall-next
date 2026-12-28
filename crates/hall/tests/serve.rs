@@ -156,7 +156,7 @@ fn run_gives_the_original_inputs_only_to_an_authorized_caller() {
     let refused = peer.call("agent", call.clone());
     assert_eq!(refused["exit"], 5);
     assert!(refused.get("data").is_none());
-    let expected = json!({"seats":3,"width":1,"format":"decision","question":"Where shall we put the meeting room?","options":["Use the east room", "Use the west room"]});
+    let expected = json!({"seats":3,"width":1,"format":"decision","question":"Where shall we put the meeting room?","options":["Use the east room", "Use the west room"],"starts":18});
     let terminal = peer.call("terminal", call.clone());
     assert_eq!(terminal["data"], expected);
     let authorized = peer.ok(json!({"op":"run","talk":talk,"lead":data["lead"]}));

@@ -5,7 +5,7 @@ use hall_core::entry::{SeatId, TalkId};
 use hall_core::format::Format;
 use serde::Deserialize;
 
-use super::{Options, Step, Work, offline};
+use super::{Options, Screen, Step, Work, offline};
 use crate::client;
 use crate::host::Home;
 use crate::seat::Program;
@@ -26,11 +26,14 @@ pub fn run(door: Source, ask: Ask, person: bool, show: &mut dyn FnMut(&str)) -> 
     if !matches!(door, Source::Terminal) {
         return Response::text(2, "Run hall ask in your own terminal. No talk opened.");
     }
-    let (home, talk) = match prepare(door, &ask, person, show) {
+    let (home, talk, about, resumed) = match prepare(door, &ask, person) {
         Ok(ready) => ready,
         Err(response) => return response,
     };
-    super::run(
+    let Ok(format) = Format::builtin(&ask.format) else {
+        return need_talk();
+    };
+    super::run_with(
         &home,
         door,
         Options {
@@ -43,16 +46,18 @@ pub fn run(door: Source, ask: Ask, person: bool, show: &mut dyn FnMut(&str)) -> 
             starts: ask.starts,
             details: ask.details,
         },
+        Screen::Ask {
+            person,
+            format: ask.format,
+            purpose: format.purpose().into(),
+            about,
+            resumed,
+        },
         show,
     )
 }
 
-fn prepare(
-    door: Source,
-    ask: &Ask,
-    person: bool,
-    show: &mut dyn FnMut(&str),
-) -> Step<(Home, TalkId)> {
+fn prepare(door: Source, ask: &Ask, person: bool) -> Step<(Home, TalkId, u64, bool)> {
     let home = Home::discover().map_err(offline)?;
     if let Some(dir) = &ask.dir {
         client::greet_apart(&home).map_err(offline)?;
@@ -94,10 +99,13 @@ fn prepare(
             "The question was saved, but the hall could not save its words. Run the same hall ask command again.",
         ));
     }
-    if open.exit != 0 || data["new"] != true {
-        resume(&home, door, &talk, ask, person, show)?;
-    }
-    Ok((home, talk))
+    let resumed = open.exit != 0 || data["new"] != true;
+    let about = if resumed {
+        resume(&home, door, &talk, ask, person)?
+    } else {
+        data["starts"].as_u64().ok_or_else(need_talk)?
+    };
+    Ok((home, talk, about, resumed))
 }
 
 #[derive(Deserialize)]
@@ -106,6 +114,7 @@ struct Inputs {
     seats: u16,
     question: String,
     options: Vec<String>,
+    starts: u64,
 }
 
 fn need_talk() -> Response {
@@ -115,14 +124,7 @@ fn need_talk() -> Response {
     )
 }
 
-fn resume(
-    home: &Home,
-    door: Source,
-    talk: &TalkId,
-    ask: &Ask,
-    person: bool,
-    show: &mut dyn FnMut(&str),
-) -> Step<()> {
+fn resume(home: &Home, door: Source, talk: &TalkId, ask: &Ask, person: bool) -> Step<u64> {
     let talk = talk.as_str();
     let call = Command::Run {
         talk: talk.to_owned(),
@@ -153,13 +155,7 @@ fn resume(
     if let Some(reason) = reason {
         return Err(mismatch(talk, &saved, ask, reason, person));
     }
-    if !person {
-        show(&format!(
-            "This question is open as {talk} ({}, {} seats). The hall goes on with it.",
-            saved.format, saved.seats
-        ));
-    }
-    Ok(())
+    Ok(saved.starts)
 }
 
 fn waits_for_ruling(home: &Home, door: Source, talk: &str) -> bool {

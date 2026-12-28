@@ -99,7 +99,10 @@ fn open_for_ruling(home: &Home, question: &str) -> String {
         ],
     );
     assert_eq!(open["exit"], 0, "{open}");
-    open["data"]["talk"].as_str().unwrap().to_owned()
+    open["data"]["talk"]
+        .as_str()
+        .unwrap_or_else(|| panic!("No open talk: {open}"))
+        .to_owned()
 }
 
 #[test]
@@ -434,4 +437,249 @@ fn accept_within(listener: &std::os::unix::net::UnixListener) -> std::os::unix::
     socket
         .unwrap_or_else(|| panic!("The hall did not connect."))
         .0
+}
+
+#[test]
+fn ask_finishes_the_votes_and_leaves_the_decision_to_the_person() {
+    let home = Home::new();
+    ask::stand_ins(&home);
+    let _server = home.stop_on_drop();
+    let id = open_for_ruling(&home, QUESTION);
+    let (exit, shown) = terminal(&home, &["ask", QUESTION]);
+    assert_eq!(exit, 0, "{shown}");
+    assert!(shown.starts_with("5 Claude agents go on with this question. They started 0 times, at most 60. Ctrl-C stops them.\n"), "{shown}");
+    assert!(
+        shown.contains(&format!("You decide. Run hall rule {id}-o")),
+        "{shown}"
+    );
+    assert!(
+        shown
+            .lines()
+            .last()
+            .unwrap()
+            .starts_with("The agents started "),
+        "{shown}"
+    );
+    assert_eq!(talk_count(&home), 1);
+}
+
+#[test]
+fn the_person_screen_shows_one_line_for_each_step_and_totals_after_the_answer() {
+    let home = Home::new();
+    ask::stand_ins(&home);
+    let _server = home.stop_on_drop();
+    let (exit, shown) = terminal(&home, &["ask", QUESTION]);
+    assert_eq!(exit, 0, "{shown}");
+    let first = "5 Claude agents answer this together. They start about 30 times, at most 60. Ctrl-C stops them.\n\
+They see only your question. Add --dir . to let them read this folder.\n\
+The agents collect facts.\n\
+5 of 5 answered. The agents collect options.\n\
+5 of 5 answered. The agents give the first vote.\n\
+5 of 5 answered. The agents discuss objections, round 1 of 2.\n\
+5 of 5 answered. The agents discuss objections, round 2 of 2.\n\
+1 of 1 answered. The agents give the last vote.\n\n";
+    assert!(shown.starts_with(first), "{shown}");
+    assert!(shown.contains("\nAnswer:\n> "), "{shown}");
+    assert!(shown.contains("\nDetails: hall result "), "{shown}");
+    assert!(shown.ends_with("The agents started 26 times, at most 60. 3120 tokens. Claude Code estimates $6.50. This is not a bill.\n"), "{shown}");
+}
+
+#[test]
+fn the_log_shows_the_real_cap_and_the_folder_choice() {
+    let home = Home::new();
+    ask::stand_ins(&home);
+    let _server = home.stop_on_drop();
+    let (exit, shown) = terminal(&home, &["ask", QUESTION, "--starts", "1", "--details"]);
+    assert_eq!(exit, 1, "{shown}");
+    let mut lines = shown.lines();
+    let talk = lines.next().unwrap();
+    assert!(talk.starts_with("Talk t"), "{shown}");
+    assert!(
+        talk.ends_with(
+            ", decision: the agents choose one option. For other formats, run hall format."
+        ),
+        "{shown}"
+    );
+    assert_eq!(
+        lines.next(),
+        Some("5 agents (claude default). About 30 starts, at most 1. Ctrl-C stops them.")
+    );
+    assert!(
+        shown.contains("\nThe agents get no folder.\nAdd --dir . to let them read this one.\n"),
+        "{shown}"
+    );
+    assert!(shown.contains("\nStarts: 1 of 1.\n"), "{shown}");
+    assert_eq!(starts(&home), 1);
+}
+
+#[test]
+fn a_program_limit_marks_the_program_text_and_names_the_step_limit() {
+    let report = format!(
+        "Program limit.\nStopped. Nothing started.\u{1b}\u{202e}{}",
+        "A".repeat(400)
+    );
+    for flags in [&[][..], &["--details"][..]] {
+        let home = Home::new();
+        ask::stand_ins(&home);
+        let _server = home.stop_on_drop();
+        fs::write(
+            home.dir().join("stub/fail-score"),
+            serde_json::json!({
+                "type":"result", "is_error":true, "result":report
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut args = vec!["ask", QUESTION];
+        args.extend(flags);
+        let (exit, shown) = terminal(&home, &args);
+        assert_eq!(exit, 1, "{shown}");
+        assert_eq!(starts(&home), 25);
+        assert_eq!(talk_count(&home), 1);
+        assert!(!shown.contains("hall silent"), "{shown}");
+        let quoted: Vec<_> = shown
+            .lines()
+            .filter(|line| line.starts_with("> "))
+            .collect();
+        assert!(quoted.len() >= 3, "{shown}");
+        assert!(quoted.iter().all(|line| line.chars().count() <= 78));
+        assert!(
+            quoted[0].contains("Program limit.\\u{a}Stopped. Nothing started."),
+            "{shown}"
+        );
+        assert!(
+            !shown
+                .lines()
+                .any(|line| line == "Stopped. Nothing started.")
+        );
+        if flags.is_empty() {
+            assert!(
+                shown.contains("gave no answer in 3 tries. Its program reports:"),
+                "{shown}"
+            );
+            assert_eq!(shown.matches("for the same reason.").count(), 4, "{shown}");
+            assert!(
+                shown.contains("The answers so far count for the next "),
+                "{shown}"
+            );
+            assert!(
+                shown.contains(
+                    "If claude can not work again until then, the question can start from zero."
+                ),
+                "{shown}"
+            );
+        } else {
+            assert!(shown.contains("Step 3 (first vote) ends in "), "{shown}");
+            assert!(
+                shown.contains("Later the talk can end with no result."),
+                "{shown}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_draw_and_too_few_votes_end_with_totals_but_only_too_few_suggests_a_new_talk() {
+    for (flag, message) in [
+        ("draw", "No single answer: 2 options are equal"),
+        (
+            "fail-last",
+            "No answer. Only 2 of 5 agents voted, and 3 are necessary.",
+        ),
+    ] {
+        let home = Home::new();
+        ask::stand_ins(&home);
+        let _server = home.stop_on_drop();
+        fs::write(home.dir().join(format!("stub/{flag}")), "").unwrap();
+        let (exit, shown) = terminal(&home, &["ask", QUESTION]);
+        assert_eq!(exit, 0, "{shown}");
+        assert!(shown.contains(message), "{shown}");
+        assert_eq!(shown.contains("To try again, run hall ask with the same question. It is a new question then, with about 30 new starts."), flag == "fail-last", "{shown}");
+        assert!(
+            shown
+                .lines()
+                .last()
+                .unwrap()
+                .starts_with("The agents started "),
+            "{shown}"
+        );
+    }
+}
+
+#[test]
+fn signals_end_the_agents_and_name_the_time_to_go_on() {
+    use rustix::process::{Pid, Signal, kill_process, test_kill_process};
+    use std::time::Duration;
+    for signal in [Signal::INT, Signal::TERM, Signal::HUP] {
+        let home = Home::new();
+        ask::stand_ins(&home);
+        let _server = home.stop_on_drop();
+        let dir = home.dir();
+        fs::write(dir.join("stub/hold-score"), "").unwrap();
+        let mut args = vec!["ask", QUESTION];
+        if signal == Signal::TERM {
+            args.push("--details");
+        }
+        let run = Capture::start(
+            ask::terminal(&home, &args).env("HALL_TEST_AGENT_MS", "25000"),
+            Stdio::piped(),
+        );
+        let ready = || -> Vec<Pid> {
+            fs::read_dir(dir.join("stub"))
+                .unwrap()
+                .flatten()
+                .filter(|entry| entry.path().join("ready").is_file())
+                .filter_map(|entry| Pid::from_raw(entry.file_name().to_str()?.parse().ok()?))
+                .collect()
+        };
+        assert!(support::wait_within(Duration::from_secs(10), || ready()
+            .len()
+            == 5));
+        let agents = ready();
+        let starter = fs::read_to_string(dir.join("ask.pid")).unwrap();
+        kill_process(
+            Pid::from_raw(starter.trim().parse().unwrap()).unwrap(),
+            signal,
+        )
+        .unwrap();
+        assert!(support::wait_within(Duration::from_secs(10), || agents
+            .iter()
+            .all(|&pid| test_kill_process(pid).is_err())));
+        let out = run.wait();
+        let shown = text(&out.stdout).replace('\r', "");
+        assert_eq!(out.status.code(), Some(1), "{shown}");
+        assert!(shown.contains("Stopped. 5 agents ended."), "{shown}");
+        let talks = json(&home, &["watch", "--json"]);
+        assert_eq!(talk_count(&home), 1);
+        assert_eq!(talks["exit"], 0, "{talks}");
+        let db = rusqlite::Connection::open(home.path.join("hall.db")).unwrap();
+        let n: i64 = db
+            .query_row(
+                "SELECT count(DISTINCT seat) FROM entry WHERE step=2 AND act='say'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 5);
+        if signal == Signal::TERM {
+            assert!(shown.contains("Step 3 (first vote) ends in "), "{shown}");
+        } else {
+            assert!(
+                shown.contains("The answers so far count for the next "),
+                "{shown}"
+            );
+            assert!(
+                shown.contains("After that, the question can start from zero."),
+                "{shown}"
+            );
+            assert!(
+                shown
+                    .lines()
+                    .last()
+                    .unwrap()
+                    .contains("1200 tokens without 5 starts."),
+                "{shown}"
+            );
+        }
+    }
 }

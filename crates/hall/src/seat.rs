@@ -234,6 +234,7 @@ pub struct Report {
     pub notes: Vec<Option<String>>,
     /// The last error text of a program with no answer, if no note has it.
     pub error: Option<String>,
+    pub fault_report: Option<String>,
     /// The program reported an error, also one that can not be shown.
     pub reported: bool,
     pub tokens: Option<u64>,
@@ -347,6 +348,7 @@ fn watch(
     Report {
         result,
         error: reader.unseen_reason().cloned(),
+        fault_report: reader.fault_report,
         reported: reader.reported,
         notes: reader.notes,
         tokens: reader.tokens,
@@ -506,6 +508,7 @@ struct Reader {
     done: bool,
     /// The last error text that the program gave and that can be shown.
     error: Option<String>,
+    fault_report: Option<String>,
     reported: bool,
     notes: Vec<Option<String>>,
     tokens: Option<u64>,
@@ -520,6 +523,7 @@ impl Reader {
             answer: None,
             done: false,
             error: None,
+            fault_report: None,
             reported: false,
             notes: Vec::new(),
             tokens: None,
@@ -560,7 +564,11 @@ impl Reader {
             "turn.failed" => {
                 self.set_error(event.get("error").and_then(|error| error.get("message")));
                 return Err(Failure::Program(match self.reason() {
-                    Some(text) => format!("The program reported an error: {text}"),
+                    Some(text) => {
+                        let reason = format!("The program reported an error: {text}");
+                        self.fault_report = Some(text.clone());
+                        reason
+                    }
                     None => "The program reported an error.".into(),
                 }));
             }
@@ -631,7 +639,9 @@ impl Reader {
                 |code| format!("The program ended with exit {code} and no full answer."),
             );
             if let Some(text) = self.reason() {
-                return Err(Failure::Program(format!("{how} It reported: {text}")));
+                let reason = format!("{how} It reported: {text}");
+                self.fault_report = Some(text.clone());
+                return Err(Failure::Program(reason));
             }
             let line = if self.answer.is_none() {
                 last_error(last)
@@ -639,7 +649,11 @@ impl Reader {
                 None
             };
             return Err(Failure::Program(match line {
-                Some(line) => format!("{how} Its last error line: {line}"),
+                Some(line) => {
+                    let reason = format!("{how} Its last error line: {line}");
+                    self.fault_report = Some(line);
+                    reason
+                }
                 None => how,
             }));
         }

@@ -50,6 +50,8 @@ fn with_runner(test: impl FnOnce(&mut Runner<'_>)) {
         progress: Progress::default(),
         lines: Lines::default(),
         details: false,
+        screen: Screen::Run,
+        stopped: None,
         show: &mut |_| (),
     };
     test(&mut runner);
@@ -158,6 +160,7 @@ fn a_stop_during_cards_saves_only_answers_queued_before_it() {
                         result: Ok("fact\nA spare key is on the map.".into()),
                         notes: Vec::new(),
                         error: None,
+                        fault_report: None,
                         reported: false,
                         tokens: None,
                         price: None,
@@ -333,4 +336,102 @@ fn the_result_takes_the_place_of_its_command_or_the_command_stays() {
             assert_eq!((ended.exit, &*ended.text), (exit, line));
         }
     }
+}
+
+#[test]
+fn an_empty_work_folder_does_not_need_a_home() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::new(
+        &dir.path().join("absent"),
+        rustix::process::geteuid().as_raw(),
+    )
+    .unwrap();
+    let work = Work::empty(&home).unwrap();
+    assert!(work.path.is_dir());
+    assert!(!home.dir().exists());
+}
+
+#[test]
+fn a_person_sees_one_late_agent_and_only_counts_the_previous_round() {
+    let due = |run, step, name: &str, holding: &[u16], last_closed, missed| {
+        serde_json::from_value::<Due>(json!({
+            "run":run, "step":step, "lap":1,"name":name,"kind":"collect","asked":3,
+            "holding":holding,"seats":holding,"ruling":false,"order":0,"next":"",
+            "last_closed":last_closed,"no_answer":missed
+        }))
+        .unwrap()
+    };
+    let mut progress = Progress::default();
+    let start = Instant::now();
+    let mut at = |due: Due, seconds| {
+        progress
+            .person_news(&due, start + Duration::from_secs(seconds))
+            .unwrap_or_else(|error| panic!("{}", error.text))
+    };
+    assert_eq!(
+        at(due(0, 1, "items", &[1, 2, 3], json!(null), json!([])), 0).as_deref(),
+        Some("The agents collect items.")
+    );
+    assert_eq!(
+        at(due(0, 1, "items", &[1, 2], json!(null), json!([])), 30),
+        None
+    );
+    assert_eq!(
+        at(due(0, 1, "items", &[2], json!(null), json!([])), 31).as_deref(),
+        Some("Agent 2 is late. The others are done.")
+    );
+    assert_eq!(
+        at(due(0, 1, "items", &[1], json!(null), json!([])), 65),
+        None
+    );
+    let missed = json!([round(0, 1, 1, "items", &[1])]);
+    assert_eq!(
+        at(
+            due(0, 2, "materials", &[1, 2], json!([0, 1, 1]), missed),
+            66
+        )
+        .as_deref(),
+        Some("2 of 3 answered. The agents collect materials.")
+    );
+    assert_eq!(
+        at(
+            due(1, 2, "materials", &[1, 2], json!([0, 2, 1]), json!([])),
+            67
+        )
+        .as_deref(),
+        Some("The agents collect materials.")
+    );
+}
+
+#[test]
+fn the_stop_log_names_the_whole_talk_when_its_limit_comes_first() {
+    with_runner(|runner| {
+        runner.screen = Screen::Ask {
+            person: false,
+            format: "decision".into(),
+            purpose: "Choose one option.".into(),
+            about: 18,
+            resumed: false,
+        };
+        runner.stopped = Some(Stopped::Signal);
+        let (reply, run) = (
+            |_: &Command| {
+                let mut reply = Response::text(0, "");
+                reply.data = Some(json!({"left":121, "ends":"talk", "step":2, "name":"items"}));
+                reply
+            },
+            |runner: &mut Runner<'_>| {
+                let mut response = Response::text(1, "Stopped.");
+                runner.finish_ask(&mut response, &Ok(0));
+                assert!(
+                    response.text.contains("This talk ends in 3 min."),
+                    "{}",
+                    response.text
+                );
+                assert!(!response.text.contains("Step 2"));
+            },
+        );
+        let calls = with_hall(runner, reply, run);
+        assert!(matches!(calls.as_slice(), [Command::Due { .. }]));
+    });
 }

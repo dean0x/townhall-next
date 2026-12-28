@@ -145,10 +145,20 @@ impl Runner<'_> {
             matches!(listener.accept(), Err(error) if error.kind() == ErrorKind::WouldBlock);
         if silent && let Some((_, mut reason)) = fault(&report) {
             // A seat shows the notes on their own lines. Here one of them can be the only reason.
+            if self.screen.is_ask() {
+                reason = self.quoted_fault(&report, &reason);
+            }
             if let Some(note) = report.notes.iter().flatten().last()
                 && !reason.contains(note)
             {
-                reason.push_str(&format!(" It reported: {note}"));
+                if self.screen.is_ask() {
+                    let quote = hall_core::text::rows(note, true);
+                    if !reason.contains(&quote) {
+                        reason.push_str(&format!("\nIt reported:\n{quote}"));
+                    }
+                } else {
+                    reason.push_str(&format!(" It reported: {note}"));
+                }
             }
             return Err(not_run(name, &reason));
         }

@@ -159,9 +159,11 @@ impl Work {
     pub fn empty(home: &Home) -> Result<Self, Error> {
         let base = std::env::temp_dir();
         let base = fs::canonicalize(&base).map_err(io(&base))?;
-        let hall = fs::canonicalize(home.dir()).map_err(io(home.dir()))?;
-        if holds(&hall, &base) {
-            return Err(Error::Folder);
+        match fs::canonicalize(home.dir()) {
+            Ok(hall) if holds(&hall, &base) => return Err(Error::Folder),
+            Ok(_) => (),
+            Err(error) if error.kind() == ErrorKind::NotFound => (),
+            Err(error) => return Err(io(home.dir())(error)),
         }
         let name = tag(&store::entropy().map_err(|_| io(&base)(ErrorKind::Other.into()))?);
         let path = base.join(format!("hall-run-{name}"));

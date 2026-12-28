@@ -693,3 +693,110 @@ fn replacing_the_program_file_does_not_interrupt_an_open_talk() {
         old.0.id()
     );
 }
+
+#[test]
+fn ask_names_the_saved_result_if_the_process_ends_during_the_codex_check() {
+    let home = Home::new();
+    let _replacement = home.stop_on_drop();
+    let talk = short_talk(&home, Duration::from_secs(3));
+    home.stand_in(SEAT);
+    ask::terminal_driver(&home);
+    let dir = home.dir();
+    std::fs::write(dir.join("stub/slow"), "0\n").unwrap();
+    std::fs::write(dir.join("stub/version"), "codex-cli 0.178.0\n").unwrap();
+    let mut process = boot(&home);
+    let run = support::Runner::new(
+        ask::terminal(
+            &home,
+            &[
+                "ask",
+                "Where is the key?",
+                "--codex",
+                "default=3",
+                "--details",
+                "--option",
+                "In the box.",
+                "--option",
+                "On the hook.",
+            ],
+        )
+        .env("HALL_TEST_AGENT_MS", "12000")
+        .env(
+            "PATH",
+            format!("{}:/usr/bin:/bin", dir.join("bin").display()),
+        ),
+        &dir,
+    );
+    let ready = dir.join("stub/version-1/ready");
+    assert!(wait_within(END, || ready.exists()), "{}", run.text());
+    ends(&mut process);
+    std::fs::write(dir.join("stub/version-go"), "").unwrap();
+    let (exit, shown) = run.end_within(Duration::from_secs(12));
+    assert_eq!(exit, Some(5), "{shown}");
+    let id = talk["talk"].as_str().unwrap();
+    assert_eq!(
+        shown.lines().last(),
+        Some(format!("Run hall result {id}.").as_str()),
+        "{shown}"
+    );
+    assert!(home.server_pid().is_none());
+    let result = home.run(&["result", id]);
+    assert!(result.status.success(), "{}", text(&result.stderr));
+    assert!(text(&result.stdout).contains("TOO_FEW"));
+}
+
+#[test]
+fn a_repeat_after_the_step_limit_goes_on_only_if_enough_agents_answered() {
+    for cap in [1, 2] {
+        let home = Home::new();
+        let _replacement = home.stop_on_drop();
+        let talk = short_talk(&home, Duration::from_secs(6));
+        let id = talk["talk"].as_str().unwrap();
+        ask::stand_ins(&home);
+        let mut process = boot(&home);
+        let dir = home.dir();
+        let cap = cap.to_string();
+        let args = [
+            "ask",
+            "Where is the key?",
+            "--claude",
+            "default=3",
+            "--option",
+            "In the box.",
+            "--option",
+            "On the hook.",
+            "--details",
+            "--starts",
+            &cap,
+        ];
+        let (exit, shown) = support::Runner::new(&mut ask::terminal(&home, &args), &dir).end();
+        assert_eq!(exit, Some(1), "{shown}");
+        assert!(
+            shown.contains(&format!("Starts: {cap} of {cap}.")),
+            "{shown}"
+        );
+        {
+            let mut peer = Peer::new(&home);
+            assert!(wait_within(Duration::from_secs(9), || {
+                let due = peer.ok(json!({"op":"due", "talk":id, "json":true}));
+                due["data"]["step"] != 1 || due["data"]["seats"] == json!([])
+            }));
+        }
+        let (exit, shown) = support::Runner::new(&mut ask::terminal(&home, &args), &dir).end();
+        assert_eq!(exit, Some(1), "{shown}");
+        if cap == "1" {
+            assert!(!shown.contains(id), "{shown}");
+            assert!(shown.contains("Talk t"), "{shown}");
+            let result = home.run(&["result", id]);
+            assert!(text(&result.stdout).contains("TOO_FEW"));
+        } else {
+            assert!(
+                shown.contains(&format!("This question is open as {id} ")),
+                "{shown}"
+            );
+        }
+        if process.0.try_wait().unwrap().is_none() {
+            drop(Peer::new(&home).call("terminal", json!({"op":"serve_stop"})));
+        }
+    }
+}

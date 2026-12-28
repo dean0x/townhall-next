@@ -440,6 +440,17 @@ impl Talk {
         })
     }
 
+    /// The last round that closed and still counts in this track.
+    pub fn last_closed(&self, track: TrackId) -> Option<Place> {
+        self.tracks
+            .get(&track)?
+            .laps
+            .values()
+            .rev()
+            .find(|lap| lap.close.is_some())
+            .map(|lap| lap.place)
+    }
+
     /// Each closed round that a seat left without an answer. A pass is an answer, a late text is not.
     /// A restart drops the rounds that it starts again.
     pub fn no_answers(&self, track: TrackId) -> Vec<NoAnswer> {

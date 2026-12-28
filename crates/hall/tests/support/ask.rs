@@ -17,8 +17,32 @@ pub fn stand_ins(home: &Home) {
         "sleep 0.2 </dev/null >/dev/null 2>&1 &",
         "printf '%s\\n' \"${0##*/}\" \"$@\" >\"$HOME/stub/$$/args\"\n[ ! -f \"$HOME/stub/fail\" ] || exit 3\nsleep 0.2 </dev/null >/dev/null 2>&1 &",
     ).replace(
+        "seat=${lines%%",
+        r#"case "$lines" in
+          *"score "*)
+            if [ -f "$HOME/stub/hold-score" ]; then
+              touch "$HOME/stub/$$/ready"
+              sleep 15
+            fi
+            if [ -f "$HOME/stub/fail-score" ]; then
+              cat "$HOME/stub/fail-score"
+              exit 1
+            fi
+            ;;
+        esac
+        seat=${lines%%"#,
+    ).replace(
         "add \"${line//NUMBER/3}\" 1",
         r#"if [ -f "$HOME/stub/draw" ]; then line=${line/B=NUMBER/B=9}; fi
+        if [ -f "$HOME/stub/fail-last" ]; then
+          if [ -f "$HOME/stub/$seat-voted" ]; then
+            case $seat in s3|s4|s5)
+              printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":""}'
+              exit 0 ;;
+            esac
+          fi
+          touch "$HOME/stub/$seat-voted"
+        fi
         add "${line//NUMBER/3}" 1"#,
     );
     fs::write(&file, script).unwrap_or_else(|error| panic!("{error}"));
@@ -28,6 +52,10 @@ pub fn stand_ins(home: &Home) {
         file.to_str()
             .unwrap_or_else(|| panic!("The stand-in path is not UTF-8.")),
     );
+    terminal_driver(home);
+}
+
+pub fn terminal_driver(home: &Home) {
     fs::write(
         home.dir().join("terminal"),
         r#"

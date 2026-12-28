@@ -2457,8 +2457,9 @@ fn each_step_has_its_own_five_seats_on_the_short_screen() {
             play.mode(&format!("s{n}.{start}"), "fail");
         }
     }
-    let out = support::output(&mut play.short(&["--claude", "opus=6"]));
-    let shown = exit(&out, 0);
+    let run = Runner::new(&mut play.short(&["--claude", "opus=6"]), &play.dir);
+    let (status, shown) = run.end_within(Duration::from_secs(40));
+    assert_eq!(status, Some(0), "{shown}");
     for (step, next) in [(1, "\nStep 2 "), (2, "\nStep 3 ")] {
         let start = shown.find(&format!("Step {step} ")).unwrap();
         let part = &shown[start..shown.find(next).unwrap()];

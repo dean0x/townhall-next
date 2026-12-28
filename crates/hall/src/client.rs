@@ -103,7 +103,11 @@ async fn greet_again(home: &Home, apart: bool) -> Result<Greeting, Error> {
 
 /// Send one command, but do not start the process. A person can have stopped it.
 pub fn call_open(home: &Home, request: Request) -> Response {
-    run(home, request, false, false, &mut |_| Ok(()))
+    call_open_or(home, request, None)
+}
+
+pub(crate) fn call_open_or(home: &Home, request: Request, missing: Option<&str>) -> Response {
+    run(home, request, false, false, missing, &mut |_| Ok(()))
         .unwrap_or_else(|error| Response::text(5, error.to_string()))
 }
 
@@ -114,13 +118,13 @@ pub fn call(
     mut follow: impl FnMut(&Response) -> io::Result<()>,
 ) -> Response {
     let start = request.call.may_start();
-    run(home, request, start, false, &mut follow)
+    run(home, request, start, false, None, &mut follow)
         .unwrap_or_else(|error| Response::text(5, error.to_string()))
 }
 
 pub fn call_apart(home: &Home, request: Request) -> Response {
     let start = request.call.may_start();
-    run(home, request, start, true, &mut |_| Ok(()))
+    run(home, request, start, true, None, &mut |_| Ok(()))
         .unwrap_or_else(|error| Response::text(5, error.to_string()))
 }
 
@@ -129,6 +133,7 @@ fn run(
     mut request: Request,
     start: bool,
     apart: bool,
+    missing: Option<&str>,
     follow: &mut impl FnMut(&Response) -> io::Result<()>,
 ) -> Result<Response, Error> {
     let runtime = runtime()?;
@@ -139,7 +144,7 @@ fn run(
             call if call.is_read() => "Nothing shown. Run hall serve.",
             _ => "Nothing was saved. Run hall serve.",
         };
-        return Ok(Response::text(5, text));
+        return Ok(Response::text(5, missing.unwrap_or(text)));
     };
     let pending = if let Command::Open { id, .. } = &mut request.call {
         id.clear();
