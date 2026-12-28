@@ -254,23 +254,25 @@ fn reading_pages_cannot_use_the_rows_reserved_for_an_act_or_its_card() {
         assert!(matches!(shown(&mut play, page, false), Reply::Shown(_)));
     }
     refuse(&mut play, Refusal::Full, |p| shown(p, 151, false));
-    for page in 151..=200 {
+    // A card leaves room for three facts, the largest answer of this step.
+    for page in 151..=197 {
         assert!(matches!(shown(&mut play, page, true), Reply::Shown(_)));
     }
-    refuse(&mut play, Refusal::Full, |p| shown(p, 201, true));
+    refuse(&mut play, Refusal::Full, |p| shown(p, 198, true));
 }
 
 #[test]
 fn an_act_can_fill_the_200th_row_but_not_go_past_it() {
     let mut play = Play::open(3, false, 1);
-    for page in 1..=199 {
+    for page in 1..=197 {
         assert!(matches!(shown(&mut play, page, true), Reply::Shown(_)));
     }
-    let code = play.code(1);
     let first = "fact\nThe map shows a gate.";
-    let two = format!("{first}\n---\nfact\nThe guide shows a bridge.");
-    refuse(&mut play, Refusal::Full, |p| p.say(&code, &two));
-    assert!(matches!(play.say(&code, first), Reply::Saved(_)));
+    let three =
+        format!("{first}\n---\nfact\nThe guide shows a bridge.\n---\nfact\nThe note shows a road.");
+    assert!(matches!(play.say(&play.code(1), &three), Reply::Saved(_)));
+    refuse(&mut play, Refusal::Full, |p| shown(p, 198, true));
+    refuse(&mut play, Refusal::Full, |p| shown(p, 198, false));
     assert!(matches!(play.say(&play.code(2), first), Reply::Saved(_)));
 }
 
