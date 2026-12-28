@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::process::Output;
 
-use crate::{Home, Value, answer, code, json, open, run, say};
+use crate::{Home, Value, answer, code, json, open, run, say, without_clock};
 
 const KEYS: &[&str] = &[
     "exit",
@@ -248,6 +248,7 @@ impl<'a> Talk<'a> {
                 3,
             ),
             (vec!["open", "decision", "Another room?"], 2),
+            (vec!["ask", "Where should we keep the cache?"], 2),
             (vec!["say", used, "pass"], 0),
             (
                 vec![
@@ -283,13 +284,13 @@ impl<'a> Talk<'a> {
 }
 
 fn stable(mut bytes: String) -> String {
-    // Only the random here-document word changes on each card.
+    // The random here-document word changes on each card, and the seconds change with the clock.
     if let Some((_, tail)) = bytes.split_once("<<'")
         && let Some((end, _)) = tail.split_once('\'')
     {
         bytes = bytes.replace(end, "ENDWORD");
     }
-    bytes
+    without_clock(bytes)
 }
 
 #[test]
@@ -310,8 +311,8 @@ fn real_commands_keep_values_sealed_until_release() {
     assert_eq!(
         names,
         BTreeSet::from([
-            "due", "format", "help", "join", "next", "open", "order", "read", "result", "rule",
-            "run", "say", "serve", "silent", "stop", "verify", "watch", "why",
+            "ask", "due", "format", "help", "join", "next", "open", "order", "read", "result",
+            "rule", "run", "say", "serve", "silent", "stop", "verify", "watch", "why",
         ])
     );
 

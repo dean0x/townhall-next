@@ -51,6 +51,17 @@ fn say_output(command: &mut std::process::Command, body: &str) -> Output {
     support::output_with_input(command, input.into())
 }
 
+/// An answer without the seconds that are left, because they change with the clock.
+fn without_clock(text: String) -> String {
+    let Some((start, rest)) = text.split_once("\"left\":") else {
+        return text;
+    };
+    format!(
+        "{start}{}",
+        rest.trim_start_matches(|c: char| c.is_ascii_digit())
+    )
+}
+
 fn run(home: &Home, args: &[&str], exit: i32) -> String {
     answer(&home.run(args), exit).to_owned()
 }
