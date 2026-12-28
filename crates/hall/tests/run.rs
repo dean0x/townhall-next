@@ -1273,6 +1273,21 @@ fn a_lost_process_ends_the_agents_and_is_not_started_again() {
 }
 
 #[test]
+fn a_run_takes_the_width_of_its_talk_or_the_one_of_its_line() {
+    let play = Play::open(3, &["--width", "1"]);
+    play.mode("all", "hold");
+    let runner = play.start(&["--claude", "opus=3"]);
+    play.ready(1);
+    // One more round must not start a second seat.
+    std::thread::sleep(Duration::from_millis(1200));
+    assert_eq!(play.starts(), 1);
+    runner.stop();
+    let runner = play.start(&["--claude", "opus=3", "--width", "3"]);
+    play.ready(4);
+    runner.stop();
+}
+
+#[test]
 fn each_signal_ends_all_agents() {
     for signal in [Signal::INT, Signal::HUP, Signal::TERM] {
         let play = Play::new(4);

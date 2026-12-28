@@ -239,7 +239,7 @@ impl Dispatch {
                             question,
                             options,
                             seats,
-                            width,
+                            width: width.unwrap_or(default_width(seats)),
                             groups: groups.unwrap_or(1),
                             ruling,
                             stay,
@@ -641,6 +641,11 @@ fn relayed(saved: &Loaded, reply: Reply, code: &str) -> Result<Response> {
     Ok(response)
 }
 
+/// With 5 agents at a time, a step of a large talk would take too many rounds.
+fn default_width(seats: u16) -> u16 {
+    if seats > 50 { 16 } else { 5 }
+}
+
 /// The answer has data only if a runner has work to do.
 fn can_run(saved: &Loaded) -> Result<Response> {
     let id = saved.talk.id().as_str();
@@ -662,7 +667,7 @@ fn can_run(saved: &Loaded) -> Result<Response> {
         ));
     }
     let mut response = Response::text(0, format!("{id} is open. Run hall due {id}."));
-    response.data = Some(json!({"seats":roster.seats.len()}));
+    response.data = Some(json!({"seats":roster.seats.len(),"width":roster.width}));
     Ok(response)
 }
 

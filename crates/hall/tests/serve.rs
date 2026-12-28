@@ -145,6 +145,43 @@ fn a_repeated_open_gives_the_same_talk_with_its_groups() {
 }
 
 #[test]
+fn the_process_sets_the_width_of_an_open_that_names_none() {
+    let home = Home::new();
+    let _process = home.serve();
+    let mut peer = Peer::new(&home);
+    for (seats, width, expected) in [
+        (3, None, 5),
+        (50, None, 5),
+        (51, None, 16),
+        (500, None, 16),
+        (3, Some(50), 50),
+        (500, Some(1), 1),
+    ] {
+        let mut call = json!({"op":"open","id":format!("open-{seats}-{expected}"),"format":"decision","question":"Where shall we meet?","seats":seats,"again":true});
+        if let Some(width) = width {
+            call["width"] = json!(width);
+        }
+        let opened = peer.ok(call.clone());
+        let run = peer
+            .ok(json!({"op":"run","talk":opened["data"]["talk"],"lead":opened["data"]["lead"]}));
+        assert_eq!(run["data"], json!({"seats":seats,"width":expected}));
+        // The same request after a lost answer opens no second talk.
+        assert!(opened == peer.ok(call), "The repeat has another answer.");
+    }
+    for width in [0, 51] {
+        let answer = peer.call(
+            "agent",
+            json!({"op":"open","id":format!("wrong-{width}"),"format":"decision","question":"Where shall we meet?","seats":500,"width":width,"again":true}),
+        );
+        assert_eq!(answer["exit"], 2);
+        assert_eq!(
+            answer["text"],
+            "The width is a number from 1 to 50. Run hall open again with such a number after --width.\n"
+        );
+    }
+}
+
+#[test]
 fn the_process_takes_only_the_name_of_a_format() {
     let home = Home::new();
     let _process = home.serve();
@@ -2213,7 +2250,7 @@ mod waits {
         assert_eq!(order["exit"], 0, "{order}");
         let run = reserved.call("terminal", json!({"op":"run","talk":talk}));
         assert_eq!(run["exit"], 0, "{run}");
-        assert_eq!(run["data"], json!({"seats":3}));
+        assert_eq!(run["data"], json!({"seats":3,"width":1}));
         let stop = reserved.call(
             "terminal",
             json!({"op":"stop","talk":talk,"id":"reserve-stop"}),

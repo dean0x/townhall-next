@@ -108,17 +108,20 @@ fn standard_input_refuses_non_utf8() {
 }
 
 #[test]
-fn default_open_width_is_five_and_seats_are_a_format_value() {
-    let args = ["open", "decision", "Where?", "--seats", "2"].map(OsString::from);
-    let (result, _) = parse(&args, &mut io::empty(), false);
-    assert!(matches!(
-        result,
-        Ok(Action::Send(Command::Open {
-            width: 5,
-            seats: 2,
-            ..
-        }))
-    ));
+fn the_width_and_the_seats_of_an_open_go_out_as_they_stand() {
+    let sent = |more: &[&str]| {
+        let args = [&["open", "decision", "Where?", "--seats", "2"], more].concat();
+        let args: Vec<_> = args.into_iter().map(OsString::from).collect();
+        match parse(&args, &mut io::empty(), false).0 {
+            Ok(Action::Send(Command::Open { seats, width, .. })) => (seats, width),
+            _ => panic!("This opens no talk."),
+        }
+    };
+    assert_eq!(sent(&[]), (2, None));
+    // The process decides if the numbers are right.
+    for width in [0, 1, 50, 51] {
+        assert_eq!(sent(&["--width", &width.to_string()]), (2, Some(width)));
+    }
 }
 
 #[test]
@@ -162,13 +165,26 @@ fn a_ruling_takes_one_or_two_capital_letters_or_none() {
 }
 
 #[test]
-fn a_runner_has_at_most_five_agents_at_a_time_by_default() {
-    let args = ["run", "tabcd", "--claude", "opus=9"].map(OsString::from);
-    let (result, _) = parse(&args, &mut io::empty(), false);
-    assert!(matches!(
-        result,
-        Ok(Action::Carry(Options { width: 5, .. }))
-    ));
+fn a_runner_has_a_width_of_its_own_only_if_the_line_names_one() {
+    let width = |more: &[&str]| {
+        let args = [&["run", "tabcd", "--claude", "opus=9"], more].concat();
+        let args: Vec<_> = args.into_iter().map(OsString::from).collect();
+        match parse(&args, &mut io::empty(), false).0 {
+            Ok(Action::Carry(Options { width, .. })) => Ok(width),
+            Err(error) => Err(error.text),
+            Ok(_) => panic!("This runs no talk."),
+        }
+    };
+    assert_eq!(width(&[]), Ok(None));
+    for n in [1, 50] {
+        assert_eq!(width(&["--width", &n.to_string()]), Ok(Some(n)));
+    }
+    for wrong in ["0", "51"] {
+        let error = width(&["--width", wrong]);
+        assert!(
+            error.is_err_and(|text| text.starts_with("Give a number from 1 to 50 for --width.\n"))
+        );
+    }
 }
 
 #[test]

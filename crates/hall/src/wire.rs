@@ -78,7 +78,9 @@ pub enum Command {
         #[serde(default)]
         options: Vec<String>,
         seats: u16,
-        width: u16,
+        /// The number of agents at a time. Without it the process takes one that fits the seats.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        width: Option<u16>,
         /// The number of blind groups. Without it the talk has one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         groups: Option<u16>,

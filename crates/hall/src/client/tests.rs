@@ -199,7 +199,7 @@ fn an_open_keeps_its_id_until_an_answer_confirms_the_save() {
                             question: question.into(),
                             options: Vec::new(),
                             seats: 3,
-                            width: 1,
+                            width: Some(1),
                             groups: Some(2),
                             ruling: false,
                             stay: false,
@@ -429,16 +429,16 @@ fn refused_contacts_double_up_to_one_second_and_stop_at_ten() {
 }
 
 #[test]
-fn again_and_groups_name_another_pending_file() {
+fn again_groups_and_width_name_another_pending_file() {
     let (dir, home) = home();
-    let args = |again, groups| {
+    let args = |again, groups, width| {
         checked(wire::encode(&Command::Open {
             id: String::new(),
             format: "decision".into(),
             question: "Which room?".into(),
             options: Vec::new(),
             seats: 3,
-            width: 1,
+            width,
             groups,
             ruling: false,
             stay: false,
@@ -446,15 +446,22 @@ fn again_and_groups_name_another_pending_file() {
             families: Vec::new(),
         }))
     };
-    let first = checked(pending::Open::hold(&home, &args(false, None)));
-    let again = checked(pending::Open::hold(&home, &args(true, None)));
-    let groups = checked(pending::Open::hold(&home, &args(false, Some(2))));
+    let first = checked(pending::Open::hold(&home, &args(false, None, None)));
+    let again = checked(pending::Open::hold(&home, &args(true, None, None)));
+    let groups = checked(pending::Open::hold(&home, &args(false, Some(2), None)));
+    let width = checked(pending::Open::hold(&home, &args(false, None, Some(5))));
     assert_ne!(first.id, again.id);
     assert_ne!(first.id, groups.id);
-    assert_eq!(checked(fs::read_dir(dir.path())).count(), 3);
-    // An earlier hall can have made the file, and it knew no groups.
-    let bytes = checked(String::from_utf8(args(false, None)));
-    assert!(!bytes.contains("groups"));
+    assert_ne!(first.id, width.id);
+    assert_eq!(checked(fs::read_dir(dir.path())).count(), 4);
+    // The request has only what the person gave. The process sets the rest.
+    let bytes = checked(String::from_utf8(args(false, None, None)));
+    assert!(!bytes.contains("groups") && !bytes.contains("width"));
+    // A repeat after a lost answer finds its file.
+    let id = first.id.clone();
+    drop(first);
+    let repeat = checked(pending::Open::hold(&home, &args(false, None, None)));
+    assert_eq!(id, repeat.id);
 }
 
 #[test]
@@ -469,7 +476,7 @@ fn an_open_keeps_its_request_file_when_the_words_file_is_missing() {
             question: "Which room?".into(),
             options: Vec::new(),
             seats: 3,
-            width: 1,
+            width: Some(1),
             groups: None,
             ruling: false,
             stay: false,

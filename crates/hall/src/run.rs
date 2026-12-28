@@ -53,7 +53,8 @@ pub struct Options {
     /// The models of the seats s1, s2 and so on. Each one has its number of seats.
     pub models: Vec<(Program, String, u16)>,
     pub dir: Option<String>,
-    pub width: u16,
+    /// The number of agents at a time. Without it the runner takes the width of the talk.
+    pub width: Option<u16>,
     pub retries: u16,
     pub starts: Option<u16>,
     /// Show a line for each answer and each refused try.
@@ -227,6 +228,13 @@ enum Health {
 /// The place of a seat in the list of the runner.
 fn index(seat: SeatId) -> usize {
     usize::from(seat.get()) - 1
+}
+
+/// The size of the talk, from the answer to the first call.
+#[derive(Deserialize)]
+struct Size {
+    seats: u16,
+    width: u16,
 }
 
 #[derive(Deserialize)]
@@ -407,16 +415,14 @@ fn prepare<'a>(
     };
     let permit = client::call(home, Request { door, call }, |_| Ok(()));
     // An error, an ended talk and a ruling that waits have no data.
-    let all = permit
-        .data
-        .as_ref()
-        .and_then(|data| usize::try_from(data["seats"].as_u64()?).ok());
-    let Some(all) = all.filter(|_| permit.exit == 0) else {
+    if permit.exit != 0 || permit.data.is_none() {
         return Err(match permit.exit {
             0 | 3 => with_result(home, &talk, permit),
             _ => permit,
         });
-    };
+    }
+    let Size { seats, width } = parse(permit)?;
+    let all = usize::from(seats);
     let asked: usize = options.models.iter().map(|(.., n)| usize::from(*n)).sum();
     if asked > all {
         return Err(Response::text(
@@ -478,7 +484,7 @@ fn prepare<'a>(
         used,
         cap: options.starts.map_or(12 * all as u64, u64::from),
         all,
-        width: options.width.into(),
+        width: options.width.unwrap_or(width).into(),
         retries: options.retries,
         stop: Arc::default(),
         ended: 0,
