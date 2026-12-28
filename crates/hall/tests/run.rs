@@ -5,10 +5,11 @@ mod support;
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::{Seek, Write};
+use std::io::{BufRead, BufReader, Seek, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink};
 #[cfg(debug_assertions)]
 use std::os::unix::net::UnixDatagram;
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
@@ -1238,6 +1239,124 @@ fn a_launcher_that_closes_its_files_does_not_free_the_seat() {
         second.stop();
         assert_eq!(play.starts(), 2);
     }
+}
+
+fn call(play: &Play, request: Value) -> Value {
+    let mut peer = UnixStream::connect(play.home.path.join("hall.sock")).unwrap();
+    peer.set_read_timeout(Some(support::WAIT)).unwrap();
+    peer.set_write_timeout(Some(support::WAIT)).unwrap();
+    let hello = json!({"protocol": support::PROTOCOL});
+    let request = json!({"door": "relay", "call": request});
+    peer.write_all(format!("{hello}\n{request}\n").as_bytes())
+        .unwrap();
+    let mut lines = BufReader::new(peer).lines().skip(1);
+    serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap()
+}
+
+fn ok(play: &Play, request: Value) -> Value {
+    let reply = call(play, request);
+    assert_eq!(reply["exit"], 0, "{reply}");
+    reply["data"].clone()
+}
+
+fn next(play: &Play, i: usize) -> Value {
+    ok(play, json!({"op":"next", "word":play.words[i]}))["code"].clone()
+}
+
+fn fill_with_cards(play: &Play, rows: usize) {
+    ok(
+        play,
+        json!({"op":"join", "word":play.words[0], "family":"claude"}),
+    );
+    for n in 1..rows {
+        assert!(next(play, 0).is_string());
+        ok(
+            play,
+            json!({"op":"order", "talk":play.talk, "lead":play.lead,
+            "id":format!("fill-{n}"), "text":format!("Check the map of room {n}."),
+            "retire":n.checked_sub(1).filter(|&n| n > 0)}),
+        );
+    }
+}
+
+const FULL_SEAT_LINE: &str = "s1 claude opus: This seat has reached its limit of rows.";
+
+#[test]
+fn a_full_card_refuses_only_one_seat_and_a_new_run_starts_no_agent_for_it() {
+    let play = Play::new(3);
+    fill_with_cards(&play, 197);
+    play.mode("all", "hold");
+    let runner = Runner::new(&mut play.short(&["--claude", "opus=3"]), &play.dir);
+    runner.says(FULL_SEAT_LINE);
+    play.ready(2);
+    assert!(wait_until(
+        || why(&play).contains("silent: s1 gives no answer in step 1")
+    ));
+    let shown = runner.stop();
+    assert_eq!(shown.matches(FULL_SEAT_LINE).count(), 1, "{shown}");
+
+    // This restart is still in step 1. In step 2 the seat has room for a smaller answer.
+    play.mode("all", "auto");
+    let out = play.run(&["--claude", "opus=3"]);
+    let shown = exit(&out, 0);
+    assert!(!shown.contains("Not known if saved"), "{shown}");
+    assert!(play.starts() > 2);
+    assert_eq!(play.saved_starts(), play.starts() as u64);
+    for n in 1..=play.starts() {
+        assert_ne!(play.started(n, "seat").trim(), "s1");
+    }
+}
+
+#[test]
+fn a_full_answer_refuses_only_one_seat_and_the_other_agents_save_their_work() {
+    let play = Play::new(3);
+    fill_with_cards(&play, 195);
+    // Keep a code for the facts step. Its late answer can use the last rows while agents work.
+    let late_code = next(&play, 0);
+    for i in 1..3 {
+        ok(
+            &play,
+            json!({"op":"say", "code":next(&play, i),
+            "body":format!("fact\nMap {i} shows a gate.")}),
+        );
+    }
+    ok(
+        &play,
+        json!({"op":"silent", "talk":play.talk, "lead":play.lead, "seat":1}),
+    );
+    play.mode("s1.1", "on\nfirst");
+    play.mode("s2.1", "hold");
+    play.mode("s3.1", "hold");
+    let runner = play.start(&["--claude", "opus=3"]);
+    let held = || {
+        (1..=3)
+            .filter(|n| play.stub(&format!("start-{n}/ready")).exists())
+            .count()
+            == 2
+    };
+    assert!(wait_until(held), "{}", runner.text());
+    let late = call(
+        &play,
+        json!({"op":"say", "code":late_code,
+        "body":"fact\nThe door is open.\n---\nfact\nThe gate is blue.\n---\nfact\nThe map is new."}),
+    );
+    assert_eq!(late["exit"], 3, "{late}");
+    assert!(late["data"]["entry"].is_number(), "{late}");
+    fs::write(play.stub("first"), "").unwrap();
+    runner.says(FULL_SEAT_LINE);
+    play.go();
+    let (code, shown) = runner.end();
+    assert_eq!(code, Some(0), "{shown}");
+    assert_eq!(shown.matches(FULL_SEAT_LINE).count(), 1, "{shown}");
+    assert!(!shown.contains("Not known if saved"), "{shown}");
+    for seat in ["s2", "s3"] {
+        assert!(
+            shown.contains(&format!("{seat} claude opus: Saved as e")),
+            "{shown}"
+        );
+    }
+    let starts = (1..=play.starts()).filter(|&n| play.started(n, "seat").trim() == "s1");
+    assert_eq!(starts.count(), 1, "{shown}");
 }
 
 #[cfg(debug_assertions)]

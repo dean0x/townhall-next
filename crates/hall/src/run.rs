@@ -25,9 +25,9 @@ use crate::cli::label;
 use crate::client;
 use crate::host::{self, Error, Home};
 use crate::seat::{self, Failure, Form, Halt, Launch, Program, Report, Tool};
-use crate::wire::{At, Command, Request, Response, Source};
+use crate::wire::{At, Command, Limit, Request, Response, Source};
 use check::Unchecked;
-use files::{Count, Words, Work, seat_lock, words};
+use files::{Count, Words, Work, full_seat, save_full_seat, seat_lock, words};
 
 const ROUND: Duration = Duration::from_secs(1);
 // Far above the 74 hours of a talk. Most rounds take a second.
@@ -395,20 +395,25 @@ fn go_on(stop: &AtomicBool) -> Step<()> {
 
 /// Send one call. After lost contact send the same bytes again, but not without end.
 fn reach(home: &Home, stop: &AtomicBool, call: impl Fn() -> Command) -> Step<Response> {
-    let mut tries = 1;
-    loop {
-        let request = Request {
-            door: Source::Relay,
-            call: call(),
-        };
-        let reply = client::call_open(home, request);
-        if reply.exit != 5 || tries == TRIES {
-            return Ok(reply);
+    let send = || {
+        client::call_open(
+            home,
+            Request {
+                door: Source::Relay,
+                call: call(),
+            },
+        )
+    };
+    let mut reply = send();
+    for _ in 1..TRIES {
+        if reply.exit != 5 || reply.limit().is_some() {
+            break;
         }
-        tries += 1;
         go_on(stop)?;
         sleep(ROUND);
+        reply = send();
     }
+    Ok(reply)
 }
 
 pub fn run(home: &Home, door: Source, options: Options, show: &mut dyn FnMut(&str)) -> Response {
@@ -780,18 +785,20 @@ impl Runner<'_> {
 
     fn join(&mut self) -> Step<()> {
         let families: Vec<_> = self.models.iter().map(Model::family).collect();
-        for group in self.seats.chunks(GROUP) {
+        for first in (0..self.seats.len()).step_by(GROUP) {
             self.go_on()?;
-            let replies = self.reach_all(group, |seat| Command::Join {
+            let end = self.seats.len().min(first + GROUP);
+            let replies = self.reach_all(&self.seats[first..end], |seat| Command::Join {
                 word: seat.word.clone(),
                 family: Some(families[seat.model].clone()),
             });
-            for reply in replies {
+            for (i, reply) in (first..end).zip(replies) {
                 let reply = reply?;
                 match reply.exit {
                     // The first round finds a talk that ended.
                     0 | 3 | 6 => (),
                     2 => return Err(words_damaged(&self.talk)),
+                    5 if reply.limit() == Some(Limit::Seat) => self.save_full(i)?,
                     _ => return Err(reply),
                 }
             }
@@ -1003,6 +1010,10 @@ If too few other seats answered, hall silent ends the talk."
             let Some(lock) = self.lock(i, Some(text))? else {
                 continue;
             };
+            if full_seat(self.home, &self.talk, &self.seats[i].name).map_err(offline)? {
+                self.bar_full(i);
+                continue;
+            }
             if alone {
                 match self.check_seat(i, &mut hang)? {
                     Checked::Passed => (),
@@ -1087,7 +1098,12 @@ If too few other seats answered, hall silent ends the talk."
         });
         let mut tasks = Vec::with_capacity(group.len());
         for ((i, lock), reply) in group.into_iter().zip(replies) {
-            tasks.extend(self.task(reply?)?.map(|task| (i, lock, task)));
+            let reply = reply?;
+            if reply.limit() == Some(Limit::Seat) {
+                self.save_full(i)?;
+                continue;
+            }
+            tasks.extend(self.task(reply)?.map(|task| (i, lock, task)));
         }
         let wanted = tasks.len();
         if wanted == 0 {
@@ -1355,9 +1371,27 @@ If too few other seats answered, hall silent ends the talk."
                 self.detail(i, "The step closed before this answer. It does not count.");
             }
             2 | 4 => self.detail(i, OUTDATED),
-            _ => return Err(Response::text(5, LOST)),
+            _ => match reply.limit() {
+                Some(Limit::Seat) => self.save_full(i)?,
+                Some(Limit::Talk) => return Err(reply),
+                None => return Err(Response::text(5, LOST)),
+            },
         }
         Ok(())
+    }
+
+    fn save_full(&mut self, i: usize) -> Step<()> {
+        save_full_seat(self.home, &self.talk, &self.seats[i].name).map_err(offline)?;
+        self.bar_full(i);
+        Ok(())
+    }
+
+    fn bar_full(&mut self, i: usize) {
+        self.seats[i].barred = true;
+        self.seat_line(
+            i,
+            "This seat has reached its limit of rows. It gives no more answers.",
+        );
     }
 
     fn refuse(&mut self, i: usize, reason: String) {

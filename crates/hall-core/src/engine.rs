@@ -511,21 +511,39 @@ impl Talk {
         self.result(track).is_some()
     }
 
-    /// Why a seat gets no new page. A page that it has already takes no new row, so it comes again.
+    /// A card may come again without a page row, but its answer still needs room.
     pub fn refuse_page(&self, track: TrackId, seat: SeatId) -> Option<Refusal> {
         let log = self.seats.get(&seat)?;
-        let refusal = self.refuse_rows(log, 1, self.seat_rows())?;
-        let place = self.lap(track)?.place;
-        let has_page = log
-            .shown
-            .iter()
-            .filter_map(|&n| self.entry(n))
-            .any(|shown| shown.row.place == place && shown.row.ord == self.order);
-        (!has_page).then_some(refusal)
+        let lap = self.lap(track)?;
+        let answer = if self.is_due(track, seat)? {
+            self.answer_rows(lap, seat)?
+        } else {
+            0
+        };
+        let most = self.seat_rows();
+        self.refuse_rows(log, 1 + answer, most)?;
+        let has_page = log.shown.iter().filter_map(|&n| self.entry(n)).any(|row| {
+            row.row.place == lap.place
+                && row.row.ord == self.order
+                && matches!(&row.row.data.value, Payload::Shown(page) if answer == 0 || page.act_card)
+        });
+        self.refuse_rows(log, usize::from(!has_page) + answer, most)
+    }
+
+    fn answer_rows(&self, lap: &Lap, seat: SeatId) -> Option<usize> {
+        let plan = self.start(lap)?;
+        let step = step(self, lap.place.step)?;
+        Some(
+            step.rules(lap.place.lap)
+                .filter(|rule| matches!(rule.form, Form::Text { .. }))
+                .fold(1, |most, rule| most.max(text_rows(rule, plan, seat))),
+        )
     }
 
     fn refuse_rows(&self, log: &SeatLog, more: usize, most: usize) -> Option<Refusal> {
-        if log.rows + more > most {
+        if more == 0 {
+            None
+        } else if log.rows + more > most {
             Some(Refusal::Full)
         } else {
             self.is_full(more).then_some(Refusal::TalkFull)
@@ -873,23 +891,33 @@ impl Tx<'_> {
         let Some(log) = self.talk.seats.get(&seat) else {
             return Ok(Refusal::NoSeat.into());
         };
-        if let Some(&n) = log.shown.iter().find(|&&n| {
+        let previous = log.shown.iter().copied().find(|&n| {
             self.talk.entry(n).is_some_and(|row| {
                 row.row.place == place
                     && row.row.ord == order
-                    && row.row.data.value == Payload::Shown(shown.clone())
+                    && matches!(&row.row.data.value, Payload::Shown(page) if *page == shown)
             })
-        }) {
-            return Ok(Reply::Shown(n));
-        }
-        if shown.ids.len() > 200 || shown.ids.iter().any(|&id| self.talk.entry(id).is_none()) {
+        });
+        if previous.is_none()
+            && (shown.ids.len() > 200 || shown.ids.iter().any(|&id| self.talk.entry(id).is_none()))
+        {
             return Ok(Refusal::Form.into());
         }
-        // Pages to read stop earlier, so they never use the rows of an act and its card.
+        let page = usize::from(previous.is_none());
         let most = self.talk.seat_rows();
-        let most = if shown.act_card { most } else { most / 4 * 3 };
-        if let Some(refusal) = self.talk.refuse_rows(log, 1, most) {
+        let (more, most) = if shown.act_card {
+            let lap = self.talk.round(place).ok_or(ApplyError::Row)?;
+            let answer = self.talk.answer_rows(lap, seat).ok_or(ApplyError::Rules)?;
+            (page + answer, most)
+        } else {
+            // Pages to read leave room for acts and their cards.
+            (page, most / 4 * 3)
+        };
+        if let Some(refusal) = self.talk.refuse_rows(log, more, most) {
             return Ok(refusal.into());
+        }
+        if let Some(n) = previous {
+            return Ok(Reply::Shown(n));
         }
         let n = self.push(
             place,
@@ -1441,6 +1469,13 @@ fn printed_chars(text: &str) -> usize {
         .saturating_sub(1)
 }
 
+fn text_rows(rule: &SayRule, plan: &Start, seat: SeatId) -> usize {
+    match rule.max {
+        Maximum::Fixed(n) => usize::from(n),
+        Maximum::Debts => plan.debts.iter().filter(|d| d.seat == seat).count(),
+    }
+}
+
 struct Part<'a> {
     kind: String,
     act: Act,
@@ -1532,10 +1567,7 @@ fn checked_act<'a>(
         }
         (Form::Number { .. }, _) => Err(Fault::Number.into()),
         (Form::Text { chars, to, effect }, Answer::Texts { parts, .. }) => {
-            let max = match rule.max {
-                Maximum::Fixed(n) => usize::from(n),
-                Maximum::Debts => plan.debts.iter().filter(|d| d.seat == code.seat).count(),
-            };
+            let max = text_rows(rule, plan, code.seat);
             if parts.is_empty() || parts.len() > max {
                 return Err(Fault::ManyTexts(max).into());
             }

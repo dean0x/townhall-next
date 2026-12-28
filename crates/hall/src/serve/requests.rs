@@ -16,7 +16,7 @@ use tokio::sync::Semaphore;
 
 use crate::door::{self, Access, Needs};
 use crate::store::{self, Loaded, Store};
-use crate::wire::{Command, ReadItem, Response, Source};
+use crate::wire::{Command, Limit, ReadItem, Response, Source};
 use crate::writer::{
     self, Active, Answer, Answered, Ask, Call, NewTalk, Request, Snapshot, Writer,
 };
@@ -196,7 +196,14 @@ impl Dispatch {
             Answered::Opened(open) => Ok(opened(open)),
             Answered::View(view) => output(*view),
             Answered::Act(Reply::Refused(Refusal::Code), _) => Err(Refused::Code),
-            Answered::Act(reply, saved) => receipt(&saved, reply, who),
+            Answered::Act(reply, saved) => {
+                let response = receipt(&saved, reply, who)?;
+                Ok(match reply {
+                    Reply::Refused(Refusal::Full) => response.with_limit(Limit::Seat),
+                    Reply::Refused(Refusal::TalkFull) => response.with_limit(Limit::Talk),
+                    _ => response,
+                })
+            }
         }
     }
 
@@ -630,6 +637,24 @@ pub enum Who {
 
 /// The answer to a runner.
 fn relayed(saved: &Loaded, reply: Reply, code: &str) -> Result<Response> {
+    match reply {
+        Reply::Refused(Refusal::Full) => {
+            return Ok(Response::text(
+                reply.exit(),
+                "Not saved. The seat has reached its limit.",
+            ));
+        }
+        Reply::Refused(Refusal::TalkFull) => {
+            return Ok(Response::text(
+                reply.exit(),
+                format!(
+                    "Not saved. The talk has reached its limit. Run hall stop {}.",
+                    saved.talk.id().as_str()
+                ),
+            ));
+        }
+        _ => (),
+    }
     let viewer = saved
         .talk
         .act_seat(code, &saved.key)

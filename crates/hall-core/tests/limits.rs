@@ -367,13 +367,15 @@ fn a_seat_has_a_part_of_half_the_rows_of_the_talk() {
             ));
         }
         assert_eq!(show(&mut play, 1, page(500, false)), Refusal::Full.into());
-        for number in to_read + 1..most {
+        for number in to_read + 1..=most - 3 {
             assert!(matches!(
                 show(&mut play, 1, page(number, true)),
                 Reply::Shown(_)
             ));
         }
+        assert_eq!(show(&mut play, 1, page(500, true)), Refusal::Full.into());
         let code = play.code(1);
+        fill_seat(&mut play, 1, usize::from(most - 1));
         let two = "fact\nThe map shows a gate.\n---\nfact\nThe gate is open.";
         assert_eq!(play.say(&code, two), Refusal::Full.into(), "{seats} seats");
         let last = play.say(&code, "fact\nThe map shows a gate.");
@@ -399,15 +401,17 @@ fn a_seat_has_a_part_of_half_the_rows_of_the_talk() {
 }
 
 #[test]
-fn a_seat_with_no_row_left_gets_only_a_page_that_it_has() {
-    let mut play = Play::open(3, false, 1);
+fn a_card_keeps_room_for_three_facts_at_500_seats() {
+    let mut play = Play::open(500, false, 1);
     let refusal = |play: &Play| play.talk.refuse_page(MAIN, seat(1));
-    fill_seat(&mut play, 1, 199);
+    fill_seat(&mut play, 1, 96);
     assert_eq!(refusal(&play), None);
-    fill_seat(&mut play, 1, 200);
+    assert!(matches!(show(&mut play, 1, page(1, true)), Reply::Shown(_)));
     assert_eq!(refusal(&play), None);
-    let known = show(&mut play, 1, page(1_000, true));
-    assert!(matches!(known, Reply::Shown(_)));
+    assert_eq!(show(&mut play, 1, page(2, true)), Refusal::Full.into());
+    fill_seat(&mut play, 1, 98);
+    assert_eq!(refusal(&play), Some(Refusal::Full));
+    assert_eq!(show(&mut play, 1, page(1, true)), Refusal::Full.into());
     assert!(matches!(play.order(None), Reply::Ordered { .. }));
     assert_eq!(refusal(&play), Some(Refusal::Full));
     assert_eq!(play.talk.refuse_page(MAIN, seat(2)), None);
@@ -504,7 +508,10 @@ fn a_talk_at_its_last_rows_takes_only_closes_rulings_and_stops() {
     let mut ruling = play.clone();
     assert!(matches!(play.order(Some("facts")), Reply::Ordered { .. }));
     fill_with_orders(&mut play, 99_899);
-    assert_eq!(play.talk.refuse_page(MAIN, seat(1)), None);
+    assert_eq!(
+        play.talk.refuse_page(MAIN, seat(1)),
+        Some(Refusal::TalkFull)
+    );
     assert!(matches!(play.order(None), Reply::Ordered { .. }));
     assert_eq!(rows(&play), 99_900);
 
