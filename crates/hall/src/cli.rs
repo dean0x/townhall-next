@@ -22,6 +22,7 @@ enum Name {
     Next,
     Read,
     Say,
+    Ask,
     Open,
     Format,
     Order,
@@ -100,6 +101,22 @@ const SPECS: &[Spec] = &[
         "say",
         "<act-code> <kind> [A=5 B=8] [--to <id>] [--because <id,id>]",
         &[("--to", Value), ("--because", List)],
+    ),
+    Spec::new(
+        Name::Ask,
+        "ask",
+        "<question-or-> [--dir <path>] [--option <text>] [--format <name>] [--claude <model=n>] [--codex <model=n>] [--starts <n>] [--details] [--no-codex] [--lead <word>]",
+        &[
+            ("--dir", Value),
+            ("--option", Repeat),
+            ("--format", Value),
+            ("--claude", Repeat),
+            ("--codex", Repeat),
+            ("--starts", Value),
+            ("--details", Switch),
+            ("--no-codex", Switch),
+            ("--lead", Value),
+        ],
     ),
     Spec::new(
         Name::Open,
@@ -196,7 +213,7 @@ fn help() -> String {
         "Seat commands:".into(),
     ];
     for spec in SPECS {
-        if spec.name == Name::Open {
+        if spec.name == Name::Ask {
             lines.push("Other commands:".into());
         }
         lines.push(
@@ -247,6 +264,7 @@ enum Action {
     Send(Command),
     /// The client itself carries the talk. It makes many calls.
     Carry(Options),
+    Ask(run::ask::Ask),
 }
 
 pub fn run(args: &[OsString]) -> ExitCode {
@@ -255,6 +273,7 @@ pub fn run(args: &[OsString]) -> ExitCode {
     let response = match action {
         Ok(Action::Send(call)) => execute(call, json),
         Ok(Action::Carry(options)) => carry(options, json),
+        Ok(Action::Ask(options)) => ask(options, json),
         Ok(Action::Print(text)) => Response::text(0, text),
         Err(error) => error,
     };
@@ -277,7 +296,11 @@ fn offline(error: Error) -> Response {
     Response::text(5, error.to_string())
 }
 
-fn for_person(mut call: Command, source: Source, stdout_terminal: bool) -> Command {
+fn for_person(source: Source, stdout_terminal: bool, json: bool, details: bool) -> bool {
+    matches!(source, Source::Terminal) && stdout_terminal && !json && !details
+}
+
+fn result_view(mut call: Command, source: Source, stdout_terminal: bool) -> Command {
     if let Command::Result {
         json,
         details,
@@ -286,18 +309,14 @@ fn for_person(mut call: Command, source: Source, stdout_terminal: bool) -> Comma
         ..
     } = &mut call
     {
-        *person = matches!(source, Source::Terminal)
-            && stdout_terminal
-            && !*json
-            && !*details
-            && same.is_empty();
+        *person = for_person(source, stdout_terminal, *json, *details) && same.is_empty();
     }
     call
 }
 
 fn execute(call: Command, json: bool) -> Response {
     let source = door::source();
-    let call = for_person(call, source, io::stdout().is_terminal());
+    let call = result_view(call, source, io::stdout().is_terminal());
     match Home::discover() {
         Ok(home) if matches!(call, Command::Serve {}) => match serve::open(&home) {
             Ok(text) => Response::text(0, text),
@@ -320,6 +339,16 @@ fn carry(options: Options, json: bool) -> Response {
         }),
         Err(error) => offline(error),
     }
+}
+
+fn ask(options: run::ask::Ask, json: bool) -> Response {
+    let source = door::source();
+    let person = for_person(source, io::stdout().is_terminal(), json, options.details);
+    run::ask::run(source, options, person, &mut |line| {
+        if !json {
+            drop(emit(&Response::text(0, line), false));
+        }
+    })
 }
 
 fn emit(response: &Response, json: bool) -> io::Result<()> {
@@ -443,8 +472,12 @@ fn fields<'a>(
             .iter()
             .find(|(flag, _)| *flag == word)
             .ok_or_else(|| {
-                let name = word.split_once('=').map_or(word, |(name, _)| name);
-                spec.wrong(&format!("Unknown flag{}.", label(name)))
+                if spec.name == Name::Ask {
+                    spec.wrong("Unknown flag.")
+                } else {
+                    let name = word.split_once('=').map_or(word, |(name, _)| name);
+                    spec.wrong(&format!("Unknown flag{}.", label(name)))
+                }
             })?;
         let found = args.flags.entry(word).or_default();
         if !found.is_empty() && !matches!(kind, Repeat) {
@@ -570,6 +603,7 @@ fn build(
         Name::Help => return Ok(Action::Print(help())),
         Name::Format => return formats().map(Action::Print),
         Name::Run => return options(args).map(Action::Carry),
+        Name::Ask => return ask_options(args, input, terminal).map(Action::Ask),
         Name::Serve if args.has("--stop") => Command::ServeStop {},
         Name::Serve => Command::Serve {},
         Name::Join => Command::Join {
@@ -699,8 +733,7 @@ fn build(
     }))
 }
 
-fn options(args: &Args<'_>) -> Result<Options, String> {
-    let talk = args.talk(0)?;
+fn models(args: &Args<'_>) -> Result<Vec<(Program, String, u16)>, String> {
     let mut models = Vec::new();
     for (program, flag) in [(Program::Claude, "--claude"), (Program::Codex, "--codex")] {
         for (model, n) in pairs(args.values(flag), flag)? {
@@ -715,6 +748,12 @@ fn options(args: &Args<'_>) -> Result<Options, String> {
             models.push((program, model, n));
         }
     }
+    Ok(models)
+}
+
+fn options(args: &Args<'_>) -> Result<Options, String> {
+    let talk = args.talk(0)?;
+    let mut models = models(args)?;
     if models.is_empty() {
         return Err("Give at least one --claude or --codex.".into());
     }
@@ -736,7 +775,72 @@ fn options(args: &Args<'_>) -> Result<Options, String> {
         dir: args.string("--dir"),
         width: number("--width", 1, 50)?,
         retries: number("--retries", 0, 5)?.unwrap_or(2),
-        starts: number("--starts", 1, u16::MAX)?,
+        starts: starts(args)?,
+        details: args.has("--details"),
+    })
+}
+
+fn starts(args: &Args<'_>) -> Result<Option<u16>, String> {
+    match args.number("--starts")? {
+        Some(0) => Err(format!(
+            "Give a number from 1 to {} for --starts.",
+            u16::MAX
+        )),
+        other => Ok(other),
+    }
+}
+
+fn ask_options(
+    args: &Args<'_>,
+    input: &mut impl Read,
+    terminal: bool,
+) -> Result<run::ask::Ask, String> {
+    if args.has("--lead") {
+        return Err("Use a terminal and leave out --lead.".into());
+    }
+    let raw = args.position(0, "question")?;
+    let question = if raw == "-" {
+        if terminal {
+            return Err(
+                "Put the question on standard input. Use a pipe or a here-document.".into(),
+            );
+        }
+        let mut question = stdin_text(input)?;
+        if question.ends_with('\n') {
+            question.pop();
+        }
+        question
+    } else {
+        raw.to_owned()
+    };
+    if question.trim().is_empty() {
+        return Err("Give a question.".into());
+    }
+    let name = args.value("--format").or_else(|| Format::names().next());
+    let format = name
+        .and_then(|name| Format::builtin(name).ok())
+        .ok_or("Choose a format from hall format.")?;
+    let mut models = models(args)?;
+    if models.is_empty() {
+        models.push((Program::Claude, "default".into(), 5));
+    }
+    let seats: usize = models.iter().map(|(.., n)| usize::from(*n)).sum();
+    let (least, most) = format.seat_range();
+    let seats = u16::try_from(seats).ok().filter(|n| (least..=most).contains(n))
+        .ok_or_else(|| format!("This format needs {least} to {most} agents. Set the number with --claude or --codex."))?;
+    if args.has("--no-codex") {
+        models = run::without_codex(models).ok_or_else(|| {
+            format!("--no-codex needs a --claude model. Run hall ask with the same question and --claude default={seats} --no-codex.")
+        })?;
+    }
+    Ok(run::ask::Ask {
+        question,
+        format: format.name().to_owned(),
+        options: args.values("--option").map(str::to_owned).collect(),
+        seats,
+        models,
+        dir: args.string("--dir"),
+        starts: starts(args)?,
         details: args.has("--details"),
     })
 }
@@ -773,6 +877,10 @@ fn body(input: &mut impl Read, terminal: bool, head: &[&str]) -> Result<String, 
             Err("Put the answer text on standard input. Use a pipe or a here-document.".into())
         };
     }
+    stdin_text(input)
+}
+
+fn stdin_text(input: &mut impl Read) -> Result<String, String> {
     let mut bytes = Vec::new();
     input
         .take((LINE_CAP + 1) as u64)

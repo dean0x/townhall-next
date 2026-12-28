@@ -1,0 +1,203 @@
+//! Open or find a talk before the runner starts any agent.
+
+use hall_core::engine::normal_form;
+use hall_core::entry::TalkId;
+use hall_core::format::Format;
+use serde::Deserialize;
+
+use super::{Options, Step, Work, offline};
+use crate::client;
+use crate::host::Home;
+use crate::seat::Program;
+use crate::wire::{Command, Request, Response, Source};
+
+pub struct Ask {
+    pub question: String,
+    pub format: String,
+    pub options: Vec<String>,
+    pub seats: u16,
+    pub models: Vec<(Program, String, u16)>,
+    pub dir: Option<String>,
+    pub starts: Option<u16>,
+    pub details: bool,
+}
+
+pub fn run(door: Source, ask: Ask, person: bool, show: &mut dyn FnMut(&str)) -> Response {
+    if !matches!(door, Source::Terminal) {
+        return Response::text(2, "Run hall ask in your own terminal. No talk opened.");
+    }
+    let (home, talk) = match prepare(door, &ask, person, show) {
+        Ok(ready) => ready,
+        Err(response) => return response,
+    };
+    super::run(
+        &home,
+        door,
+        Options {
+            talk: talk.as_str().to_owned(),
+            lead: None,
+            models: ask.models,
+            dir: ask.dir,
+            width: None,
+            retries: 2,
+            starts: ask.starts,
+            details: ask.details,
+        },
+        show,
+    )
+}
+
+fn prepare(
+    door: Source,
+    ask: &Ask,
+    person: bool,
+    show: &mut dyn FnMut(&str),
+) -> Step<(Home, TalkId)> {
+    let home = Home::discover().map_err(offline)?;
+    if let Some(dir) = &ask.dir {
+        client::greet_apart(&home).map_err(offline)?;
+        Work::given(&home, dir).map_err(|error| {
+            Response::text(2, format!("{error} Run hall ask with another folder."))
+        })?;
+    }
+    let call = Command::Open {
+        id: String::new(),
+        format: ask.format.clone(),
+        question: ask.question.clone(),
+        options: ask.options.clone(),
+        seats: ask.seats,
+        width: None,
+        groups: None,
+        ruling: false,
+        stay: false,
+        again: false,
+        families: Vec::new(),
+    };
+    let open = client::call_apart(&home, Request { door, call });
+    if !matches!(open.exit, 0 | 3) {
+        return Err(Response::text(open.exit, open.text));
+    }
+    let Some(data) = open.data else {
+        return Err(if open.exit == 0 {
+            need_talk()
+        } else {
+            Response::text(open.exit, open.text)
+        });
+    };
+    let talk = data["talk"]
+        .as_str()
+        .and_then(TalkId::parse)
+        .ok_or_else(need_talk)?;
+    if open.exit == 0 && data["words_saved"] == false {
+        return Err(Response::text(
+            5,
+            "The question was saved, but the hall could not save its words. Run the same hall ask command again.",
+        ));
+    }
+    if open.exit != 0 || data["new"] != true {
+        resume(&home, door, &talk, ask, person, show)?;
+    }
+    Ok((home, talk))
+}
+
+#[derive(Deserialize)]
+struct Inputs {
+    format: String,
+    seats: u16,
+    question: String,
+    options: Vec<String>,
+}
+
+fn need_talk() -> Response {
+    Response::text(
+        5,
+        "The hall could not read the open question. No agent started. Run hall watch.",
+    )
+}
+
+fn resume(
+    home: &Home,
+    door: Source,
+    talk: &TalkId,
+    ask: &Ask,
+    person: bool,
+    show: &mut dyn FnMut(&str),
+) -> Step<()> {
+    let talk = talk.as_str();
+    let call = Command::Run {
+        talk: talk.to_owned(),
+        lead: None,
+    };
+    let reply = client::call_open(home, Request { door, call });
+    let saved: Inputs = reply
+        .data
+        .filter(|_| reply.exit == 0)
+        .and_then(|data| serde_json::from_value(data).ok())
+        .filter(|saved: &Inputs| Format::names().any(|name| name == saved.format))
+        .ok_or_else(need_talk)?;
+    if normal_form(&saved.question) != normal_form(&ask.question) {
+        return Err(need_talk());
+    }
+    let reason = if saved.format != ask.format {
+        Some("another format")
+    } else if saved.seats != ask.seats {
+        Some("another number of agents")
+    } else if normalized(&saved.options) != normalized(&ask.options) {
+        Some("other options")
+    } else {
+        None
+    };
+    if let Some(reason) = reason {
+        return Err(mismatch(talk, &saved, ask, reason, person));
+    }
+    if !person {
+        show(&format!(
+            "This question is open as {talk} ({}, {} seats). The hall goes on with it.",
+            saved.format, saved.seats
+        ));
+    }
+    Ok(())
+}
+
+fn normalized(options: &[String]) -> Vec<String> {
+    let mut names: Vec<_> = options.iter().map(|text| normal_form(text)).collect();
+    names.sort_unstable();
+    names
+}
+
+fn mismatch(talk: &str, saved: &Inputs, ask: &Ask, reason: &str, person: bool) -> Response {
+    let Inputs {
+        format,
+        seats,
+        options,
+        ..
+    } = saved;
+    if person {
+        let options = if options.is_empty() {
+            ""
+        } else {
+            " Add the same --option texts as before."
+        };
+        Response::text(
+            2,
+            format!(
+                "This question is open already, with {reason}. Nothing started.\n\
+             To go on with it, run: hall ask \"the same question\" --format {format} --claude default={seats}{options}\n\
+             To start new, run: hall stop {talk}. This ends the open question. Then run your command again."
+            ),
+        )
+    } else {
+        let difference = if reason == "other options" {
+            "Your command has other options.".to_owned()
+        } else {
+            format!("Your command asks for {}, {} seats.", ask.format, ask.seats)
+        };
+        Response::text(
+            2,
+            format!(
+                "This question is open as {talk} ({format}, {seats} seats). {difference}\n\
+             No agent started. Use the same format, seats and options as before."
+            ),
+        )
+    }
+}

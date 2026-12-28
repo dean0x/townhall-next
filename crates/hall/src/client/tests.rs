@@ -197,16 +197,12 @@ fn a_client_waits_for_a_place_in_a_full_queue() {
         checked(listener.accept());
         listener
     });
-    let call = Command::Next {
-        word: String::new(),
-        wait: false,
-    };
-    assert!(checked(initial(&home, &call, false)).is_some());
+    assert!(checked(initial(&home, false, false)).is_some());
 
     // After the end of the process its socket refuses each client, so the wait has a limit.
     drop(checked(accepts.join()));
     let start = Instant::now();
-    assert!(checked(initial(&home, &call, false)).is_none());
+    assert!(checked(initial(&home, false, false)).is_none());
     assert!(start.elapsed() < Duration::from_secs(3));
 }
 
@@ -411,6 +407,7 @@ fn a_peer_that_closed_before_the_greeting_counts_as_lost_contact() {
             bytes: b"",
             command: &command,
             start: false,
+            apart: false,
         };
         assert!(
             checked(

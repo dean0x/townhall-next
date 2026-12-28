@@ -1,6 +1,7 @@
 //! Carry a talk to its end with agents. For each due seat, start a fresh agent, give it the
 //! card and send its last message as the answer.
 
+pub mod ask;
 mod check;
 mod files;
 

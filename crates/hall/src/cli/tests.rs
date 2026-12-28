@@ -17,8 +17,15 @@ fn help_parser_and_process_list_the_same_commands() {
     assert_eq!(visible.len(), SPECS.len());
     assert_eq!(visible[..4], ["join", "next", "read", "say"]);
     let mut commands: BTreeSet<_> = visible.into_iter().collect();
-    // The client answers these two itself.
-    assert!(commands.remove("help") && commands.remove("format"));
+    assert_eq!(
+        help.lines()
+            .find(|line| line.starts_with("Other commands:"))
+            .unwrap(),
+        "Other commands:"
+    );
+    assert!(help.contains("\nOther commands:\n  hall ask "));
+    // The client answers these commands itself.
+    assert!(commands.remove("help") && commands.remove("format") && commands.remove("ask"));
     assert_eq!(commands, door::command_names());
     for spec in SPECS {
         let args = [spec.word, "--not-a-flag"].map(OsString::from);
@@ -209,7 +216,7 @@ fn only_plain_terminal_results_change_the_request_bytes() {
         let Ok(Action::Send(call)) = parse(&args, &mut io::empty(), false).0 else {
             panic!("This is not a result.");
         };
-        serde_json::to_string(&for_person(call, source, terminal)).unwrap()
+        serde_json::to_string(&result_view(call, source, terminal)).unwrap()
     };
     const SHORT: &str = r#"{"op":"result","talk":"tabcd","json":false,"details":false,"same":[]}"#;
     for (source, terminal) in [
@@ -334,4 +341,66 @@ fn no_codex_keeps_the_seats_and_their_order() {
             "claude opus 1"
         ]
     );
+}
+
+#[test]
+fn all_ask_flags_in_help_are_recognized() {
+    let spec = SPECS.iter().find(|spec| spec.word == "ask").unwrap();
+    let mut names: BTreeSet<_> = BTreeSet::new();
+    for word in spec
+        .form
+        .split(['[', ']', ' '])
+        .filter(|word| word.starts_with("--"))
+    {
+        let values = [Some(word), Some("sample")];
+        assert!(
+            fields(spec, values.into_iter(), &mut false).is_ok(),
+            "{word}"
+        );
+        names.insert(word);
+    }
+    assert!(names.is_superset(&BTreeSet::from([
+        "--starts",
+        "--details",
+        "--no-codex",
+        "--lead"
+    ])));
+}
+
+#[test]
+fn a_question_on_standard_input_has_a_bound_and_no_terminal_read() {
+    let args = ["ask", "-"].map(OsString::from);
+    let mut input = Cursor::new(b"Leave this unread.");
+    let answer = parse(&args, &mut input, true).0.err().unwrap();
+    assert!(
+        answer
+            .text
+            .starts_with("Put the question on standard input.")
+    );
+    assert_eq!(input.position(), 0);
+    for (input, start) in [
+        (vec![b' '; LINE_CAP + 1], "Standard input is too long."),
+        (vec![0xff], "Standard input is not UTF-8."),
+        (b" \n".to_vec(), "Give a question."),
+    ] {
+        let answer = parse(&args, &mut input.as_slice(), false).0.err().unwrap();
+        assert_eq!(answer.exit, 2);
+        assert!(answer.text.starts_with(start));
+    }
+    let mut input: &[u8] = b"Which room?\n\n";
+    let Ok(Action::Ask(ask)) = parse(&args, &mut input, false).0 else {
+        panic!("The question was refused.");
+    };
+    assert_eq!(ask.question, "Which room?\n");
+}
+
+#[test]
+fn an_unknown_ask_flag_does_not_repeat_an_argument() {
+    let args = ["ask", "--unprinted-sample", "--json"].map(OsString::from);
+    let (reply, json) = parse(&args, &mut io::empty(), false);
+    assert!(json);
+    let reply = reply.err().unwrap();
+    assert_eq!(reply.exit, 2);
+    assert!(reply.text.starts_with("Unknown flag."));
+    assert!(!reply.text.contains("unprinted-sample"));
 }

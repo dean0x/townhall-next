@@ -338,7 +338,7 @@ fn help_opens_with_the_first_use() {
     ] {
         assert_eq!(lines.next(), Some(expected));
     }
-    assert!(help.contains("\nOther commands:\n  hall open "));
+    assert!(help.contains("\nOther commands:\n  hall ask "));
 }
 
 #[test]

@@ -1,6 +1,8 @@
 //! A private process leaves only after its last work.
 #![cfg(debug_assertions)]
 
+#[path = "support/ask.rs"]
+mod ask;
 mod support;
 
 use std::os::unix::net::UnixDatagram;
@@ -489,11 +491,12 @@ fn twenty_clients_at_idle_close_get_one_new_process_and_one_save_each() {
     let hold = "before_socket_close";
     let (gate, mut old) = Gate::boot(&home, hold);
     gate.reached(hold);
+    ask::stand_ins(&home);
     let dir = home.dir();
     let close = Instant::now() + Duration::from_millis(2400);
-    let launch = |args: &[&str]| {
+    let launch = |mut command: std::process::Command| {
         let mut child = Runner::new(
-            home.command(args)
+            command
                 .env("HALL_TEST_HOLD", hold)
                 .env("HALL_TEST_EVENTS", home.path.with_file_name("events.sock")),
             &dir,
@@ -503,8 +506,8 @@ fn twenty_clients_at_idle_close_get_one_new_process_and_one_save_each() {
         child
     };
     let mut clients = vec![
-        launch(&["serve"]),
-        launch(&[
+        launch(home.command(&["serve"])),
+        launch(home.command(&[
             "order",
             "Check the hook first.",
             "--from",
@@ -514,14 +517,24 @@ fn twenty_clients_at_idle_close_get_one_new_process_and_one_save_each() {
             "--lead",
             talk["lead"].as_str().unwrap(),
             "--json",
-        ]),
+        ])),
     ];
-    for n in 0..18 {
+    for n in 0..17 {
         let question = format!("Which door serves room {n}?");
-        clients.push(launch(&[
-            "open", "decision", &question, "--seats", "3", "--json",
-        ]));
+        clients.push(launch(
+            home.command(&["open", "decision", &question, "--seats", "3", "--json"]),
+        ));
     }
+    clients.push(launch(ask::terminal(
+        &home,
+        &[
+            "ask",
+            "Which door serves the workshop?",
+            "--starts",
+            "1",
+            "--json",
+        ],
+    )));
     let pids: Vec<_> = clients
         .iter()
         .map(|child| Pid::from_child(&child.process.0))
@@ -535,7 +548,8 @@ fn twenty_clients_at_idle_close_get_one_new_process_and_one_save_each() {
     let mut talks = BTreeSet::new();
     for (i, child) in clients.into_iter().enumerate() {
         let (exit, shown) = child.end_within(deadline.saturating_duration_since(Instant::now()));
-        assert_eq!(exit, Some(0), "Client {i}: {shown}");
+        let is_ask = i == 19;
+        assert_eq!(exit, Some(i32::from(is_ask)), "Client {i}: {shown}");
         if i == 0 {
             assert!(shown.starts_with("The hall is open: hall "), "{shown}");
         } else if i == 1 {
@@ -548,7 +562,12 @@ fn twenty_clients_at_idle_close_get_one_new_process_and_one_save_each() {
                 "{shown}"
             );
         } else {
-            let reply: Value = serde_json::from_str(&shown).unwrap();
+            // The pseudo terminal can echo its end-of-input marker before the JSON.
+            let start = shown.find('{').unwrap();
+            let reply: Value = serde_json::from_str(&shown[start..]).unwrap();
+            if is_ask {
+                assert_eq!(reply["data"]["starts"], 1, "{shown}");
+            }
             let id = reply["data"]["talk"].as_str().unwrap();
             assert!(
                 talks.insert(id.to_owned()),
