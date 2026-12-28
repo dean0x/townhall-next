@@ -598,3 +598,38 @@ fn verify_reports_damage_with_exit_one() {
         .unwrap();
     assert!(run(&home, &["verify"], 1).contains(&format!("{talk}: damaged.")));
 }
+
+#[test]
+fn each_view_of_a_talk_with_damaged_rows_names_the_check_and_another_talk_goes_on() {
+    let home = Home::new();
+    let server = home.serve();
+    let bad = open(&home);
+    let other = ["open", "decision", "Which way?", "--seats", "3", "--json"];
+    let good = json(&home.run(&other), 0)["data"].clone();
+    // A process that runs has the talk in memory, so the damage counts from the next start.
+    drop(server);
+    let talk = bad["talk"].as_str().unwrap();
+    let db = rusqlite::Connection::open(home.path.join("hall.db")).unwrap();
+    let damage = "UPDATE entry SET at = at + 1 WHERE talk = ?1 AND n = 1";
+    assert_eq!(db.execute(damage, [talk]).unwrap(), 1);
+    drop(db);
+
+    let _server = home.serve();
+    let word = bad["seats"][0]["word"].as_str().unwrap();
+    for args in [
+        &["next", word][..],
+        &["read", word, "1"],
+        &["result", talk],
+        &["result", talk, "--details"],
+        &["why", talk],
+        &["watch", talk],
+    ] {
+        let shown = run(&home, args, 5);
+        assert_eq!(
+            shown, "This talk has damaged rows. Run hall verify.\n",
+            "{args:?}"
+        );
+    }
+    let word = good["seats"][0]["word"].as_str().unwrap();
+    say(&home, &code(&home, word), &["pass"], "", 0);
+}
