@@ -692,10 +692,7 @@ fn vote_by_group(play: &Talk<'_>) {
     }
 }
 
-#[test]
-fn no_command_shows_a_discussion_outside_its_group_until_the_release() {
-    let home = Home::new();
-    let _stop = home.stop_on_drop();
+fn open_grouped_decision(home: &Home) -> Value {
     let args = [
         "open",
         "decision",
@@ -713,7 +710,48 @@ fn no_command_shows_a_discussion_outside_its_group_until_the_release() {
         "--ruling",
         "--json",
     ];
-    let opened = json(&home.run(&args), 0)["data"].clone();
+    json(&home.run(&args), 0)["data"].clone()
+}
+
+#[test]
+fn a_collect_restart_refusal_names_the_commands_that_work() {
+    let home = Home::new();
+    let _stop = home.stop_on_drop();
+    let opened = open_grouped_decision(&home);
+    let play = Talk::new(&home, &opened);
+    for _ in 0..2 {
+        play.pass(&[0, 1, 2, 3, 4, 5]);
+    }
+    vote_by_group(&play);
+    let order = [
+        "order",
+        "Check the cost.",
+        "--talk",
+        play.talk,
+        "--lead",
+        play.lead,
+    ];
+    let expected = format!(
+        "Not saved. The groups could read each other if this step starts again.\n\
+         Run hall order \"TEXT\" --talk {}, or open a new talk.\n",
+        play.talk,
+    );
+    let refusal = home.run(&[&order[..], &["--from", "options"]].concat());
+    assert_eq!(answer(&refusal, 3), expected);
+    let refusal = home.run(&[&order[..], &["--from", "options", "--json"]].concat());
+    assert_eq!(json(&refusal, 3)["text"], expected);
+    run(&home, &order, 0);
+    let card = home.run(&["next", play.words[0]]);
+    let shown = answer(&card, 0);
+    assert!(shown.contains(": first vote"));
+    assert!(shown.contains("Check the cost."));
+}
+
+#[test]
+fn no_command_shows_a_discussion_outside_its_group_until_the_release() {
+    let home = Home::new();
+    let _stop = home.stop_on_drop();
+    let opened = open_grouped_decision(&home);
     let play = Talk::new(&home, &opened);
     let all = [0, 1, 2, 3, 4, 5];
     play.pass(&all);

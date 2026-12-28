@@ -486,6 +486,12 @@ impl Talk {
             .ok_or(ApplyError::Number)
     }
 
+    pub(crate) fn discussion_started(&self, track: TrackId) -> bool {
+        self.tracks
+            .get(&track)
+            .is_some_and(|state| state.first_discussion.is_some())
+    }
+
     /// The group of a late collect text sent after the discussion started.
     pub(crate) fn late_collect_group(&self, entry: &Saved) -> Option<u16> {
         let Action::Say {

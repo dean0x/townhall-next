@@ -1806,6 +1806,10 @@ impl View<'_> {
                     Refusal::Closed => ("Not saved. This step is closed.".into(), next()?),
                     Refusal::Ended(outcome) => (format!("This talk ended: {}.", outcome.name()), result()),
                     Refusal::OrderStep => (self.wrong_step(), self.reopen_command().unwrap_or_else(|| format!("hall due {}", self.name()))),
+                    Refusal::SealedCollectRestart => (
+                        "Not saved. The groups could read each other if this step starts again.".into(),
+                        format!("hall order \"TEXT\" --talk {}, or open a new talk", self.name()),
+                    ),
                     Refusal::OrdersFull => ("Not saved. The orders are full.".into(), format!("hall order TEXT --talk {} --retire ID", self.name())),
                     Refusal::Retire => ("Not saved. You can not retire that order.".into(), format!("hall why {}", self.name())),
                     Refusal::LeadRestart => ("The lead has used its restart for this step. A person can give this order.".into(), format!("hall order TEXT --talk {}", self.name())),

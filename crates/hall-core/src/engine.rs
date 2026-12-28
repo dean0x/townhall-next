@@ -142,6 +142,7 @@ pub enum Refusal {
         newest: u32,
     },
     OrderStep,
+    SealedCollectRestart,
     OrdersFull,
     Retire,
     LeadRestart,
@@ -1174,6 +1175,21 @@ impl Tx<'_> {
             Ok(text) => text.as_str(),
             Err(e) => return Ok(Refusal::Answer(e).into()),
         };
+        if self.talk.discussion_started(input.track)
+            && !self.talk.ballots_released(input.track)
+            && self.talk.roster().ok_or(ApplyError::Row)?.groups > 1
+            && input.from.is_some_and(|name| {
+                self.talk
+                    .format()
+                    .steps()
+                    .iter()
+                    .any(|def| def.name == name && def.kind == StepKind::Collect)
+            })
+        {
+            // A refused order saves no rows. The clock can close the step separately.
+            self.drafts.clear();
+            return Ok(Refusal::SealedCollectRestart.into());
+        }
         let same = self.talk.order_with_text(body);
         if end.is_none()
             && let Some((order, entry)) = same

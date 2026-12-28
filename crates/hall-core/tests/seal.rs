@@ -1341,6 +1341,94 @@ fn a_saved_page_does_not_let_another_group_name_a_late_fact() {
 }
 
 #[test]
+fn collect_restarts_do_not_cross_an_unreleased_discussion() {
+    let mut play = open_groups("decision", 6, 2);
+    late_collect_codes(&mut play);
+    score_due(&mut play);
+    let mut plain = play.clone();
+    assert!(matches!(
+        plain.order(None),
+        Reply::Ordered {
+            restart: Some(3),
+            ..
+        }
+    ));
+    for (step, seconds) in [(4, 600), (5, 0)] {
+        assert_eq!(play.talk.current(MAIN).unwrap().0.step, step);
+        for from in ["facts", "options"] {
+            let before = replay(&play.talk);
+            let reply = play.send_at(
+                Input::Order(GiveOrder {
+                    id: rid("collect-restart"),
+                    track: MAIN,
+                    actor: Control::Terminal,
+                    text: "Check the cost.",
+                    from: Some(from),
+                    retire: None,
+                }),
+                seconds,
+            );
+            assert_eq!(reply.exit(), 3, "step {step}, from {from}");
+            assert!(play.talk == before, "The refused order changed the talk.");
+            let request = Request::Receipt(Receipt {
+                reply,
+                submitted_pass: false,
+                word: None,
+            });
+            let out = render(&play.talk, MAIN, Viewer::Person, request).unwrap();
+            assert_eq!(
+                out.text,
+                concat!(
+                    "Not saved. The groups could read each other if this step starts again.\n",
+                    "Run hall order \"TEXT\" --talk t9m1, or open a new talk.\n",
+                )
+            );
+        }
+        if step == 4 {
+            play.pass_due();
+            play.talk = replay(&play.talk);
+        }
+    }
+    assert!(matches!(
+        play.order(Some("last_vote")),
+        Reply::Ordered {
+            restart: Some(5),
+            ..
+        }
+    ));
+}
+
+#[test]
+fn collect_restarts_still_work_outside_the_sealed_discussion() {
+    for (groups, discuss) in [(1, true), (2, false), (2, true)] {
+        let mut play = open_groups("decision", 6, groups);
+        late_collect_codes(&mut play);
+        if discuss {
+            score_due(&mut play);
+        }
+        let released = groups == 2 && discuss;
+        if released {
+            play.pass_due();
+            score_due(&mut play);
+        }
+        assert!(
+            matches!(play.order(Some("facts")), Reply::Ordered { restart: Some(1), after_release, .. } if after_release == released)
+        );
+        if released {
+            late_collect_codes(&mut play);
+            score_due(&mut play);
+            play.pass_due();
+            score_due(&mut play);
+            let out = render(&play.talk, MAIN, Viewer::Person, Request::Result(())).unwrap();
+            assert!(
+                out.text
+                    .contains("The groups could read each other before this vote.")
+            );
+        }
+    }
+}
+
+#[test]
 fn a_fact_in_a_lead_order_goes_to_all_groups_at_once() {
     let mut play = open_groups("decision", 6, 2);
     late_collect_codes(&mut play);
