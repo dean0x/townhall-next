@@ -340,3 +340,68 @@ fn the_views_name_who_saved_the_act() {
         assert!(why.contains(&line), "{why}");
     }
 }
+
+/// Seats 1 to `n` pass, and the others give no answer before the time limit of the step.
+fn only_pass(play: &mut Play, n: u16) {
+    for n in 1..=n {
+        play.cast(n, "pass");
+    }
+    let step = at(play);
+    play.send_at(Input::Limit(MAIN), 900);
+    assert_ne!(at(play), step);
+}
+
+#[test]
+fn a_vote_waits_for_all_seats_if_too_few_answered_before_it() {
+    // The first vote needs 2 ballots.
+    let mut first = Play::open(3, false, 1);
+    first.pass_due();
+    only_pass(&mut first, 1);
+    assert_eq!((at(&first), holding(&first)), ((3, 1), vec![1, 2, 3]));
+    first.cast(1, NORTH);
+    assert_eq!((at(&first), holding(&first)), ((3, 1), vec![2, 3]));
+    let mut late = first.clone();
+    first.cast(2, NORTH);
+    first.cast(3, NORTH);
+    assert_eq!((at(&first), outcome(&first)), ((4, 1), None));
+    replay(&first.talk);
+
+    // Without a second ballot, only the time limit ends the talk.
+    late.send_at(Input::Limit(MAIN), 599);
+    assert_eq!((at(&late), outcome(&late)), ((3, 1), None));
+    late.send_at(Input::Limit(MAIN), 600);
+    assert_eq!(outcome(&late), Some(Outcome::TooFew));
+    replay(&late.talk);
+
+    // The last vote of 5 seats needs 3 ballots.
+    for (answered, holds) in [(1, 5), (2, 5), (3, 3)] {
+        let mut last = Play::open(5, false, 1);
+        last.pass_due();
+        last.pass_due();
+        for n in 1..=5 {
+            last.cast(n, NORTH);
+        }
+        only_pass(&mut last, answered);
+        assert_eq!(at(&last), (5, 1));
+        assert_eq!(holding(&last), (1..=holds).collect::<Vec<_>>());
+        for n in 1..=3 {
+            assert_eq!(outcome(&last), None);
+            last.cast(n, NORTH);
+        }
+        assert_eq!(outcome(&last).is_some(), holds == 3);
+        replay(&last.talk);
+    }
+}
+
+#[test]
+fn a_silent_seat_does_not_hold_a_vote_that_waits_for_all_seats() {
+    let mut play = Play::open(3, false, 1);
+    play.pass_due();
+    only_pass(&mut play, 1);
+    silent(&mut play, 3);
+    assert_eq!(holding(&play), [1, 2]);
+    play.cast(1, NORTH);
+    play.cast(2, NORTH);
+    assert_eq!((at(&play), outcome(&play)), ((4, 1), None));
+    replay(&play.talk);
+}

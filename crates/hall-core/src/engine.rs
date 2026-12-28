@@ -1766,13 +1766,20 @@ fn make_start(
         .copied()
         .filter(|seat| restarted || !silent(talk, place, *seat))
         .collect();
-    if holds.is_empty() {
+    let asked = u16::try_from(eligible.len()).map_err(|_| ApplyError::Rules)?;
+    // A vote with fewer ballots than it needs ends the talk, so a few seats do not close it alone.
+    let least = if def.kind == StepKind::Vote {
+        def.close.need.required(asked)
+    } else {
+        1
+    };
+    if holds.len() < usize::from(least) {
         holds.clone_from(&eligible);
     }
     let voters = if def.is_ruling() {
         u16::from(roster.ruling)
     } else {
-        u16::try_from(eligible.len()).map_err(|_| ApplyError::Rules)?
+        asked
     };
     let limit = step_limit(def, voters, roster.width);
     let discussion = texts(talk, place.track, |kind| {
