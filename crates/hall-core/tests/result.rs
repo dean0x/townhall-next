@@ -5,10 +5,10 @@ pub mod answers;
 pub mod support;
 
 use answers::{Words, answer, read, seat_card};
-use hall_core::engine::{Control, Input, Open, Reply, Rule, Silent, Stop};
-use hall_core::entry::{Door, TalkId};
+use hall_core::engine::{Control, Input, Open, Planned, Reply, Rule, Silent, Stop};
+use hall_core::entry::{Door, Draft, EntryNo, TalkId, TrackId};
 use hall_core::format::Format;
-use hall_core::talk::{MAIN, Outcome, Talk};
+use hall_core::talk::{MAIN, Outcome, Payload, Talk};
 use hall_core::text::{Join, OptionId};
 use hall_core::view::{
     CliCard, Data, ReadEntry, Request, ResultData, ResultForm, Same, Viewer, render,
@@ -408,6 +408,116 @@ fn a_review_names_the_three_heaviest_findings_and_no_winner() {
     ] {
         let text = show(&play, request).to_lowercase();
         assert!(!text.contains("winner") && !text.contains(" top"), "{text}");
+    }
+}
+
+fn joined_review() -> Play {
+    let mut play = open("review", 5, false, "What needs a repair?", &[]);
+    for (n, answer) in [
+        (3, "finding\nThe gate sticks."),
+        (1, "finding\nThe gate sticks."),
+        (2, "finding\nThe gate sticks."),
+        (4, "finding\nThe latch is loose."),
+    ] {
+        play.cast(n, answer);
+    }
+    play.cast(
+        5,
+        "answer --to e3\nI can fix it.\n---\nanswer --to e6\nI can fix it.",
+    );
+    for n in 1..=4 {
+        play.cast(n, "score A=8 B=7");
+    }
+    play
+}
+
+#[test]
+fn equal_findings_name_all_their_agents_in_entry_order() {
+    let play = joined_review();
+    for request in [Request::Result(()), Request::ResultDetails(())] {
+        let text = show(&play, request);
+        assert_eq!(text.matches("The gate sticks.").count(), 1);
+        assert_eq!(text.matches("The latch is loose.").count(), 1);
+        assert!(text.contains("(agents: s3, s1, s2)"), "{text}");
+        assert!(!text.contains("(agents: s4)"));
+    }
+    let data = data(&play);
+    let mut options = data
+        .options
+        .iter()
+        .map(|item| toml::Value::try_from(item).unwrap());
+    let first = options.next().unwrap();
+    let second = options.next().unwrap();
+    let authors = [3, 1, 2].map(toml::Value::Integer).to_vec();
+    assert_eq!(
+        first.get("authors").or_else(|| second.get("authors")),
+        Some(&toml::Value::Array(authors))
+    );
+    assert_ne!(
+        first.get("authors").is_some(),
+        second.get("authors").is_some()
+    );
+}
+
+#[test]
+fn a_join_never_names_a_sealed_author() {
+    let play = joined_review();
+    let talk = &play.talk;
+    let mut projected = Talk::new(talk.id().clone(), talk.format().clone());
+    let foreign = TrackId { panel: 1, grp: 0 };
+    let start = talk
+        .entries()
+        .find(|row| matches!(row.row.data.value, Payload::Start(_)))
+        .unwrap();
+    let other = talk.entry(EntryNo::new(6).unwrap()).unwrap();
+    let n = u64::try_from(talk.entries().count()).unwrap();
+    let hidden = EntryNo::new(n + 2).unwrap();
+    for saved in talk.entries() {
+        let mut row = saved.row.clone();
+        if let Payload::Close(close) = &mut row.data.value {
+            for group in &mut close.joined {
+                if group.len() == 3 {
+                    group.push(hidden);
+                }
+            }
+        }
+        Planned {
+            n: saved.n,
+            draft: Draft {
+                row,
+                body: saved.body.clone(),
+            },
+        }
+        .apply(&mut projected)
+        .unwrap();
+    }
+    // A join can name a row that its viewer cannot read.
+    for (n, saved) in [(n + 1, start), (n + 2, other)] {
+        let mut row = saved.row.clone();
+        row.place.track = foreign;
+        Planned {
+            n: EntryNo::new(n).unwrap(),
+            draft: Draft {
+                row,
+                body: saved.body.clone(),
+            },
+        }
+        .apply(&mut projected)
+        .unwrap();
+    }
+    for viewer in [Viewer::Person, Viewer::Lead, Viewer::Seat(seat(4))] {
+        let output = render(&projected, MAIN, viewer, Request::ResultJson(())).unwrap();
+        assert_eq!(output.exit, 0);
+        assert!(output.text.contains("(agents: s3, s1, s2)"));
+        let Some(Data::Result(data)) = output.data else {
+            panic!("No result data")
+        };
+        let line = data
+            .options
+            .iter()
+            .find(|line| !line.authors.is_empty())
+            .unwrap();
+        assert_eq!(line.authors.as_slice(), &[seat(3), seat(1), seat(2)]);
     }
 }
 

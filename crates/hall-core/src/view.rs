@@ -143,6 +143,19 @@ pub struct OptionText {
     pub option: OptionId,
     pub entry: EntryNo,
     pub text: String,
+    /// Agents of a joined text, in the order of the entries.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub authors: Vec<SeatId>,
+}
+
+impl OptionText {
+    fn author_line(&self) -> String {
+        if self.authors.is_empty() {
+            String::new()
+        } else {
+            format!(" (agents: {})", list(&self.authors, ", "))
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -1187,15 +1200,7 @@ impl View<'_> {
         };
         let has_own = roster.seats.len() <= ALL_FACTS_UP_TO;
         let priority: BTreeSet<_> = deal.named.iter().chain(&deal.common).collect();
-        let groups: Vec<_> = self
-            .talk
-            .tracks
-            .get(&self.track)
-            .into_iter()
-            .flat_map(|t| t.laps.values())
-            .filter_map(|lap| self.talk.closed(lap))
-            .flat_map(|close| &close.joined)
-            .collect();
+        let groups: Vec<_> = self.joined_groups().collect();
         let of_kind = |id: &EntryNo| self.entry(*id).filter(|entry| entry.kind() == kind);
         let mut seen = BTreeSet::new();
         let mut facts = Vec::new();
@@ -2001,9 +2006,41 @@ impl View<'_> {
         })
     }
 
+    fn joined_groups(&self) -> impl Iterator<Item = &Vec<EntryNo>> {
+        self.talk
+            .tracks
+            .get(&self.track)
+            .into_iter()
+            .flat_map(|track| track.laps.values())
+            .filter_map(|lap| self.talk.closed(lap))
+            .flat_map(|close| &close.joined)
+    }
+
+    fn joined_authors(&self, group: &[EntryNo]) -> Vec<SeatId> {
+        let mut entries = group.to_vec();
+        entries.sort_unstable();
+        let visible = entries.into_iter().filter_map(|id| self.entry(id));
+        let mut visible = visible.peekable();
+        let Some(first) = visible.next().filter(|_| visible.peek().is_some()) else {
+            return Vec::new();
+        };
+        let mut seen = BTreeSet::new();
+        [first]
+            .into_iter()
+            .chain(visible)
+            .filter_map(Visible::seat)
+            .filter(|seat| seen.insert(*seat))
+            .collect()
+    }
+
     /// The options that a viewer can see, best first by the newest vote with ballots.
     fn options(&self, votes: [Option<&Tally>; 2]) -> Result<Vec<OptionText>, ViewError> {
         let (_, plan) = self.talk.current(self.track).ok_or(ViewError::Row)?;
+        let groups: BTreeMap<_, _> = self
+            .joined_groups()
+            .filter(|group| group.len() > 1)
+            .filter_map(|group| Some((*group.first()?, group)))
+            .collect();
         let mut options: Vec<_> = plan
             .options
             .iter()
@@ -2012,6 +2049,9 @@ impl View<'_> {
                     option: line.label,
                     entry: line.entry,
                     text: self.entry(line.entry)?.printed()?,
+                    authors: groups
+                        .get(&line.entry)
+                        .map_or_else(Vec::new, |group| self.joined_authors(group)),
                 })
             })
             .collect();
@@ -2132,7 +2172,13 @@ impl View<'_> {
             let best = best_first(newest([data.first.as_ref(), data.last.as_ref()]));
             writeln!(text, "\n{item}S{best}")?;
             for line in &data.options {
-                writeln!(text, "{item} {}\n{}", line.option, line.text)?;
+                writeln!(
+                    text,
+                    "{item} {}{}\n{}",
+                    line.option,
+                    line.author_line(),
+                    line.text
+                )?;
             }
         }
         if format.result().lists.contains(&ResultList::Against)
@@ -2670,9 +2716,12 @@ impl View<'_> {
     }
 
     fn quote_item(&self, data: &ResultData, letter: OptionId) -> Result<String, ViewError> {
-        let mut lines = data.options.iter();
-        let line = lines.find(|line| line.option == letter);
-        self.quote(&letter.to_string(), line.ok_or(ViewError::Row)?.entry)
+        let line = data
+            .options
+            .iter()
+            .find(|line| line.option == letter)
+            .ok_or(ViewError::Row)?;
+        self.quote(&format!("{letter}{}", line.author_line()), line.entry)
     }
 
     /// Why the talk has no result.
