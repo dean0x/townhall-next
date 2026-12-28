@@ -286,18 +286,83 @@ fn another_command_gets_one_right_command() {
     for (args, command) in [
         (&["server"][..], "hall help"),
         (&["serve", "now"][..], "hall serve"),
+        (&["--help", "now"][..], "hall help"),
+        (&["--version", "now"][..], "hall help"),
     ] {
         let result = home.run(args);
         assert_eq!(result.status.code(), Some(2));
         assert!(text(&result.stderr).contains(&format!("Use: {command}")));
         assert_eq!(text(&result.stderr).matches("Use: hall ").count(), 1);
     }
-    let empty = home.run(&[]);
-    let help = home.run(&["help"]);
-    assert!(empty.status.success());
-    assert_eq!(empty, help);
-    assert!(text(&help.stdout).starts_with("Seat commands:"));
     assert!(!home.path.exists());
+}
+
+fn local_output(home: &Home, args: &[&str]) -> Vec<u8> {
+    let stop = home.stop_on_drop();
+    let result = output(home.command(args).env("PATH", home.dir().join("bin")));
+    assert!(!home.path.exists(), "{args:?} made a hall home");
+    assert!(
+        !home.dir().join(".hall").exists(),
+        "{args:?} made a default home"
+    );
+    assert_eq!(
+        result.status.code(),
+        Some(0),
+        "{args:?}: {}",
+        text(&result.stderr)
+    );
+    assert!(
+        result.stderr.is_empty(),
+        "{args:?}: {}",
+        text(&result.stderr)
+    );
+    drop(stop);
+    result.stdout
+}
+
+#[test]
+fn help_opens_with_the_first_use() {
+    let home = Home::new();
+    home.stand_in("/usr/bin/false");
+    let stdout = local_output(&home, &["help"]);
+    let help = text(&stdout);
+    let mut lines = help.lines();
+    for expected in [
+        r#"hall ask "Question?""#,
+        "5 agents of Claude Code answer your question together, vote, and give one result. If only Codex is ready, Codex answers.",
+        r#"More: --dir . (let them read this folder), --option "TEXT" (your own choice), --format NAME, --starts N (a limit)."#,
+        "Report a fault: https://github.com/dean0x/townhall/issues",
+        "",
+        "Seat commands:",
+        "  hall join <seat-word> [--family <name>]",
+    ] {
+        assert_eq!(lines.next(), Some(expected));
+    }
+    assert!(help.contains("\nOther commands:\n  hall open "));
+}
+
+#[test]
+fn each_help_form_prints_the_same_text_without_a_home() {
+    let home = Home::new();
+    home.stand_in("/usr/bin/false");
+    let base = local_output(&home, &[]);
+    for word in ["help", "--help", "-h"] {
+        let stdout = local_output(&home, &[word]);
+        assert_eq!(stdout.len(), base.len(), "{word}");
+        let first_difference = stdout.iter().zip(&base).position(|(a, b)| a != b);
+        assert_eq!(first_difference, None, "{word}: byte offset");
+    }
+}
+
+#[test]
+fn each_version_flag_prints_the_workspace_version_without_a_home() {
+    let home = Home::new();
+    home.stand_in("/usr/bin/false");
+    let expected = format!("hall {}\n", env!("CARGO_PKG_VERSION"));
+    for word in ["--version", "-V"] {
+        let stdout = local_output(&home, &[word]);
+        assert_eq!(text(&stdout), expected, "{word}");
+    }
 }
 
 #[cfg(target_os = "macos")]

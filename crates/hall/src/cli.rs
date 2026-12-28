@@ -187,7 +187,14 @@ const SPECS: &[Spec] = &[
 ];
 
 fn help() -> String {
-    let mut lines = vec!["Seat commands:".to_owned()];
+    let mut lines = vec![
+        r#"hall ask "Question?""#.into(),
+        "5 agents of Claude Code answer your question together, vote, and give one result. If only Codex is ready, Codex answers.".into(),
+        r#"More: --dir . (let them read this folder), --option "TEXT" (your own choice), --format NAME, --starts N (a limit)."#.into(),
+        "Report a fault: https://github.com/dean0x/townhall/issues".into(),
+        String::new(),
+        "Seat commands:".into(),
+    ];
     for spec in SPECS {
         if spec.name == Name::Open {
             lines.push("Other commands:".into());
@@ -337,6 +344,14 @@ fn parse(
     let Some(command) = command else {
         return (Ok(Action::Print(help())), json);
     };
+    match (command, words.len()) {
+        (Some("--help" | "-h"), 0) => return (Ok(Action::Print(help())), json),
+        (Some("--version" | "-V"), 0) => {
+            let version = concat!("hall ", env!("CARGO_PKG_VERSION"));
+            return (Ok(Action::Print(version.into())), json);
+        }
+        _ => (),
+    }
     let selected = command.and_then(|word| SPECS.iter().find(|spec| spec.word == word));
     let fallback_json = words
         .clone()
