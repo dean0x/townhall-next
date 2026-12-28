@@ -169,6 +169,8 @@ pub enum Command {
         /// The options that the reader takes as one, only as letters.
         #[serde(default)]
         same: Vec<Join>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        person: bool,
     },
     Why {
         talk: String,

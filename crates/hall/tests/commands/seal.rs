@@ -39,7 +39,18 @@ fn sealed_keys(value: &Value) {
     match value {
         Value::Object(fields) => {
             for (key, value) in fields {
-                assert!(KEYS.contains(&key.as_str()), "Unexpected key: {key}");
+                let due_field = fields.contains_key("holding")
+                    && match key.as_str() {
+                        "asked" => value.as_u64().is_some_and(|n| n <= 500),
+                        "kind" => matches!(value.as_str(), Some("collect" | "discuss" | "vote")),
+                        "left" => value.is_u64(),
+                        "ends" => matches!(value.as_str(), Some("step" | "talk")),
+                        _ => false,
+                    };
+                assert!(
+                    KEYS.contains(&key.as_str()) || due_field,
+                    "Unexpected key: {key}"
+                );
                 if EMPTY.contains(&key.as_str()) {
                     assert!(value.is_null(), "Nonempty field: {key}");
                 }

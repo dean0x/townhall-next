@@ -70,7 +70,7 @@ Add `--groups 2` or `--groups 3` to `hall open` for a decision, a forecast or a 
    hall order "It must work without a network." --talk t4kc
    ```
    If the hall saves your order after the first vote starts, a vote starts again. The answer names the step and how many votes no longer count. If `hall run` ended, start it again after a saved order. The hall refuses an order in the last 100 rows of a full talk, but still saves a close or a stop.
-5. **Read the result.** It stands at the end of `hall run`. `hall result t4kc` shows it again. The next section explains it.
+5. **Read the result.** It stands at the end of `hall run`. Use `hall result t4kc` to see the result again. The next section explains the views.
 6. **Rule.** A ruling is your final decision. The count is advice: you can choose each option, or none. The last line of the result has the command for the present state of the talk.
    ```
    hall rule t4kc-o0 A --reason "Your reason"
@@ -79,7 +79,9 @@ Add `--groups 2` or `--groups 3` to `hall open` for a decision, a forecast or a 
 7. **Look behind the count.** `hall why t4kc` shows the orders, the votes, who changed, and the facts that they name.
 
 ## How to read the result
-The result has at most 8 lines, and then one command. This example is invented:
+At a terminal, `hall result t4kc` shows the answer, its reasons and other votes. Text after `>` comes from an agent or a person. The hall does not check it.
+
+A talk with a ruling or blind groups keeps the short log. `hall run`, agents and pipes also get this log. This example is invented:
 
 ```
 decision t4kc: NO RULING YET. 7 of 7 seats voted.

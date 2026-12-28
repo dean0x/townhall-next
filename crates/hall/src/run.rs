@@ -447,6 +447,7 @@ fn with_result(home: &Home, talk: &str, end: Response) -> Response {
         json: false,
         details: false,
         same: Vec::new(),
+        person: false,
     };
     let door = Source::Relay;
     let result = client::call_open(home, Request { door, call });

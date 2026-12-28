@@ -13,7 +13,7 @@ use hall_core::text::{self, Field, Join, OptionId};
 use crate::host::{Error, Home};
 use crate::run::{self, Options};
 use crate::seat::{Program, is_model};
-use crate::wire::{Command, LINE_CAP, ReadItem, Request, Response};
+use crate::wire::{Command, LINE_CAP, ReadItem, Request, Response, Source};
 use crate::{client, door, serve};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -277,8 +277,27 @@ fn offline(error: Error) -> Response {
     Response::text(5, error.to_string())
 }
 
+fn for_person(mut call: Command, source: Source, stdout_terminal: bool) -> Command {
+    if let Command::Result {
+        json,
+        details,
+        same,
+        person,
+        ..
+    } = &mut call
+    {
+        *person = matches!(source, Source::Terminal)
+            && stdout_terminal
+            && !*json
+            && !*details
+            && same.is_empty();
+    }
+    call
+}
+
 fn execute(call: Command, json: bool) -> Response {
     let source = door::source();
+    let call = for_person(call, source, io::stdout().is_terminal());
     match Home::discover() {
         Ok(home) if matches!(call, Command::Serve {}) => match serve::open(&home) {
             Ok(text) => Response::text(0, text),
@@ -656,6 +675,7 @@ fn build(
         Name::Result => Command::Result {
             talk: args.talk(0)?,
             json,
+            person: false,
             details: args.has("--details"),
             same: args
                 .values("--same")

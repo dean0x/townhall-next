@@ -403,7 +403,18 @@ impl Dispatch {
                 json,
                 details,
                 same,
+                person,
             } => {
+                if person
+                    && matches!(source, Source::Terminal)
+                    && !json
+                    && !details
+                    && same.is_empty()
+                {
+                    return self
+                        .view(talk_id(&talk)?, view::Request::ResultPerson(()))
+                        .await;
+                }
                 let form = if json {
                     ResultForm::Json
                 } else if details {

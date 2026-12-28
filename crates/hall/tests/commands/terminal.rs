@@ -5,11 +5,13 @@ use std::process::{Command, Output};
 
 use rustix::process::{Pid, Signal, getsid, kill_process};
 
+use crate::support::large_why::Peer;
 use crate::{Home, open, output, text};
 
 const PID_FILE: &str = "HALL_TEST_TERMINAL_PID";
 const TALK: &str = "HALL_TEST_TERMINAL_TALK";
 const MATRIX: &str = "HALL_TEST_TERMINAL_MATRIX";
+const RESULT: &str = "HALL_TEST_TERMINAL_RESULT";
 
 #[test]
 fn a_real_terminal_allows_control_only_without_an_agent_mark() {
@@ -18,21 +20,58 @@ fn a_real_terminal_allows_control_only_without_an_agent_mark() {
     let opened = open(&home);
     let talk = opened["talk"].as_str().unwrap();
 
-    let ordered = terminal(&home, Some(talk), false);
+    let ordered = terminal(&home, Some(talk), false, None);
     assert_eq!(ordered.status.code(), Some(0), "{ordered:?}");
     assert!(text(&ordered.stdout).contains("person, terminal"));
 
-    let refused = terminal(&home, Some(talk), true);
+    let refused = terminal(&home, Some(talk), true, None);
     assert_eq!(refused.status.code(), Some(0), "{refused:?}");
     assert!(text(&refused.stdout).contains("Checked 132 marked commands."));
 
-    let stopped = terminal(&home, None, false);
+    let stopped = terminal(&home, None, false, None);
     assert_eq!(stopped.status.code(), Some(0), "{stopped:?}");
     assert!(server.wait().success());
     assert!(home.greeting().is_none());
 }
 
-fn terminal(home: &Home, talk: Option<&str>, marked: bool) -> Output {
+#[test]
+fn a_terminal_result_uses_the_person_view_only_for_plain_output() {
+    use serde_json::json;
+
+    let home = Home::new();
+    let process = home.serve();
+    let mut peer = Peer::new(&home);
+    let opened = peer.ok(json!({"op":"open","id":"room-open","format":"decision","question":"What room can we use?","seats":3}));
+    let talk = opened["data"]["talk"].as_str().unwrap();
+    assert_eq!(
+        peer.call(
+            "terminal",
+            json!({"op":"stop","id":"room-stop","talk":talk})
+        )["exit"],
+        0
+    );
+
+    let plain = terminal(&home, Some(talk), false, Some(""));
+    assert_eq!(plain.status.code(), Some(0));
+    assert!(text(&plain.stdout).contains(&format!("Details: hall result {talk} --details")));
+    assert!(!text(&plain.stdout).contains("MARKS"));
+
+    for (marked, option) in [(true, ""), (false, "--details"), (false, "--json")] {
+        let mut args = vec!["result", talk];
+        args.extend(option.split_ascii_whitespace());
+        let pipe = home.run(&args);
+        assert_eq!(pipe.status.code(), Some(0));
+        let tty = terminal(&home, Some(talk), marked, Some(option));
+        assert_eq!(tty.status.code(), Some(0));
+        let normalized = text(&tty.stdout).replace('\r', "");
+        for line in text(&pipe.stdout).lines() {
+            assert!(normalized.lines().any(|actual| actual == line));
+        }
+    }
+    drop(process);
+}
+
+fn terminal(home: &Home, talk: Option<&str>, marked: bool, result: Option<&str>) -> Output {
     const SCRIPT: &str = "/usr/bin/script";
     const ARGS: [&str; 4] = [
         "--ignored",
@@ -80,7 +119,12 @@ fn terminal(home: &Home, talk: Option<&str>, marked: bool) -> Output {
     if let Some(talk) = talk {
         script.env(TALK, talk);
     }
-    if marked {
+    if let Some(flags) = result {
+        script.env(RESULT, flags);
+        if marked {
+            script.env("AI_AGENT", "");
+        }
+    } else if marked {
         script.env(MATRIX, "1");
     }
     let out = output(&mut script);
@@ -123,7 +167,10 @@ fn terminal_child() {
         return;
     }
     let mut hall = Command::new(env!("CARGO_BIN_EXE_hall"));
-    if let Some(talk) = std::env::var_os(TALK) {
+    if let Ok(flags) = std::env::var(RESULT) {
+        hall.arg("result").arg(std::env::var_os(TALK).unwrap());
+        hall.args(flags.split_ascii_whitespace().take(2));
+    } else if let Some(talk) = std::env::var_os(TALK) {
         hall.args(["order", "Check the meter.", "--talk"]).arg(talk);
     } else {
         hall.args(["serve", "--stop"]);

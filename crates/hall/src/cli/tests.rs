@@ -203,6 +203,45 @@ fn a_result_is_short_until_the_line_asks_for_the_details() {
 }
 
 #[test]
+fn only_plain_terminal_results_change_the_request_bytes() {
+    let encode = |line: &str, source, terminal| {
+        let args: Vec<_> = line.split_ascii_whitespace().map(OsString::from).collect();
+        let Ok(Action::Send(call)) = parse(&args, &mut io::empty(), false).0 else {
+            panic!("This is not a result.");
+        };
+        serde_json::to_string(&for_person(call, source, terminal)).unwrap()
+    };
+    const SHORT: &str = r#"{"op":"result","talk":"tabcd","json":false,"details":false,"same":[]}"#;
+    for (source, terminal) in [
+        (Source::Agent, true),
+        (Source::Terminal, false),
+        (Source::Relay, true),
+    ] {
+        assert_eq!(encode("result tabcd", source, terminal), SHORT);
+    }
+    assert_eq!(
+        encode("result tabcd", Source::Terminal, true),
+        r#"{"op":"result","talk":"tabcd","json":false,"details":false,"same":[],"person":true}"#
+    );
+    for (args, expected) in [
+        (
+            "result tabcd --details",
+            r#"{"op":"result","talk":"tabcd","json":false,"details":true,"same":[]}"#,
+        ),
+        (
+            "result tabcd --json",
+            r#"{"op":"result","talk":"tabcd","json":true,"details":false,"same":[]}"#,
+        ),
+        (
+            "result tabcd --same A=B",
+            r#"{"op":"result","talk":"tabcd","json":false,"details":false,"same":["A=B"]}"#,
+        ),
+    ] {
+        assert_eq!(encode(args, Source::Terminal, true), expected);
+    }
+}
+
+#[test]
 fn help_names_what_run_details_show() {
     assert!(help().contains("\nWith hall run, --details lists each seat in the plan. It shows all faults and each saved, refused or late answer.\n"));
 }
