@@ -6,7 +6,7 @@ pub mod support;
 
 use answers::{Words, answer, long_text, read, seat_card};
 use hall_core::check::check;
-use hall_core::engine::{Input, Open, Reply};
+use hall_core::engine::{Control, GiveOrder, Input, Open, Reply};
 use hall_core::entry::{Action, Door, EntryNo};
 use hall_core::format::Format;
 use hall_core::talk::{MAIN, Outcome, Talk};
@@ -656,9 +656,14 @@ fn open_long(source: &str, seats: u16, options: &[&str]) -> Play {
     play
 }
 
-#[test]
-fn a_full_review_fits_on_its_cards() {
+/// A review with the most and the longest findings, in the step of its author. With rows before
+/// them, the numbers of the entries are longer.
+fn full_review(rows: usize) -> (Play, Vec<EntryNo>) {
     let mut play = open_long(REVIEW, 14, &[]);
+    let question = play.talk.question().unwrap();
+    for i in 0..rows {
+        play.show(u16::try_from(i % 13).unwrap() + 1, vec![question; i / 13]);
+    }
     for n in 1..=13 {
         let texts: Vec<_> = (1..=3)
             .map(|i| long_text(&format!("{n}.{i}"), 400))
@@ -667,36 +672,81 @@ fn a_full_review_fits_on_its_cards() {
         let reply = play.say(&code, &format!("finding\n{}", texts.join("\n---\n")));
         assert!(matches!(reply, Reply::Saved(_)), "{reply:?}");
     }
-    let author = read(&mut play, 14);
     let (_, plan) = play.talk.current(MAIN).unwrap();
     let findings: Vec<_> = plan.options.iter().map(|line| line.entry).collect();
     assert_eq!(findings.len(), 39);
+    (play, findings)
+}
+
+fn long_answers(findings: &[EntryNo]) -> String {
     let answers: Vec<_> = findings
         .iter()
         .map(|id| format!("answer --to {id}\n{}", long_text(&format!("For {id}"), 400)))
         .collect();
-    let pages = |play: &Play, n: u16| {
-        let mut text = String::new();
-        let mut page = 1;
-        loop {
-            let request = CliCard {
-                seat: seat_card(n),
-                word: "card-word",
-                end: "endcard",
-                page,
-            };
-            let viewer = Viewer::Seat(seat(n));
-            let output = render(&play.talk, MAIN, viewer, Request::ReadPage(request)).unwrap();
-            assert!(output.text.chars().count() <= 6_000);
-            text.push_str(&output.text);
-            if output.page.unwrap().pages == page {
-                return text;
-            }
-            page += 1;
-            assert!(page < 20);
+    answers.join("\n---\n")
+}
+
+/// All pages of the card that a seat reads with its commands.
+fn pages(play: &Play, n: u16) -> Vec<String> {
+    let mut texts = Vec::new();
+    for page in 1..20 {
+        let request = CliCard {
+            seat: seat_card(n),
+            word: "card-word",
+            end: "endcard",
+            page,
+        };
+        let viewer = Viewer::Seat(seat(n));
+        let output = render(&play.talk, MAIN, viewer, Request::ReadPage(request)).unwrap();
+        assert!(output.text.chars().count() <= 6_000);
+        texts.push(output.text);
+        if output.page.unwrap().pages == page {
+            return texts;
         }
-    };
-    let in_pages = pages(&play, 14);
+    }
+    panic!("The card of s{n} has too many pages")
+}
+
+#[test]
+fn a_full_review_with_the_longest_orders_fits_on_its_cards() {
+    let (mut play, findings) = full_review(100);
+    let orders: Vec<_> = (1..=12)
+        .map(|i| long_text(&format!("Order {i}"), 125))
+        .collect();
+    for (i, text) in orders.iter().enumerate() {
+        let reply = play.send(Input::Order(GiveOrder {
+            id: rid(&format!("long-{i}")),
+            track: MAIN,
+            actor: Control::Terminal,
+            text,
+            from: None,
+            retire: None,
+        }));
+        assert!(matches!(reply, Reply::Ordered { .. }), "{reply:?}");
+    }
+    for n in [14, 13] {
+        assert!(due(&play).contains(&n));
+        let texts = pages(&play, n);
+        let (last, before) = texts.split_last().unwrap();
+        assert!(last.contains("\nRUN\nhall say "), "{last}");
+        // Each order stands on the first page and again after the texts of the others.
+        for (_, id) in play.talk.orders() {
+            let row = play.talk.entry(id).unwrap();
+            let text = print(id, row.author(), row.body.as_deref().unwrap());
+            assert!(before[0].contains(&text), "{}", before[0]);
+            assert_eq!(texts.concat().matches(&text).count(), 2, "{text}");
+        }
+        if n == 14 {
+            play.cast(14, &long_answers(&findings));
+        }
+    }
+}
+
+#[test]
+fn a_full_review_fits_on_its_cards() {
+    let (mut play, findings) = full_review(0);
+    let author = read(&mut play, 14);
+    let in_pages = pages(&play, 14).concat();
     for id in &findings {
         let line = format!("\nanswer --to {id}\nyour text, at most 400 characters\n");
         assert_eq!(
@@ -707,11 +757,11 @@ fn a_full_review_fits_on_its_cards() {
             (1, 1)
         );
     }
-    play.cast(14, &answers.join("\n---\n"));
+    play.cast(14, &long_answers(&findings));
     assert_eq!(at(&play), (3, 1));
 
     let card = read(&mut play, 13);
-    let in_pages = pages(&play, 13);
+    let in_pages = pages(&play, 13).concat();
     let texts = play
         .talk
         .entries()

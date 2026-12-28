@@ -1471,10 +1471,10 @@ impl View<'_> {
         let card = self.card(&input.seat)?;
         let def = step(self.talk, card.place.step).ok_or(ViewError::Row)?;
         let frame = self.frame(input.seat.seat, &card, def)?;
-        let material = self.material(&card, def)?;
+        let mut material = self.material(&card, def)?;
         let action = self.cli_action(&card, def, word, end)?;
         let later = format!("You are seat {}.\n\n{MARKS}\n", input.seat.seat);
-        let orders = self.orders()?;
+        let mut orders = self.orders()?;
         // Reserve a fixed header budget so time and end words cannot move entries.
         let room = PAGE_LIMIT
             .checked_sub(256 + self.name().len())
@@ -1484,6 +1484,10 @@ impl View<'_> {
             .checked_sub(later.chars().count())
             .ok_or(ViewError::TooLong)?;
         let act = action.chars().count() + 2 * (TOKEN_LIMIT - end.len());
+        // Long orders do not fit beside a long act command, so they stand on the pages before it.
+        if act + chars(&orders) > later_room {
+            material.append(&mut orders);
+        }
         let pages = paginate(&material, first_room, later_room, act + chars(&orders), act)?;
         let n = u16::try_from(pages.len()).map_err(|_| ViewError::TooLong)?;
         let Some(blocks) = input
