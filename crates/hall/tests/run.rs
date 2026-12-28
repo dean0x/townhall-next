@@ -9,15 +9,15 @@ use std::io::{Seek, Write};
 use std::os::unix::fs::{PermissionsExt, symlink};
 #[cfg(debug_assertions)]
 use std::os::unix::net::UnixDatagram;
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::path::PathBuf;
+use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
 use rustix::process::{
     Pid, Resource, Signal, getpgid, getrlimit, kill_process, kill_process_group, test_kill_process,
 };
 use serde_json::{Value, json};
-use support::{Home, Process, text, wait_until};
+use support::{Home, Process, Runner, text, wait_until};
 
 const QUESTION: &str = "Where is the key? --model evil $(touch marker) `id`";
 const SEAT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/seat.sh");
@@ -50,13 +50,8 @@ impl Play {
     fn of(format: &str, seats: u16, more: &[&str]) -> Self {
         let home = Home::new();
         let server = home.serve();
-        let dir = fs::canonicalize(home.path.parent().unwrap()).unwrap();
-        for folder in ["bin", "stub", "tmp"] {
-            support::make_dir(&dir.join(folder), 0o700);
-        }
-        for name in ["claude", "codex"] {
-            symlink(SEAT, dir.join("bin").join(name)).unwrap();
-        }
+        let dir = home.dir();
+        home.stand_in(SEAT);
         let seats = seats.to_string();
         let args = ["open", format, QUESTION, "--seats", &seats, "--json"];
         let opened = home.run(&[&args[..], more].concat());
@@ -115,15 +110,8 @@ impl Play {
 
     /// The command as a person types it, with the short screen.
     fn short(&self, args: &[&str]) -> Command {
-        let bin = self.dir.join("bin");
-        let mut command = self
-            .home
-            .command(&["run", &self.talk, "--lead", &self.lead]);
-        command
-            .args(args)
-            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
-            .env("TMPDIR", self.dir.join("tmp"))
-            .env("HALL_TEST_PAUSE_MS", "1");
+        let mut command = self.home.runner(&self.talk, &self.lead);
+        command.args(args).env("HALL_TEST_PAUSE_MS", "1");
         command
     }
 
@@ -186,57 +174,6 @@ impl Drop for Play {
                 }
             }
         }
-    }
-}
-
-/// A runner in the background. Its output goes to files that the test can read at each time.
-struct Runner {
-    process: Process,
-    out: PathBuf,
-}
-
-impl Runner {
-    fn new(command: &mut Command, dir: &Path) -> Self {
-        let out = (1..)
-            .map(|n| dir.join(format!("out-{n}")))
-            .find(|path| !path.exists())
-            .unwrap();
-        let file = fs::File::create(&out).unwrap();
-        let child: Child = command
-            .stdin(Stdio::null())
-            .stdout(file.try_clone().unwrap())
-            .stderr(file)
-            .spawn()
-            .unwrap();
-        Self {
-            process: Process(child),
-            out,
-        }
-    }
-
-    fn text(&self) -> String {
-        fs::read_to_string(&self.out).unwrap()
-    }
-
-    fn says(&self, line: &str) {
-        let said = wait_until(|| self.text().contains(line));
-        assert!(said, "No line: {line}\n{}", self.text());
-    }
-
-    fn signal(&self, signal: Signal) {
-        kill_process(Pid::from_child(&self.process.0), signal).unwrap();
-    }
-
-    fn end(mut self) -> (Option<i32>, String) {
-        let status = self.process.wait();
-        (status.code(), self.text())
-    }
-
-    fn stop(self) -> String {
-        self.signal(Signal::TERM);
-        let (exit, text) = self.end();
-        assert_eq!(exit, Some(1), "{text}");
-        text
     }
 }
 

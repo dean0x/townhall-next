@@ -43,6 +43,35 @@ impl Home {
         output(&mut self.command(args))
     }
 
+    /// The real path of the folder that has this home and nothing of another test.
+    pub fn dir(&self) -> PathBuf {
+        std::fs::canonicalize(self.temp.path()).unwrap()
+    }
+
+    /// Put a program in the place of both agent programs.
+    pub fn stand_in(&self, program: &str) {
+        let dir = self.dir();
+        for folder in ["bin", "stub", "tmp"] {
+            make_dir(&dir.join(folder), 0o700);
+        }
+        for name in ["claude", "codex"] {
+            std::os::unix::fs::symlink(program, dir.join("bin").join(name)).unwrap();
+        }
+    }
+
+    /// `hall run` for this talk, with the stand-ins first in its path.
+    pub fn runner(&self, talk: &str, lead: &str) -> Command {
+        let dir = self.dir();
+        let mut command = self.command(&["run", talk, "--lead", lead]);
+        command
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", dir.join("bin").display()),
+            )
+            .env("TMPDIR", dir.join("tmp"));
+        command
+    }
+
     /// Start the process as a child of the test, and wait until it answers.
     pub fn serve(&self) -> Process {
         let process = Process(
@@ -126,8 +155,12 @@ pub struct Process(pub Child);
 
 impl Process {
     pub fn wait(&mut self) -> ExitStatus {
+        self.wait_within(WAIT)
+    }
+
+    fn wait_within(&mut self, limit: Duration) -> ExitStatus {
         let mut status = None;
-        wait_until(|| {
+        wait_within(limit, || {
             status = self.0.try_wait().unwrap();
             status.is_some()
         });
@@ -149,8 +182,67 @@ impl Drop for Process {
     }
 }
 
-pub fn wait_until(mut done: impl FnMut() -> bool) -> bool {
-    let end = Instant::now() + WAIT;
+/// A runner in the background. Its output goes to files that the test can read at each time.
+pub struct Runner {
+    pub process: Process,
+    out: PathBuf,
+}
+
+impl Runner {
+    pub fn new(command: &mut Command, dir: &Path) -> Self {
+        let out = (1..)
+            .map(|n| dir.join(format!("out-{n}")))
+            .find(|path| !path.exists())
+            .unwrap();
+        let file = std::fs::File::create(&out).unwrap();
+        let child = command
+            .stdin(Stdio::null())
+            .stdout(file.try_clone().unwrap())
+            .stderr(file)
+            .spawn()
+            .unwrap();
+        Self {
+            process: Process(child),
+            out,
+        }
+    }
+
+    pub fn text(&self) -> String {
+        std::fs::read_to_string(&self.out).unwrap()
+    }
+
+    pub fn says(&self, line: &str) {
+        let said = wait_until(|| self.text().contains(line));
+        assert!(said, "No line: {line}\n{}", self.text());
+    }
+
+    pub fn signal(&self, signal: Signal) {
+        kill_process(Pid::from_child(&self.process.0), signal).unwrap();
+    }
+
+    pub fn end(self) -> (Option<i32>, String) {
+        self.end_within(WAIT)
+    }
+
+    pub fn end_within(mut self, limit: Duration) -> (Option<i32>, String) {
+        let status = self.process.wait_within(limit);
+        (status.code(), self.text())
+    }
+
+    pub fn stop(self) -> String {
+        self.signal(Signal::TERM);
+        let (exit, text) = self.end();
+        assert_eq!(exit, Some(1), "{text}");
+        text
+    }
+}
+
+pub fn wait_until(done: impl FnMut() -> bool) -> bool {
+    wait_within(WAIT, done)
+}
+
+pub fn wait_within(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
+    let end = Instant::now() + limit;
     while Instant::now() < end {
         if done() {
             return true;
