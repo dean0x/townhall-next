@@ -6,7 +6,7 @@ mod support;
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::{Seek, Write};
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink};
 #[cfg(debug_assertions)]
 use std::os::unix::net::UnixDatagram;
 use std::path::PathBuf;
@@ -155,7 +155,103 @@ impl Play {
     fn file(&self, end: &str) -> fs::File {
         let path = self.home.path.join(format!("{}{end}", self.talk));
         let mut options = fs::File::options();
-        options.read(true).write(true).open(path).unwrap()
+        // A test can make the file before the runner does.
+        options.read(true).append(true).create(true).mode(0o600);
+        options.open(path).unwrap()
+    }
+
+    /// The number of starts that the runners saved.
+    fn saved_starts(&self) -> u64 {
+        self.file(".starts").metadata().unwrap().len()
+    }
+}
+
+/// A process that asks the test before each commit, and waits 3 s for the sign.
+#[cfg(debug_assertions)]
+struct Commits {
+    sink: UnixDatagram,
+    gate: PathBuf,
+}
+
+#[cfg(debug_assertions)]
+impl Commits {
+    /// Put such a process in the place of the process of this talk.
+    fn hold(play: &mut Play) -> Self {
+        play.server.kill();
+        let events = play.dir.join("events.sock");
+        let sink = UnixDatagram::bind(&events).unwrap();
+        sink.set_read_timeout(Some(support::WAIT)).unwrap();
+        let mut process = play.home.command(&["serve", "--detached"]);
+        process
+            .stdin(Stdio::null())
+            .env("HALL_TEST_EVENTS", &events)
+            .env("HALL_TEST_HOLD", "before_commit");
+        play.server = Process(process.spawn().unwrap());
+        assert!(play.home.wait_for_answer());
+        let gate = play.home.path.join(".test-writer");
+        Self { sink, gate }
+    }
+
+    fn next(&self) -> String {
+        let mut event = [0; 64];
+        let size = self.sink.recv(&mut event).unwrap();
+        text(&event[..size]).to_owned()
+    }
+
+    fn release(&self) {
+        self.sink.send_to(b"c", &self.gate).unwrap();
+    }
+
+    /// Wait until this many calls that write are open at the same time. A caller that waits for
+    /// each answer never has more than one.
+    fn together(&self, calls: usize) {
+        let mut open = 0;
+        let mut held = false;
+        while open < calls {
+            match self.next().as_str() {
+                "queued" => open += 1,
+                // The rest of an earlier group.
+                "before_commit" if open == 0 => self.release(),
+                "before_commit" => {
+                    assert!(!held, "{calls} calls did not come together.");
+                    held = true;
+                }
+                _ => (),
+            }
+        }
+        if held {
+            self.release();
+        }
+    }
+
+    /// Wait for one call that writes, and leave its commit waiting.
+    fn wait_for_call(&self) {
+        let mut open = false;
+        loop {
+            match self.next().as_str() {
+                "queued" => open = true,
+                "before_commit" if open => return,
+                "before_commit" => self.release(),
+                _ => (),
+            }
+        }
+    }
+
+    /// Let each commit go on until this is true.
+    fn release_all(&self, mut done: impl FnMut() -> bool) {
+        let end = std::time::Instant::now() + support::WAIT;
+        let short = Duration::from_millis(20);
+        self.sink.set_read_timeout(Some(short)).unwrap();
+        while !done() {
+            assert!(std::time::Instant::now() < end, "The commits did not end.");
+            let mut event = [0; 64];
+            if let Ok(size) = self.sink.recv(&mut event)
+                && &event[..size] == b"before_commit"
+            {
+                self.release();
+            }
+        }
+        self.sink.set_read_timeout(Some(support::WAIT)).unwrap();
     }
 }
 
@@ -1141,40 +1237,146 @@ fn a_launcher_that_closes_its_files_does_not_free_the_seat() {
 
 #[cfg(debug_assertions)]
 #[test]
+fn the_seats_of_a_group_join_and_start_together_up_to_the_width() {
+    let mut play = Play::new(5);
+    play.mode("all", "hold");
+    let commits = Commits::hold(&mut play);
+    let runner = play.start(&["--claude", "opus=5", "--width", "3"]);
+    // Each seat joins, and then each place asks for a card.
+    commits.together(5);
+    commits.together(3);
+    commits.release_all(|| play.starts() == 3);
+    play.ready(3);
+    // One more round must not start a fourth seat.
+    std::thread::sleep(Duration::from_millis(1200));
+    assert_eq!((play.starts(), play.saved_starts()), (3, 3));
+    let shown = runner.stop();
+    assert!(shown.contains("Stopped. 3 agents ended."), "{shown}");
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn the_answers_of_a_group_go_out_together_and_a_refused_one_stops_no_other() {
+    let mut play = Play::new(3);
+    play.mode("s1.1", "on\nfirst");
+    play.mode("s2.1", "late\nA wrong form.");
+    play.mode("s3.1", "on\nlast");
+    // The next try of s2 keeps the step open.
+    play.mode("s2.2", "on\nnever");
+    let commits = Commits::hold(&mut play);
+    let runner = play.start(&["--claude", "opus=3"]);
+    commits.together(3);
+    commits.together(3);
+    commits.release_all(|| play.starts() == 3);
+    // The first answer waits for its commit. In this time s2 ends with a wrong answer, and then s3
+    // with a right one.
+    fs::write(play.stub("first"), "").unwrap();
+    commits.wait_for_call();
+    play.go();
+    let is_gone = |seat: &str| {
+        let own = |n: &usize| play.started(*n, "seat").trim() == seat;
+        is_gone(play.pid((1..=3).find(own).unwrap(), "pid"))
+    };
+    assert!(is_gone("s2"), "{}", runner.text());
+    fs::write(play.stub("last"), "").unwrap();
+    assert!(is_gone("s3"), "{}", runner.text());
+    std::thread::sleep(Duration::from_millis(100));
+    commits.release();
+    commits.together(2);
+    commits.release_all(|| {
+        let shown = runner.text();
+        shown.contains("s2 claude opus: Try 1 of 3 failed. The hall refused the answer.")
+            && shown.contains("s3 claude opus: Saved as e")
+    });
+    drop(commits);
+    runner.stop();
+}
+
+#[test]
+fn a_stop_during_a_group_starts_nothing_more_and_ends_each_agent() {
+    let play = Play::new(3);
+    play.mode("s3", "errors");
+    let locks = ["-s1.lock", "-s2.lock"].map(|end| play.file(end));
+    locks.iter().for_each(|lock| lock.lock().unwrap());
+    let runner = play.start(&["--claude", "opus=2", "--codex", "default=1"]);
+    play.ready(1);
+    // The other two seats come in one group, and it waits for the number of starts.
+    let count = play.file(".starts");
+    count.lock().unwrap();
+    locks.iter().for_each(|lock| lock.unlock().unwrap());
+    std::thread::sleep(Duration::from_millis(1500));
+    runner.signal(Signal::TERM);
+    std::thread::sleep(Duration::from_millis(300));
+    count.unlock().unwrap();
+    let (code, shown) = runner.end();
+    assert_eq!(code, Some(1), "{shown}");
+    assert!(shown.contains("Stopped. 1 agent ended."), "{shown}");
+    // The starts that the group saved and did not make are not in the number.
+    assert!(shown.contains("\nStarts: 1 of 36.\n"), "{shown}");
+    assert_eq!((play.starts(), play.saved_starts()), (1, 1));
+    assert!(is_reaped(play.pid(1, "pid")) && is_gone(play.pid(1, "child")));
+}
+
+#[test]
+fn a_cap_in_the_middle_of_a_group_gives_the_exact_number_of_starts() {
+    let play = Play::new(5);
+    play.mode("all", "hold");
+    let count = play.file(".starts");
+    count.lock().unwrap();
+    let runner = play.start(&["--claude", "opus=5", "--width", "5", "--starts", "4"]);
+    runner.says("Starts: at most 4, 0 used.");
+    // Another runner makes one start after this runner read the number.
+    (&count).write_all(b".").unwrap();
+    count.unlock().unwrap();
+    play.ready(3);
+    play.go();
+    let (code, shown) = runner.end();
+    assert_eq!(code, Some(1), "{shown}");
+    assert!(
+        shown.contains("The runner reached its cap of starts (4)."),
+        "{shown}"
+    );
+    assert!(shown.contains("\nStarts: 4 of 4.\n"), "{shown}");
+    assert_eq!((play.starts(), play.saved_starts()), (3, 4));
+    assert_eq!(shown.matches(": Saved as e").count(), 3, "{shown}");
+}
+
+#[test]
+fn a_locked_seat_in_a_group_keeps_no_other_seat() {
+    let play = Play::new(3);
+    play.mode("all", "hold");
+    let lock = play.file("-s2.lock");
+    lock.lock().unwrap();
+    let runner = play.start(&["--claude", "opus=3"]);
+    runner.says("An agent of the earlier runner still works on s2.");
+    play.ready(2);
+    assert_eq!((play.starts(), play.saved_starts()), (2, 2));
+    lock.unlock().unwrap();
+    play.ready(3);
+    runner.stop();
+}
+
+#[cfg(debug_assertions)]
+#[test]
 fn a_seat_stays_locked_until_the_answer_of_its_agent_is_saved() {
     let mut play = Play::new(3);
-    // This process asks the test before each commit, and waits 3 s for the sign.
-    play.server.kill();
-    let events = play.dir.join("events.sock");
-    let sink = UnixDatagram::bind(&events).unwrap();
-    sink.set_read_timeout(Some(support::WAIT)).unwrap();
-    let mut process = play.home.command(&["serve", "--detached"]);
-    process
-        .stdin(Stdio::null())
-        .env("HALL_TEST_EVENTS", &events)
-        .env("HALL_TEST_HOLD", "before_commit");
-    play.server = Process(process.spawn().unwrap());
-    assert!(play.home.wait_for_answer());
+    let commits = Commits::hold(&mut play);
 
     // The runner shows this error item after the thread that watched the agent gave its report,
     // and before it sends the answer.
     let note = r#"{"type":"item.completed","item":{"type":"error","message":"Slow network."}}"#;
     play.mode("s1", &format!("before\n{note}"));
     let runner = play.start(&["--codex", "default=1"]);
-    let gate = play.home.path.join(".test-writer");
-    let release = || sink.send_to(b"c", &gate).unwrap();
     let mut held = false;
     for _ in 0..64 {
-        let mut event = [0; 64];
-        let size = sink.recv(&mut event).unwrap();
-        if &event[..size] != b"before_commit" {
+        if commits.next() != "before_commit" {
             continue;
         }
         held = runner.text().contains("Codex reported: Slow network.");
         if held {
             break;
         }
-        release();
+        commits.release();
     }
     assert!(held, "{}", runner.text());
     // The agent and its thread are gone, so only the runner itself can have the lock.
@@ -1182,7 +1384,7 @@ fn a_seat_stays_locked_until_the_answer_of_its_agent_is_saved() {
     let lock = play.file("-s1.lock");
     assert!(!is_free(&lock), "The seat is free before the commit.");
     assert!(!runner.text().contains("Saved as"), "{}", runner.text());
-    release();
+    commits.release();
     runner.says("s1 codex default: Saved as e");
     assert!(wait_until(|| is_free(&lock)));
     runner.stop();
@@ -1719,8 +1921,8 @@ fn a_seat_that_voted_gets_no_second_agent_from_a_runner_with_an_old_look() {
     count.lock().unwrap();
 
     // The second runner reads that all seats owe a vote. It takes the lock of s1 first and then
-    // waits for the number of starts.
-    let second = play.start(&args);
+    // waits for the number of starts. Each Codex seat is a group of its own.
+    let second = play.start(&["--claude", "opus=1", "--codex", "default=2"]);
     assert!(wait_until(|| !is_free(&seat)), "{}", second.text());
     play.go();
     let saved = wait_until(|| first.text().matches("s2 claude opus: Saved as e").count() == 3);
@@ -1732,6 +1934,7 @@ fn a_seat_that_voted_gets_no_second_agent_from_a_runner_with_an_old_look() {
     let passed = wait_until(|| play.stub("s3-4").exists());
     assert!(passed, "{}", second.text());
     let shown = second.stop();
+    assert!(!shown.contains("still works on s2"), "{shown}");
     assert!(shown.contains("\nStarts: 11 of 36.\n"), "{shown}");
     assert!(!play.stub("s2-4").exists());
     first.stop();

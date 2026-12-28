@@ -112,6 +112,8 @@ case $mode in
   before) printf '%s\n' "$rest"; right ;;
   fail) printf '%s\n' "$rest" >&2; exit 3 ;;
   hold) hold; right ;;
+  # Wait for a file that only this agent waits for.
+  on) wait_for "$rest"; right ;;
   child)
     sleep 30 &
     echo $! >"$here/child"

@@ -35,6 +35,9 @@ const ROUNDS: usize = 5_000_000;
 const AGENT_TIME: Duration = Duration::from_secs(5 * 60);
 const PAUSES: [Duration; 2] = [Duration::from_secs(5), Duration::from_secs(20)];
 const TRIES: usize = 3;
+/// The most calls at the same time. The queue of the process has only 128 places on a Mac, and
+/// other clients need some of them.
+const GROUP: usize = 50;
 const MAX_STARTS: u64 = u16::MAX as u64;
 // An escape makes a sign at most six times longer, so the answer still fits on a line.
 const ANSWER_CAP: usize = 128 * 1024;
@@ -143,6 +146,13 @@ impl Total {
 /// The run, the step and the lap that an answer belongs to.
 type Act = (u32, u16, u16);
 
+/// The part of a card that a start needs.
+struct Task {
+    text: String,
+    code: String,
+    left: u64,
+}
+
 struct Running {
     act: Act,
     order: u32,
@@ -204,6 +214,14 @@ struct Due {
     next: String,
 }
 
+/// What the check of Codex means for the start of one seat.
+enum Checked {
+    Passed,
+    /// The seat lost a try.
+    Failed,
+    AtCap,
+}
+
 /// Why a try failed.
 enum Cause {
     /// The program did not start, or it ended with an error.
@@ -255,6 +273,17 @@ struct Card {
 enum Event {
     Ended(usize, Report),
     Stop,
+}
+
+/// An answer that is ready for the hall.
+struct Ready {
+    seat: usize,
+    /// This has the lock of the seat, so the lock stays until the answer is saved.
+    running: Running,
+    answer: String,
+    report: Report,
+    /// An order came after the start.
+    old: bool,
 }
 
 /// The closed steps that a seat left without an answer, from the last look at the talk.
@@ -355,6 +384,32 @@ struct Runner<'a> {
 
 /// An error is the last response of the runner.
 type Step<T> = Result<T, Response>;
+
+/// The text does not go out, because `run` sees the stop too.
+fn go_on(stop: &AtomicBool) -> Step<()> {
+    if stop.load(Ordering::Relaxed) {
+        return Err(Response::text(1, "Stopped."));
+    }
+    Ok(())
+}
+
+/// Send one call. After lost contact send the same bytes again, but not without end.
+fn reach(home: &Home, stop: &AtomicBool, call: impl Fn() -> Command) -> Step<Response> {
+    let mut tries = 1;
+    loop {
+        let request = Request {
+            door: Source::Relay,
+            call: call(),
+        };
+        let reply = client::call_open(home, request);
+        if reply.exit != 5 || tries == TRIES {
+            return Ok(reply);
+        }
+        tries += 1;
+        go_on(stop)?;
+        sleep(ROUND);
+    }
+}
 
 pub fn run(home: &Home, door: Source, options: Options, show: &mut dyn FnMut(&str)) -> Response {
     let mut runner = match prepare(home, door, options, show) {
@@ -568,12 +623,8 @@ impl Runner<'_> {
         self.stop.load(Ordering::Relaxed)
     }
 
-    /// The text does not go out, because `run` sees the stop too.
     fn go_on(&self) -> Step<()> {
-        if self.is_stopped() {
-            return Err(Response::text(1, "Stopped."));
-        }
-        Ok(())
+        go_on(&self.stop)
     }
 
     fn carry(&mut self) -> Step<Response> {
@@ -689,37 +740,60 @@ impl Runner<'_> {
         (self.show)(&text);
     }
 
-    /// Send one call. After lost contact send the same bytes again, but not without end.
     fn reach(&self, call: impl Fn() -> Command) -> Step<Response> {
-        let mut tries = 1;
-        loop {
-            let request = Request {
-                door: Source::Relay,
-                call: call(),
-            };
-            let reply = client::call_open(self.home, request);
-            if reply.exit != 5 || tries == TRIES {
-                return Ok(reply);
-            }
-            tries += 1;
-            self.go_on()?;
-            sleep(ROUND);
+        reach(self.home, &self.stop, call)
+    }
+
+    /// Send one call for each item at the same time, so that the process can save them with one
+    /// flush of the disk. The replies have the order of the items.
+    fn reach_all<T: Sync>(
+        &self,
+        items: &[T],
+        call: impl Fn(&T) -> Command + Sync,
+    ) -> Vec<Step<Response>> {
+        let (home, stop, call) = (self.home, &*self.stop, &call);
+        let mut replies = Vec::with_capacity(items.len());
+        for group in items.chunks(GROUP) {
+            thread::scope(|scope| {
+                let calls: Vec<_> = group
+                    .iter()
+                    .map(|item| {
+                        let send = move || reach(home, stop, || call(item));
+                        // Without a thread the call goes out from here.
+                        thread::Builder::new()
+                            .spawn_scoped(scope, send)
+                            .map_err(|_| send())
+                    })
+                    .collect();
+                replies.extend(calls.into_iter().map(|sent| {
+                    match sent {
+                        Ok(thread) => thread
+                            .join()
+                            .unwrap_or_else(|_| Err(Response::text(5, LOST))),
+                        Err(reply) => reply,
+                    }
+                }));
+            });
         }
+        replies
     }
 
     fn join(&mut self) -> Step<()> {
-        for seat in &self.seats {
+        let families: Vec<_> = self.models.iter().map(Model::family).collect();
+        for group in self.seats.chunks(GROUP) {
             self.go_on()?;
-            let family = self.models[seat.model].family();
-            let reply = self.reach(|| Command::Join {
+            let replies = self.reach_all(group, |seat| Command::Join {
                 word: seat.word.clone(),
-                family: Some(family.clone()),
-            })?;
-            match reply.exit {
-                // The first round finds a talk that ended.
-                0 | 3 | 6 => (),
-                2 => return Err(words_damaged(&self.talk)),
-                _ => return Err(reply),
+                family: Some(families[seat.model].clone()),
+            });
+            for reply in replies {
+                let reply = reply?;
+                match reply.exit {
+                    // The first round finds a talk that ended.
+                    0 | 3 | 6 => (),
+                    2 => return Err(words_damaged(&self.talk)),
+                    _ => return Err(reply),
+                }
             }
         }
         Ok(())
@@ -905,9 +979,9 @@ If too few other seats answered, hall silent ends the talk."
             .collect();
         order.sort_unstable();
         let mut hang = None;
+        let mut group = Vec::new();
         for (_, i) in order {
-            let running = self.seats.iter().filter(|seat| seat.running.is_some());
-            if running.count() >= self.width {
+            if self.free_places() == 0 {
                 break;
             }
             let seat = &self.seats[i];
@@ -916,11 +990,40 @@ If too few other seats answered, hall silent ends the talk."
                 continue;
             }
             self.go_on()?;
-            if !self.start(i, &mut hang)? {
+            let program = self.models[seat.model].tool.program;
+            // A Codex seat starts alone, directly after its check.
+            let alone = program == Program::Codex;
+            if alone && !self.start(std::mem::take(&mut group))? {
+                return Ok(false);
+            }
+            let text = format!(
+                "An agent of the earlier runner still works on {}.",
+                self.seats[i].name
+            );
+            let Some(lock) = self.lock(i, Some(text))? else {
+                continue;
+            };
+            if alone {
+                match self.check_seat(i, &mut hang)? {
+                    Checked::Passed => (),
+                    Checked::Failed => continue,
+                    Checked::AtCap => return Ok(false),
+                }
+            }
+            group.push((i, lock));
+            // At the cap one seat still asks, because it can owe nothing.
+            let left = self.cap.saturating_sub(self.used).max(1);
+            let is_full = group.len() == self.free_places() || group.len() as u64 >= left;
+            if (alone || is_full) && !self.start(std::mem::take(&mut group))? {
                 return Ok(false);
             }
         }
-        Ok(true)
+        self.start(group)
+    }
+
+    fn free_places(&self) -> usize {
+        let running = self.seats.iter().filter(|seat| seat.running.is_some());
+        self.width.saturating_sub(running.count())
     }
 
     /// Take the lock of a seat that gets no more start. A process that still has it can be an
@@ -948,63 +1051,86 @@ If too few other seats answered, hall silent ends the talk."
         Ok(lock)
     }
 
-    /// Start the agent of one seat, if the seat is free and has something to do. `hang` is the
-    /// reason of a Codex that hung in this round. The answers of other seats wait during a hang, so
-    /// one hang counts for each Codex seat of the round.
-    fn start(&mut self, i: usize, hang: &mut Option<String>) -> Step<bool> {
-        let name = &self.seats[i].name;
-        let text = format!("An agent of the earlier runner still works on {name}.");
-        let Some(lock) = self.lock(i, Some(text))? else {
-            return Ok(true);
+    /// Check Codex before the start of one of its seats. `hang` is the reason of a Codex that hung
+    /// in this round. The answers of other seats wait during a hang, so one hang counts for each
+    /// Codex seat of the round.
+    fn check_seat(&mut self, i: usize, hang: &mut Option<String>) -> Step<Checked> {
+        let checked = match hang.take() {
+            Some(reason) => Err(Unchecked::Hang(reason)),
+            None => self.check_codex(),
         };
-        let program = self.models[self.seats[i].model].tool.program;
-        if program == Program::Codex {
-            let checked = match hang.take() {
-                Some(reason) => Err(Unchecked::Hang(reason)),
-                None => self.check_codex(),
-            };
-            match checked {
-                Ok(true) => (),
-                Ok(false) => return Ok(false),
-                Err(Unchecked::End(end)) => return Err(end),
-                // Other seats can have agents that work, so only this seat loses a try.
-                Err(Unchecked::Fault(reason)) => {
-                    self.fail(i, &reason, Cause::Program);
-                    return Ok(true);
-                }
-                Err(Unchecked::Hang(reason)) => {
-                    self.fail(i, &reason, Cause::Program);
-                    *hang = Some(reason);
-                    return Ok(true);
-                }
+        match checked {
+            Ok(true) => Ok(Checked::Passed),
+            Ok(false) => Ok(Checked::AtCap),
+            Err(Unchecked::End(end)) => Err(end),
+            // Other seats can have agents that work, so only this seat loses a try.
+            Err(Unchecked::Fault(reason)) => {
+                self.fail(i, &reason, Cause::Program);
+                Ok(Checked::Failed)
+            }
+            Err(Unchecked::Hang(reason)) => {
+                self.fail(i, &reason, Cause::Program);
+                *hang = Some(reason);
+                Ok(Checked::Failed)
             }
         }
-        // The card comes after the lock, so it shows what an earlier agent of the seat did. It also
-        // comes after the check, because that can take minutes of the step.
-        let word = self.seats[i].word.clone();
-        let reply = self.reach(|| Command::Next {
-            word: word.clone(),
+    }
+
+    /// Start the agents of a group of seats, each with its lock. A seat with nothing to do gives
+    /// its lock back. Return false if the cap stopped one of them.
+    fn start(&mut self, group: Vec<(usize, File)>) -> Step<bool> {
+        // The cards come after the locks, so they show what an earlier agent of a seat did. They
+        // also come after the check, because that can take minutes of the step.
+        let replies = self.reach_all(&group, |(i, _)| Command::Next {
+            word: self.seats[*i].word.clone(),
             wait: false,
-        })?;
+        });
+        let mut tasks = Vec::with_capacity(group.len());
+        for ((i, lock), reply) in group.into_iter().zip(replies) {
+            tasks.extend(self.task(reply?)?.map(|task| (i, lock, task)));
+        }
+        let wanted = tasks.len();
+        if wanted == 0 {
+            return Ok(true);
+        }
+        let saved = self.count_starts(wanted)?;
+        for (n, (i, lock, task)) in tasks.into_iter().take(saved).enumerate() {
+            if let Err(stopped) = self.go_on() {
+                self.count.take_back(saved - n).map_err(offline)?;
+                return Err(stopped);
+            }
+            #[cfg(debug_assertions)]
+            {
+                self.seats[i].start = self.used - (saved - n - 1) as u64;
+            }
+            self.launch(i, lock, task)?;
+        }
+        Ok(saved == wanted)
+    }
+
+    /// Read the card of a seat. Nothing if the seat has nothing to do.
+    fn task(&self, reply: Response) -> Step<Option<Task>> {
         match reply.exit {
             0 if reply.data.is_some() => (),
-            0 | 3 | 4 | 6 => return Ok(true),
+            0 | 3 | 4 | 6 => return Ok(None),
             2 => return Err(words_damaged(&self.talk)),
             _ => return Err(reply),
         }
-        let mut text = reply.text.clone();
+        let text = reply.text.clone();
         let card: Card = parse(reply)?;
-        let (Some(code), true, 1..) = (card.code, card.due, card.left) else {
-            return Ok(true);
+        let (Some(code), true, left @ 1..) = (card.code, card.due, card.left) else {
+            return Ok(None);
         };
-        if !self.count_start()? {
-            return Ok(false);
-        }
+        Ok(Some(Task { text, code, left }))
+    }
+
+    fn launch(&mut self, i: usize, lock: File, task: Task) -> Step<()> {
+        let Task {
+            mut text,
+            code,
+            left,
+        } = task;
         let seat = &mut self.seats[i];
-        #[cfg(debug_assertions)]
-        {
-            seat.start = self.used;
-        }
         if let Some(reason) = &seat.reason {
             write!(
                 text,
@@ -1020,7 +1146,7 @@ If too few other seats answered, hall silent ends the talk."
                 .args(name, &self.work.path, self.work.is_given()),
             dir: &self.work.path,
             card: text,
-            time: agent_time().min(Duration::from_secs(card.left)),
+            time: agent_time().min(Duration::from_secs(left)),
             form: Form::Agent(tool.program),
         };
         let halt = Halt {
@@ -1043,18 +1169,15 @@ If too few other seats answered, hall silent ends the talk."
         } else {
             self.fail(i, NO_START, Cause::Program);
         }
-        Ok(true)
+        Ok(())
     }
 
-    /// Save one more start before it happens. Return false at the cap.
-    fn count_start(&mut self) -> Step<bool> {
+    /// Save the starts of a group before they happen. Return how many of them the cap permits.
+    fn count_starts(&mut self, wanted: usize) -> Step<usize> {
         self.go_on()?;
-        let used = self.count.add(self.cap).map_err(offline)?;
-        self.used = match used {
-            Some(used) => used,
-            None => self.count.read().map_err(offline)?,
-        };
-        Ok(used.is_some())
+        let (saved, used) = self.count.add(wanted, self.cap).map_err(offline)?;
+        self.used = used;
+        Ok(saved)
     }
 
     fn at_cap(&self) -> Response {
@@ -1094,32 +1217,35 @@ If too few other seats answered, hall silent ends the talk."
     }
 
     fn wait(&mut self) -> Step<()> {
-        match self.receive.recv_timeout(ROUND) {
-            Ok(event) => self.handle(event)?,
+        let mut event = match self.receive.recv_timeout(ROUND) {
+            Ok(event) => event,
             Err(RecvTimeoutError::Timeout) => return Ok(()),
             Err(RecvTimeoutError::Disconnected) => {
                 return Err(Response::text(1, "The runner lost its agents."));
             }
-        }
+        };
+        let mut group = Vec::new();
         // Each seat has at most one event, and there is one for a stop.
         for _ in 0..=self.seats.len() {
-            let Ok(event) = self.receive.try_recv() else {
+            let Event::Ended(i, report) = event else {
+                self.stop.store(true, Ordering::Relaxed);
                 break;
             };
-            self.handle(event)?;
+            group.extend(self.end(i, report));
+            let Ok(next) = self.receive.try_recv() else {
+                break;
+            };
+            event = next;
         }
-        Ok(())
+        // The answers that came before a stop still go out.
+        self.say(group)?;
+        self.go_on()
     }
 
-    fn handle(&mut self, event: Event) -> Step<()> {
-        let Event::Ended(i, report) = event else {
-            self.stop.store(true, Ordering::Relaxed);
-            return self.go_on();
-        };
+    /// Take the end of an agent. Return its answer, if it goes to the hall.
+    fn end(&mut self, i: usize, report: Report) -> Option<Ready> {
         let seat = &mut self.seats[i];
-        let Some(running) = seat.running.take() else {
-            return Ok(());
-        };
+        let running = seat.running.take()?;
         seat.ended = Some(Instant::now());
         self.totals[seat.model].add(&report);
         let act = seat.act;
@@ -1137,7 +1263,7 @@ If too few other seats answered, hall silent ends the talk."
         }
         self.check_tool(i, &report);
         if running.act != act {
-            return Ok(());
+            return None;
         }
         // An agent that started before the newest order takes no try of this order.
         let old = running.order != self.seats[i].order;
@@ -1147,13 +1273,17 @@ If too few other seats answered, hall silent ends the talk."
             } else {
                 self.fail(i, &reason, cause);
             }
-            return Ok(());
+            return None;
         }
         match &report.result {
             Ok(answer) if answer.len() <= ANSWER_CAP => {
-                let said = self.say(i, &running.code, answer, &report, old);
-                drop(running.lock);
-                return said;
+                return Some(Ready {
+                    seat: i,
+                    running,
+                    answer: answer.clone(),
+                    report,
+                    old,
+                });
             }
             Ok(_) if old => self.detail(i, OUTDATED),
             Ok(_) => {
@@ -1165,7 +1295,7 @@ If too few other seats answered, hall silent ends the talk."
             }
             Err(_) => (),
         }
-        Ok(())
+        None
     }
 
     /// Show every such seat, even after the step ends or the runner gets a stop.
@@ -1182,12 +1312,26 @@ If too few other seats answered, hall silent ends the talk."
         }
     }
 
-    fn say(&mut self, i: usize, code: &str, answer: &str, report: &Report, old: bool) -> Step<()> {
-        let reply = self.reach(|| Command::Say {
-            code: code.to_owned(),
+    /// Send a group of answers. A lost one does not keep the others from their lines.
+    fn say(&mut self, group: Vec<Ready>) -> Step<()> {
+        let replies = self.reach_all(&group, |ready| Command::Say {
+            code: ready.running.code.clone(),
             head: Vec::new(),
-            body: answer.to_owned(),
-        })?;
+            body: ready.answer.clone(),
+        });
+        let mut result = Ok(());
+        for (mut ready, reply) in group.into_iter().zip(replies) {
+            let lock = ready.running.lock.take();
+            let said = reply.and_then(|reply| self.take_receipt(&ready, reply));
+            // Only now can another runner take the seat.
+            drop(lock);
+            result = result.and(said);
+        }
+        result
+    }
+
+    fn take_receipt(&mut self, ready: &Ready, reply: Response) -> Step<()> {
+        let i = ready.seat;
         match reply.exit {
             0 => {
                 self.seats[i].silent = true;
@@ -1197,13 +1341,13 @@ If too few other seats answered, hall silent ends the talk."
                     .map(|entry| format!(" as e{entry}"))
                     .unwrap_or_default();
                 let mut used = Total::default();
-                used.add(report);
-                let time = report.time.as_secs();
+                used.add(&ready.report);
+                let time = ready.report.time.as_secs();
                 self.detail(i, &format!("Saved{entry}. {time} s, {}.", used.text()));
             }
-            2 if !old => {
+            2 if !ready.old => {
                 #[cfg(debug_assertions)]
-                self.keep(i, answer);
+                self.keep(i, &ready.answer);
                 self.refuse(i, reply.text);
             }
             3 | 6 => {

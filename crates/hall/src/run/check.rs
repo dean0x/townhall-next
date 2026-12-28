@@ -63,7 +63,7 @@ impl Runner<'_> {
                 ),
             )));
         }
-        if !self.count_start()? {
+        if self.count_starts(1)? == 0 {
             return Ok(false);
         }
         (self.show)(&format!(
