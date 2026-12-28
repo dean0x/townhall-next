@@ -1467,10 +1467,22 @@ fn template(view: &View<'_>, card: &Card<'_>, def: &Step) -> Result<Template, Vi
         }
     }
     let (head, body) = match &rule.form {
-        Form::Score { reason, .. } => (
-            format!("{} {}{cite}", rule.kind, numbers(card.plan)),
-            format!("your reason, at most {reason} characters\n"),
-        ),
+        Form::Score {
+            on, reason, same, ..
+        } => {
+            // One item has no other one to be the same as.
+            if *same && card.plan.options.len() > 1 {
+                writeln!(
+                    hint,
+                    "If two {on}s say the same in other words, add --same A=C to the line with the numbers. Give them the same number.\n{}s with a different cause or a different place are not the same.",
+                    capital(on)
+                )?;
+            }
+            (
+                format!("{} {}{cite}", rule.kind, numbers(card.plan)),
+                format!("your reason, at most {reason} characters\n"),
+            )
+        }
         Form::Number { reason } => {
             let digits = "Write only digits, with no comma, point or unit.";
             hint.insert_str(0, &format!("{} {digits}\n", number_range()));
