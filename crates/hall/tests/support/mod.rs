@@ -185,16 +185,12 @@ impl Drop for Process {
 /// A runner in the background. Its output goes to files that the test can read at each time.
 pub struct Runner {
     pub process: Process,
-    out: PathBuf,
+    out: tempfile::TempPath,
 }
 
 impl Runner {
     pub fn new(command: &mut Command, dir: &Path) -> Self {
-        let out = (1..)
-            .map(|n| dir.join(format!("out-{n}")))
-            .find(|path| !path.exists())
-            .unwrap();
-        let file = std::fs::File::create(&out).unwrap();
+        let (file, out) = tempfile::NamedTempFile::new_in(dir).unwrap().into_parts();
         let child = command
             .stdin(Stdio::null())
             .stdout(file.try_clone().unwrap())

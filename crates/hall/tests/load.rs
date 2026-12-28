@@ -1,6 +1,7 @@
 //! Measure complete replies and compare them with a copy of the store.
 mod support;
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -706,7 +707,9 @@ fn full_engine(seats: u16) {
                 shown: page.shown,
                 door: Door::Relay,
             };
-            for row in must(decide(talk, shown, env)).drafts {
+            let decision = must(decide(talk, shown, env));
+            assert!(matches!(decision.reply, Reply::Shown(_)));
+            for row in decision.drafts {
                 must(row.apply(talk));
             }
             full_answer(talk, seat)
@@ -744,6 +747,33 @@ fn shown_acts(shown: &str) -> Vec<(i64, i64)> {
         Some((seat.parse().ok()?, entry.parse().ok()?))
     };
     shown.lines().filter_map(act).collect()
+}
+
+/// A kill can lose a receipt after the save. Each receipt that did arrive must name the first row
+/// of a different act of its seat. The stand-ins never revise an answer or send a late one.
+fn check_receipts(db: &Connection, shown: &str) -> Result<usize, &'static str> {
+    let mut query = must(db.prepare("SELECT seat, n, part, late, rev FROM entry WHERE act='say'"));
+    let rows = must(query.query_map([], |row| {
+        let get = |index: usize| row.get::<_, i64>(index);
+        Ok((get(0)?, get(1)?, get(2)?, get(3)?, get(4)?))
+    }));
+    let mut acts = BTreeSet::new();
+    for row in rows {
+        let (seat, entry, part, late, revision) = must(row);
+        if late != 0 || revision != 0 {
+            return Err("A seat sent another answer or answered late.");
+        }
+        if part == 0 {
+            acts.insert((seat, entry));
+        }
+    }
+    let count = acts.len();
+    for receipt in shown_acts(shown) {
+        if !acts.remove(&receipt) {
+            return Err("A receipt has no act of its own.");
+        }
+    }
+    Ok(count)
 }
 
 /// One open decision for `hall run`, with a quick stand-in for each agent.
@@ -817,6 +847,7 @@ impl Decision {
     /// runners of this talk. Return the number of acts.
     fn check(&self, shown: &str) -> u32 {
         let result = self.home.run(&["result", &self.talk]);
+        assert!(result.status.success(), "{result:?}");
         assert!(text(&result.stdout).contains(": ANSWERED. "), "{result:?}");
         assert!(!shown.contains("The hall refused the answer."));
         let (db, _dir) = copy_store(&self.home);
@@ -830,15 +861,12 @@ impl Decision {
         let answering = rows.get(4).map_or(0, |round| round.2);
         assert!((1..=5).contains(&answering), "{rows:?}");
         assert_eq!(rows, asked(self.seats, answering));
-        let mut query = must(db.prepare("SELECT seat FROM entry WHERE n=? AND act='say'"));
-        for (seat, entry) in shown_acts(shown) {
-            let saved: i64 = must(query.query_row([entry], |row| row.get(0)));
-            assert_eq!(saved, seat, "e{entry}");
-        }
+        let acts: u32 = rows.iter().map(|round| round.2).sum();
+        assert_eq!(must(check_receipts(&db, shown)), acts as usize);
         let bin = self.home.dir().join("bin");
         let left = || !tool("pgrep", &["-f", &bin.display().to_string()]).is_empty();
         assert!(wait_until(|| !left()), "A stand-in is left.");
-        rows.iter().map(|round| round.2).sum()
+        acts
     }
 }
 
@@ -852,6 +880,8 @@ impl Drop for Decision {
 /// The output of a small program of the system. It is empty if the program finds nothing.
 fn tool(name: &str, args: &[&str]) -> String {
     let out = support::output(Command::new(name).args(args));
+    // No match is normal when a child or the runner has just ended.
+    assert!(matches!(out.status.code(), Some(0 | 1)), "{name}: {out:?}");
     text(&out.stdout).to_owned()
 }
 
@@ -938,18 +968,24 @@ fn whole_run(seats: u32, width: u32) -> Duration {
     number(&name("most-agents"), most.agents as f64, width.into());
     number(&name("most-files"), most.files as f64, 400.0);
     number(&name("most-memory-mb"), most.memory as f64 / 1024.0, 500.0);
+    replay(&play, width);
+    time
+}
+
+/// Check the saved decision and report the replay time and the largest saved row.
+fn replay(play: &Decision, width: u32) {
+    let name = |end: &str| format!("run-w{width}-{end}");
     let start = Instant::now();
     let verified = play.home.run(&["verify", &play.talk]);
     number(&name("replay-ms"), ms(start.elapsed()), 2000.0);
     assert!(
-        text(&verified.stdout).contains("Checked 1 talk"),
+        verified.status.success() && text(&verified.stdout).contains("Checked 1 talk"),
         "{verified:?}"
     );
     let (db, _dir) = copy_store(&play.home);
     let query = "SELECT max(length(data)) FROM entry";
     let row: u32 = must(db.query_row(query, [], |row| row.get(0)));
     number(&name("largest-row-kb"), f64::from(row) / 1024.0, 512.0);
-    time
 }
 
 /// How many times the runner fills its width.
@@ -992,7 +1028,9 @@ fn cut_run(seats: u32, width: u32, cuts: &[Cut]) {
         let is_in_step = || {
             let shown = runner.text();
             let part = shown.split_once(step).map_or("", |(_, part)| part);
-            shown_acts(part).len() >= width as usize
+            let saved = shown_acts(part).len();
+            assert!(saved < seats as usize, "The cut missed {step}");
+            saved >= width as usize
         };
         assert!(wait_within(LIMIT, is_in_step), "{}", tail(&runner.text()));
         let ends: &[Option<i32>] = match cut {
@@ -1148,6 +1186,14 @@ async fn the_load_checks_refuse_missing_rows_and_unsaved_answers() {
     let (db, _dir) = copy_store(&home);
     let expected = vec![(tables[0].talk.clone(), 1)];
     must(check_rows(&db, expected.clone()));
+    let entry: i64 =
+        must(db.query_row("SELECT n FROM entry WHERE act='say'", [], |row| row.get(0)));
+    let receipt = format!("s1 model: Saved as e{entry}.\n");
+    assert_eq!(check_receipts(&db, &receipt), Ok(1));
+    assert!(check_receipts(&db, &receipt.repeat(2)).is_err());
+    assert!(check_receipts(&db, &receipt.replace("s1", "s2")).is_err());
+    must(db.execute("UPDATE entry SET late=1 WHERE n=?", [entry]));
+    assert!(check_receipts(&db, &receipt).is_err());
     assert_eq!(
         must(db.execute(
             "DELETE FROM body WHERE n IN (SELECT n FROM entry WHERE act='say')",
