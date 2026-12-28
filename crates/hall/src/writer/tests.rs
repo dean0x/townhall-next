@@ -1808,7 +1808,7 @@ fn recovery_leaves_other_talks_available_when_one_talk_does_not_replay() {
 }
 
 /// The form in which a newer hall saves a talk.
-const NEWER: &str = "UPDATE talk SET rules=3 WHERE id=?1";
+const NEWER: &str = "UPDATE talk SET rules=4 WHERE id=?1";
 
 #[cfg(debug_assertions)]
 fn recover_without(sql: &str, reason: Error) {

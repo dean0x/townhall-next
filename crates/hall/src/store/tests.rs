@@ -297,14 +297,18 @@ fn save_open(db: &mut Connection, talk: &Talk, request: &str) -> TalkId {
 }
 
 #[test]
-fn a_new_talk_has_rules_number_2_and_an_old_one_keeps_1() {
+fn a_new_talk_has_rules_number_3_and_an_old_one_keeps_its_own() {
     let (_root, home) = home();
     let mut store = Store::open(&home, owner()).unwrap();
     let new = sample(&mut store.db, "tnew", "call-new");
-    let id = TalkId::parse("told").unwrap();
-    let old = Talk::saved(id, Format::builtin("decision").unwrap(), 1).unwrap();
-    let old = save_open(&mut store.db, &old, "call-old");
-    for (id, number) in [(new, 2), (old, 1)] {
+    let mut talks = vec![(new, 3)];
+    for (id, call, number) in [("told", "call-old", 1), ("tmid", "call-mid", 2)] {
+        let id = TalkId::parse(id).unwrap();
+        let format = Format::builtin("decision").unwrap();
+        let old = Talk::saved(id, format, number).unwrap();
+        talks.push((save_open(&mut store.db, &old, call), number));
+    }
+    for (id, number) in talks {
         assert_eq!(store.replay(&id).unwrap().unwrap().talk.rules(), number);
         let mut select = store
             .db
@@ -384,9 +388,9 @@ fn a_row_that_this_build_does_not_know_closes_the_talk() {
     }
 
     for n in [1, 4] {
-        rewrite(&store.db, &id, n, |data| data["rules"] = 3.into());
+        rewrite(&store.db, &id, n, |data| data["rules"] = 4.into());
         assert!(matches!(store.replay(&id), Err(Error::Damage)), "{n}");
-        rewrite(&store.db, &id, n, |data| data["rules"] = 2.into());
+        rewrite(&store.db, &id, n, |data| data["rules"] = 3.into());
         assert!(store.replay(&id).unwrap().is_some());
     }
 }
@@ -398,7 +402,7 @@ fn a_talk_with_a_higher_rules_number_is_newer_and_not_damaged() {
     let id = sample(&mut store.db, "tnext", "call-1");
     let good = sample(&mut store.db, "tgood", "call-2");
     let set = "UPDATE talk SET rules=?2 WHERE id=?1";
-    for number in [3, i64::from(u32::MAX) + 1, i64::MAX] {
+    for number in [4, i64::from(u32::MAX) + 1, i64::MAX] {
         store.db.execute(set, params![id.as_str(), number]).unwrap();
         assert!(matches!(store.replay(&id), Err(Error::NewerTalk)));
         let mut talks = Vec::new();
@@ -409,7 +413,7 @@ fn a_talk_with_a_higher_rules_number_is_newer_and_not_damaged() {
             if a == good.as_str() && b == id.as_str())
         );
     }
-    for number in [-1, 0, 1] {
+    for number in [-1, 0, 1, 2] {
         store.db.execute(set, params![id.as_str(), number]).unwrap();
         assert!(matches!(store.replay(&id), Err(Error::Damage)), "{number}");
     }

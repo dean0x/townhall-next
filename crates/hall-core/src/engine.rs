@@ -20,8 +20,8 @@ use crate::talk::{
     ResultData, Roster, SLOT, Saved, SeatLog, Shown, Start, Talk, record,
 };
 use crate::text::{
-    self, Answer, AnswerError, AnswerInput, CheckedAnswer, Fault, Field, OptionId, Rest, Target,
-    Text,
+    self, Answer, AnswerError, AnswerInput, CheckedAnswer, Fault, Field, Join, OptionId, Rest,
+    Target, Text,
 };
 
 pub struct Env<'a> {
@@ -1560,10 +1560,16 @@ fn checked_act<'a>(
     };
     match (&rule.form, answer) {
         (
-            Form::Score { range, reason, .. },
+            Form::Score {
+                range,
+                reason,
+                same: takes_same,
+                ..
+            },
             Answer::Score {
                 scores,
                 because,
+                same,
                 reason: body,
                 ..
             },
@@ -1577,11 +1583,22 @@ fn checked_act<'a>(
             {
                 return Err(Fault::Numbers.into());
             }
+            if !same.is_empty() && !takes_same {
+                return Err(Fault::NoSame.into());
+            }
+            let is_option = |letter: &OptionId| plan.options.iter().any(|o| o.label == *letter);
+            if !same.iter().flat_map(Join::options).all(is_option) {
+                return Err(Fault::Same.into());
+            }
             body.check_limit(usize::from(*reason))?;
             citations(talk, code, plan, rule, &because)?;
             Ok(vec![Part {
                 kind: rule.kind.clone(),
-                act: Act::Score { scores, because },
+                act: Act::Score {
+                    scores,
+                    because,
+                    same,
+                },
                 body: Some(body.as_str()),
             }])
         }
@@ -2346,7 +2363,10 @@ fn items(talk: &Talk, id: TrackId) -> Result<Vec<OptionLine>, ApplyError> {
 }
 
 fn ballot(talk: &Talk, id: EntryNo) -> Option<Ballot<'_>> {
-    let Payload::Say(Act::Score { scores, because }) = &talk.entry(id)?.row.data.value else {
+    let Payload::Say(Act::Score {
+        scores, because, ..
+    }) = &talk.entry(id)?.row.data.value
+    else {
         return None;
     };
     Some(Ballot {

@@ -339,6 +339,8 @@ pub enum Form {
         on: String,
         range: (i16, i16),
         reason: u16,
+        /// A vote can name the items that say the same.
+        same: bool,
     },
     Pick {
         on: String,
@@ -730,7 +732,7 @@ fn parse_say(value: &Value, laps: u16) -> Parsed<Say> {
         table(value, "say")?,
         &[
             "kind", "lap", "max", "to", "effect", "form", "range", "on", "because", "reason",
-            "chars",
+            "chars", "same",
         ],
         &["tie", "value", "picks", "axes"],
     )?;
@@ -778,7 +780,7 @@ fn parse_form(fields: &Fields<'_>, effect: Effect) -> Parsed<Form> {
     };
     match form {
         None => {
-            reject(&["on", "range", "reason"])?;
+            reject(&["on", "range", "reason", "same"])?;
             let to = fields.optional("to", name)?;
             if effect != Effect::None && to.is_none() {
                 return Err(FormatError::Invalid("to"));
@@ -798,14 +800,15 @@ fn parse_form(fields: &Fields<'_>, effect: Effect) -> Parsed<Form> {
                     on,
                     range: fields.read("range", range)?,
                     reason,
+                    same: fields.optional("same", boolean)?.unwrap_or_default(),
                 })
             } else {
-                reject(&["range"])?;
+                reject(&["range", "same"])?;
                 Ok(Form::Pick { on, reason })
             }
         }
         Some("number") => {
-            reject(&["to", "effect", "chars", "on", "range"])?;
+            reject(&["to", "effect", "chars", "on", "range", "same"])?;
             Ok(Form::Number {
                 reason: fields.read("reason", positive)?,
             })
@@ -914,6 +917,10 @@ fn array<'a>(value: &'a Value, key: &'static str) -> Parsed<&'a [Value]> {
 
 fn string<'a>(value: &'a Value, key: &'static str) -> Parsed<&'a str> {
     value.as_str().ok_or(FormatError::Invalid(key))
+}
+
+fn boolean(value: &Value, key: &'static str) -> Parsed<bool> {
+    value.as_bool().ok_or(FormatError::Invalid(key))
 }
 
 fn nonblank(value: &Value, key: &'static str) -> Parsed<String> {

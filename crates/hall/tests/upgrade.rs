@@ -265,7 +265,7 @@ fn an_old_talk_keeps_its_rules_number_and_a_new_one_gets_the_next() {
     drop(server);
     let db = old.db();
     assert_eq!(rules(&db, old.id()), [1]);
-    assert_eq!(rules(&db, some(new["data"]["talk"].as_str())), [2]);
+    assert_eq!(rules(&db, some(new["data"]["talk"].as_str())), [3]);
 }
 
 const NEWER: &str = "A newer hall wrote this talk.";
@@ -283,7 +283,7 @@ fn a_talk_of_a_newer_hall_shows_only_that_and_other_talks_go_on() {
         must(db.query_row(sql, [open], read))
     };
     for talk in [open, ended] {
-        let sql = "UPDATE talk SET rules=3 WHERE id=?1";
+        let sql = "UPDATE talk SET rules=4 WHERE id=?1";
         assert_eq!(must(db.execute(sql, [talk])), 1);
     }
     let before = state(&db);

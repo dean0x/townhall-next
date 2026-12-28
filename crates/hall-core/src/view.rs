@@ -432,7 +432,9 @@ mod seal {
         }
         pub(super) fn score(self) -> Option<(&'a BTreeMap<OptionId, i16>, &'a [EntryNo])> {
             match &self.0.row.data.value {
-                Payload::Say(Act::Score { scores, because }) => Some((scores, because)),
+                Payload::Say(Act::Score {
+                    scores, because, ..
+                }) => Some((scores, because)),
                 _ => None,
             }
         }

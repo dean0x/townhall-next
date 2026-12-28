@@ -209,7 +209,7 @@ fn under_rules(number: u32) -> Play {
 
 #[test]
 fn a_talk_keeps_its_rules_number_in_each_row_and_page() {
-    for number in [1, 2] {
+    for number in [1, 2, 3] {
         let mut play = under_rules(number);
         let question = Request::ReadEntry(ReadEntry {
             id: play.talk.question().unwrap(),
@@ -230,10 +230,10 @@ fn a_talk_keeps_its_rules_number_in_each_row_and_page() {
 }
 
 #[test]
-fn a_new_talk_has_rules_number_2() {
+fn a_new_talk_has_rules_number_3() {
     let play = Play::open(3, false, 3);
     let mut rows = play.talk.entries();
-    assert!(rows.all(|row| row.row.data.rules == 2));
+    assert!(rows.all(|row| row.row.data.rules == 3));
 }
 
 #[test]
@@ -251,7 +251,7 @@ fn an_open_row_with_an_unknown_field_is_refused() {
 #[test]
 fn a_talk_with_an_unknown_rules_number_does_not_begin() {
     let play = Play::open(3, false, 3);
-    for number in [0, 3, u32::MAX] {
+    for number in [0, 4, u32::MAX] {
         let format = play.talk.format().clone();
         let talk = Talk::saved(play.talk.id().clone(), format, number);
         assert_eq!(talk.err(), Some(ApplyError::Rules), "{number}");

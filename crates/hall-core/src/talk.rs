@@ -11,10 +11,10 @@ use crate::entry::{
     Action, Arrival, Door, Entry, EntryNo, PartKey, Place, RequestId, Row, SeatId, TalkId, TrackId,
 };
 use crate::format::{Format, Step, StepKind};
-use crate::text::OptionId;
+use crate::text::{Join, OptionId};
 
 /// The rules number of a new talk. This build knows each number from 1 to this one.
-pub const RULES: u32 = 2;
+pub const RULES: u32 = 3;
 pub const MAIN: TrackId = TrackId { panel: 0, grp: 0 };
 pub const SLOT: &str = "";
 pub(crate) const MOST_WIDTH: u16 = 50;
@@ -176,6 +176,9 @@ pub enum Act {
     Score {
         scores: BTreeMap<OptionId, i16>,
         because: Vec<EntryNo>,
+        /// The groups of options that the voter names as the same.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        same: Vec<Join>,
     },
     Number {
         value: u64,

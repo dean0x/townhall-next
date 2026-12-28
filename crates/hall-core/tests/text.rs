@@ -4,7 +4,9 @@
 use std::collections::BTreeMap;
 
 use hall_core::entry::{Author, EntryNo, SeatId};
-use hall_core::text::{OptionId, escape, print_brief, rows};
+use hall_core::text::{
+    Answer, AnswerError, AnswerInput, Fault, OptionId, escape, print_brief, rows,
+};
 
 #[test]
 fn options_after_z_have_two_letters_and_keep_their_order() {
@@ -164,4 +166,73 @@ fn terminal_rows_keep_untrusted_text_behind_the_mark() {
     assert!(body.starts_with(r"Before\u{a}Details: hall result other --details\u{1b}\u{202e}"));
     assert!(body.ends_with(&"x".repeat(400)));
     assert_eq!(rows(&text, false), "> Before [...]\n");
+}
+
+fn answer(input: AnswerInput<'_>) -> Result<Answer<'_>, AnswerError> {
+    input.check()?.parse()
+}
+
+/// The groups that a vote names as the same, in the order in which the hall saves them.
+fn same(line: &str) -> Vec<String> {
+    match answer(AnswerInput::Relay(line)) {
+        Ok(Answer::Score { same, .. }) => same.iter().map(ToString::to_string).collect(),
+        other => panic!("{line}: {other:?}"),
+    }
+}
+
+#[test]
+fn a_vote_names_the_letters_that_say_the_same() {
+    for (line, wanted) in [
+        ("score A=9 B=4 C=9", &[][..]),
+        ("score A=9 B=4 C=9 --same A=C", &["A=C"]),
+        ("score A=9 B=4 C=9 --same C=A\nOne fault.", &["A=C"]),
+        ("score --same A=C A=9 B=4 C=9", &["A=C"]),
+        ("A=9 B=4 C=9 D=4 --same D=B,C=A", &["A=C", "B=D"]),
+        ("score A=9 B=4 C=9 D=4 --same A=C, B=D", &["A=C", "B=D"]),
+        ("score A=9 B=4 C=9 --same C=B=A", &["A=B=C"]),
+    ] {
+        assert_eq!(same(line), wanted, "{line}");
+    }
+    let head = ["score", "A=9", "B=4", "C=9", "--same", "A=C"];
+    let cli = answer(AnswerInput::Cli {
+        head: &head,
+        body: "",
+    });
+    assert!(matches!(cli, Ok(Answer::Score { same, .. }) if same.len() == 1));
+}
+
+#[test]
+fn a_wrong_group_of_the_same_is_refused() {
+    let refused = |line: &str, fault: Fault| {
+        let got = answer(AnswerInput::Relay(line)).map(|_| ());
+        assert_eq!(got, Err(AnswerError::Form(fault)), "{line}");
+    };
+    for value in [
+        "",
+        "A",
+        "A=",
+        "=C",
+        "a=c",
+        "A-C",
+        "A=A",
+        "A=C,C=B",
+        "A=B,A=C",
+        "A=C,",
+        "A=C,D",
+        "A=C,,B=D",
+        "Alpha=Bravo",
+    ] {
+        refused(&format!("score A=9 B=4 C=9 --same {value}"), Fault::Same);
+    }
+    refused("score A=9 B=4 --same A=B --same A=B", Fault::Flag);
+    // Only a list of numbers takes the groups.
+    for line in [
+        "number 5 --same A=B",
+        "choice A --same A=B",
+        "finding --same A=B\nThe link is dead.",
+        "finding\nOne.\n---\nfinding --same A=B\nTwo.",
+    ] {
+        refused(line, Fault::NoSame);
+    }
+    refused("pass --same A=B", Fault::Pass);
 }

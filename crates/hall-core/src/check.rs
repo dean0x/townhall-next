@@ -367,7 +367,9 @@ fn has_wrong_count(format: &Format) -> bool {
             format.result().count,
             format.counted_rule().map(|say| &say.form)
         ),
-        (Count::Points | Count::Each, Some(Form::Score { .. }))
+        // A count with a top does not show the items that a vote names as the same.
+        (Count::Points, Some(Form::Score { same: false, .. }))
+            | (Count::Each, Some(Form::Score { .. }))
             | (Count::Median, Some(Form::Number { .. }))
     )
 }

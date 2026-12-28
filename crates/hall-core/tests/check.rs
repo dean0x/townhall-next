@@ -206,6 +206,12 @@ close = {{ when = "all", need = 1, limit = "5m", short = "stop" }}
         ),
         (Problem::Count, SURVEY, &[("\"each\"", "\"median\"")]),
         (Problem::Count, LENGTH, &[("\"median\"", "\"each\"")]),
+        // Only a count of each item by itself shows the items that are the same.
+        (
+            Problem::Count,
+            DECISION,
+            &[("reason = 300 }", "reason = 300, same = true }")],
+        ),
         // Two rules in one round, no rule in a round, a rule for a round that never comes.
         (
             Problem::Rounds,

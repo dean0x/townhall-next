@@ -33,7 +33,7 @@ kind  = "vote"
 who   = "reviewer"
 brief = "Read the findings and the answers. Give each finding a number from 0 to 10. 10 = the work must change first. 0 = no fault, or solved by the answer."
 show  = ["finding", "answer"]
-say   = [{ kind = "score", form = "score", on = "finding", range = [0, 10], reason = 300 }]
+say   = [{ kind = "score", form = "score", on = "finding", range = [0, 10], reason = 300, same = true }]
 close = { when = "all", need = "half", limit = "15m", short = "stop" }
 
 [result]
