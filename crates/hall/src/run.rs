@@ -1164,7 +1164,8 @@ If too few other seats answered, hall silent ends the talk."
             }
             Err(Failure::Event(kind)) => {
                 self.seats[i].barred = true;
-                self.line(
+                // The limit of lines does not hold here: a person must see each of these seats.
+                self.seat_line(
                     i,
                     &format!(
                         "The hall ended this agent, because it reported{}. The hall does not permit that. This seat gets no more start in this run.",
@@ -1307,9 +1308,12 @@ If too few other seats answered, hall silent ends the talk."
     }
 
     fn line(&mut self, i: usize, text: &str) {
-        if !self.gets_line(i) {
-            return;
+        if self.gets_line(i) {
+            self.seat_line(i, text);
         }
+    }
+
+    fn seat_line(&mut self, i: usize, text: &str) {
         let seat = &self.seats[i];
         let model = self.models[seat.model].label();
         (self.show)(&format!("{} {model}: {text}", seat.name));

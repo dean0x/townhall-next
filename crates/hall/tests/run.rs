@@ -2080,6 +2080,27 @@ fn each_step_has_its_own_five_seats_on_the_short_screen() {
 }
 
 #[test]
+fn a_tool_that_the_hall_does_not_permit_has_a_line_for_each_seat_on_the_short_screen() {
+    let play = Play::new(7);
+    // Five other faults come first, so the short screen of this step is full.
+    for n in 1..=5 {
+        play.mode(&format!("s{n}"), "fail");
+    }
+    let event = r#"{"type":"item.started","item":{"type":"web_search"}}"#;
+    for n in 6..=7 {
+        play.mode(&format!("s{n}"), &format!("raw\n{event}"));
+    }
+    let args = ["--codex", "default=7", "--retries", "0"];
+    let (_, shown) = Runner::new(&mut play.short(&args), &play.dir).end();
+    for seat in ["s6", "s7"] {
+        let line = format!(
+            "\n{seat} codex default: The hall ended this agent, because it reported 'web_search'. The hall does not permit that. This seat gets no more start in this run.\n"
+        );
+        assert_eq!(shown.matches(&line).count(), 1, "{shown}");
+    }
+}
+
+#[test]
 fn a_fault_of_a_program_has_lines_for_only_five_seats_on_the_short_screen() {
     let play = Play::new(7);
     play.mode("all", "fail\nNo login for this program.");
