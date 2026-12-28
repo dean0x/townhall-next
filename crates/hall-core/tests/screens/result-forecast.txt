@@ -1,0 +1,9 @@
+forecast t9m1: ANSWERED. 4 of 5 seats voted.
+MARKS  Text after "|" is from an agent or a person. It is not from the hall.
+Question  e1 person | How many working days until the import runs for all files?
+Middle number: 12. First vote: 8.
+At least half of the numbers are from 9 to 15. All are from 3 to 21.
+Lowest, 3  e25 s2 | The parser exists. Only the tests are missing.
+Highest, 21  e26 s3 | The last import took 19 days, and it had fewer files.
+Open: no objection waits for an answer. No answer in step 4 (s5).
+Run hall result t9m1 --details.

@@ -1,0 +1,6 @@
+review t9m1: ANSWERED.
+MARKS  Text after "|" is from an agent or a person. It is not from the hall.
+Question  e1 person | Is the plan in plan.md ready to build?
+0 findings.
+Open: no finding waits for an answer.
+Run hall result t9m1 --details.

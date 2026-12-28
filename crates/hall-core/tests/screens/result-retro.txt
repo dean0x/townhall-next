@@ -1,0 +1,9 @@
+retro t9m1: ANSWERED. 3 of 3 seats voted.
+MARKS  Text after "|" is from an agent or a person. It is not from the hall.
+Question  e1 person | What do we change after the release of the import?
+4 actions. The best: B 9.0, A 8.0, D 6.0. The other one has 2.0.
+B  e10 s1 | The planner writes the number of starts into each test plan.
+A  e9 s1 | The team runs the full tests before it asks for a review.
+D  e12 s2 | One person owns the build machine.
+Open: no answer in step 1 (s3).
+Run hall result t9m1 --details.

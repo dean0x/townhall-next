@@ -1,0 +1,7 @@
+decision t9m1: STOPPED. 5 of 5 seats voted.
+MARKS  Text after "|" is from an agent or a person. It is not from the hall.
+Question  e1 person | Where do we keep the log of the talks?
+No result. A person stopped the talk in step 6 (ruling).
+Reason  e47 person | Nobody needs the log now.
+Open: 1 objection has no answer.
+Run hall result t9m1 --details.

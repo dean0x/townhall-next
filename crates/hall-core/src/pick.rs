@@ -5,6 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::entry::{EntryNo, SeatId};
 
 pub const FACTS_PER_CARD: usize = 36;
+/// Up to this number of seats, each seat reads every fact.
+pub const ALL_FACTS_UP_TO: usize = 12;
 const COMMON: usize = 7;
 
 pub fn lot<T: Copy + Ord>(
@@ -31,50 +33,21 @@ pub struct Fact {
     pub id: EntryNo,
     pub author: SeatId,
     pub joined: EntryNo,
-    pub marks: usize,
-    pub by_top: [usize; 3],
 }
 
+/// The facts that each member of the group reads. The lot alone chooses them.
 pub(crate) fn common(facts: &[Fact], ordered: &[EntryNo], group: &[SeatId]) -> Vec<EntryNo> {
     let by_id: BTreeMap<_, _> = facts
         .iter()
         .filter(|f| !group.contains(&f.author))
         .map(|f| (f.id, f))
         .collect();
-    let mut chosen = BTreeSet::new();
-    let mut groups = BTreeSet::new();
-    for rank in 0..5 {
-        let mark = |f: &Fact| if rank < 3 { f.by_top[rank] } else { f.marks };
-        if let Some(best) = ordered
-            .iter()
-            .filter_map(|id| by_id.get(id).copied())
-            .filter(|f| !groups.contains(&f.joined) && mark(f) > 0)
-            .fold(None::<&Fact>, |best, f| {
-                if best.is_none_or(|old| mark(f) > mark(old)) {
-                    Some(f)
-                } else {
-                    best
-                }
-            })
-        {
-            chosen.insert(best.id);
-            groups.insert(best.joined);
-        }
-    }
-    for &id in ordered {
-        if chosen.len() == COMMON {
-            break;
-        }
-        if let Some(fact) = by_id.get(&id)
-            && groups.insert(fact.joined)
-        {
-            chosen.insert(id);
-        }
-    }
+    let mut seen = BTreeSet::new();
     ordered
         .iter()
         .copied()
-        .filter(|id| chosen.contains(id))
+        .filter(|id| by_id.get(id).is_some_and(|f| seen.insert(f.joined)))
+        .take(COMMON)
         .collect()
 }
 
@@ -87,7 +60,7 @@ pub(crate) fn deal(
     named: &[EntryNo],
 ) -> BTreeMap<SeatId, Vec<EntryNo>> {
     let by_id: BTreeMap<_, _> = facts.iter().map(|f| (f.id, f)).collect();
-    if seats <= 12 {
+    if seats <= ALL_FACTS_UP_TO {
         return readers
             .iter()
             .map(|&seat| (seat, ordered.to_vec()))
@@ -147,7 +120,7 @@ pub(crate) fn deal(
                 .filter_map(|id| by_id.get(id).copied())
                 .filter(|f| f.author != seat)
                 .collect::<Vec<_>>();
-            pool.sort_by_key(|f| loads.get(&f.joined).copied().unwrap_or_default());
+            pool.sort_by_cached_key(|f| loads.get(&f.joined).copied().unwrap_or_default());
             for f in pool {
                 if card.len() == FACTS_PER_CARD {
                     break;
@@ -174,38 +147,22 @@ mod tests {
     }
 
     #[test]
-    fn common_facts_follow_supporter_marks_then_total_marks_then_lot() {
+    fn common_facts_follow_the_lot_and_skip_equal_facts_and_facts_of_the_group() {
         let (Some(member), Some(other)) = (SeatId::new(1), SeatId::new(2)) else {
             panic!("Invalid seat")
         };
-        let ordered: Vec<_> = (1..=11).map(entry).collect();
-        let stats = [
-            (0, [0, 0, 0]),
-            (0, [0, 0, 0]),
-            (0, [0, 0, 0]),
-            (99, [33, 33, 33]),
-            (4, [4, 0, 0]),
-            (3, [3, 0, 0]),
-            (4, [0, 4, 0]),
-            (4, [0, 0, 4]),
-            (12, [0, 0, 0]),
-            (8, [0, 0, 0]),
-            (8, [0, 0, 0]),
-        ];
-        let facts: Vec<_> = ordered
-            .iter()
-            .zip(stats)
-            .map(|(&id, (marks, by_top))| Fact {
-                id,
-                author: if id == entry(4) { member } else { other },
-                joined: id,
-                marks,
-                by_top,
+        // The second fact is of a member. The fifth fact is equal to the first one.
+        let facts: Vec<_> = (1..=11)
+            .map(|n| Fact {
+                id: entry(n),
+                author: if n == 2 { member } else { other },
+                joined: entry(if n == 5 { 1 } else { n }),
             })
             .collect();
+        let ordered = [11, 5, 2, 9, 1, 3, 10, 4, 8, 7, 6].map(entry);
         assert_eq!(
             common(&facts, &ordered, &[member]),
-            [1, 2, 5, 7, 8, 9, 10].map(entry)
+            [11, 5, 9, 3, 10, 4, 8].map(entry)
         );
     }
 }

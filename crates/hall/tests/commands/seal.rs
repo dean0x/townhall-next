@@ -101,7 +101,7 @@ struct Talk<'a> {
     home: &'a Home,
     talk: &'a str,
     lead: &'a str,
-    words: [&'a str; 3],
+    words: Vec<&'a str>,
 }
 
 impl<'a> Talk<'a> {
@@ -110,7 +110,12 @@ impl<'a> Talk<'a> {
             home,
             talk: string(&opened["talk"]),
             lead: string(&opened["lead"]),
-            words: [0, 1, 2].map(|index| string(&opened["seats"][index]["word"])),
+            words: opened["seats"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|seat| string(&seat["word"]))
+                .collect(),
         }
     }
 
@@ -133,7 +138,7 @@ impl<'a> Talk<'a> {
     fn inspect(&self, entry: &str, marker: &str, score: Option<&str>) {
         let mut hidden = vec![marker];
         hidden.extend(score);
-        for (i, word) in self.words[..2].iter().enumerate() {
+        for (i, word) in self.words.iter().enumerate() {
             let secret = if i == 0 { &[][..] } else { &hidden[..] };
             both(self.home, &["join", word], 0, secret);
             both(self.home, &["next", word], 0, secret);
@@ -157,11 +162,13 @@ impl<'a> Talk<'a> {
         }
     }
 
-    fn open_views<'b>(&'b self, entry: &'b str) -> [(Vec<&'b str>, i32); 5] {
+    fn open_views<'b>(&'b self, entry: &'b str) -> [(Vec<&'b str>, i32); 7] {
         [
             (vec!["due", self.talk], 0),
             (vec!["watch", self.talk], 0),
             (vec!["result", self.talk], 3),
+            (vec!["result", self.talk, "--details"], 3),
+            (vec!["result", self.talk, "--same", "A=B"], 3),
             (vec!["why", self.talk], 0),
             (vec!["why", self.talk, entry], 0),
         ]
@@ -205,6 +212,7 @@ impl<'a> Talk<'a> {
         }
         for (args, exit) in [
             (vec!["help"], 0),
+            (vec!["format"], 0),
             (vec!["serve"], 0),
             (vec!["serve", "--stop"], 5),
             (vec!["run", t, "--claude", "opus=1"], 5),
@@ -257,7 +265,7 @@ impl<'a> Talk<'a> {
     fn log_lacks(&self, marks: &[&str]) {
         let log =
             fs::read(self.home.path.join("serve.log")).unwrap_or_else(|error| panic!("{error}"));
-        for marker in marks.iter().copied().chain(self.words).chain([self.lead]) {
+        for marker in marks.iter().chain(&self.words).chain([&self.lead]) {
             lacks(&log, marker, "serve.log");
         }
     }
@@ -291,8 +299,8 @@ fn real_commands_keep_values_sealed_until_release() {
     assert_eq!(
         names,
         BTreeSet::from([
-            "due", "help", "join", "next", "open", "order", "read", "result", "rule", "run", "say",
-            "serve", "silent", "stop", "verify", "watch", "why",
+            "due", "format", "help", "join", "next", "open", "order", "read", "result", "rule",
+            "run", "say", "serve", "silent", "stop", "verify", "watch", "why",
         ])
     );
 
@@ -374,7 +382,11 @@ fn real_commands_keep_values_sealed_until_release() {
             assert!(shown, "Value {n} is not released.");
         }
         let tally = super::output(home.command(&["result", play.talk]).args(flag));
-        assert!(answer(&tally, 0).contains("Last vote"));
+        assert!(answer(&tally, 0).contains(if flag.is_some() {
+            "Last vote"
+        } else {
+            " seats voted."
+        }));
     }
     run(
         &home,
@@ -396,6 +408,81 @@ fn real_commands_keep_values_sealed_until_release() {
         old_values[1],
         "A=2 B=9 C=1 D=3",
     ]);
+}
+
+fn open_format(home: &Home, format: &str) -> Value {
+    let args = ["open", format, "How good is the plan?", "--seats", "3"];
+    json(&super::output(home.command(&args).arg("--json")), 0)["data"].clone()
+}
+
+fn released(play: &Talk<'_>, command: &str, marks: &[&str]) {
+    for flag in [None, Some("--json")] {
+        let shown = super::output(play.home.command(&[command, play.talk]).args(flag));
+        let text = answer(&shown, 0);
+        for marker in marks {
+            assert!(text.contains(marker), "{command} does not show {marker}.");
+        }
+    }
+}
+
+#[test]
+fn a_forecast_keeps_its_numbers_sealed_until_release() {
+    let home = Home::new();
+    let _stop = home.stop_on_drop();
+    let opened = open_format(&home, "forecast");
+    let play = Talk::new(&home, &opened);
+    play.act(0, &["fact"], "The last plan had one fault.");
+    play.pass(&[1, 2]);
+
+    let marks = [
+        "Quartz first number",
+        "734821",
+        "Quartz new number",
+        "734822",
+    ];
+    let (_, old) = play.cast(0, &["number", marks[1]], marks[0]);
+    play.inspect(&old, marks[0], Some(marks[1]));
+    let new = play.act(0, &["number", marks[3]], marks[2]);
+    play.inspect(&new, marks[2], Some(marks[3]));
+    play.act(1, &["number", "5"], "");
+    play.act(2, &["number", "6"], "");
+    // The discussion is open, but the numbers of the first vote are not.
+    play.inspect(&new, marks[2], Some(marks[3]));
+    play.pass(&[0, 1, 2]);
+    let last = ["Quartz last number", "734823"];
+    let final_id = play.act(0, &["number", last[1]], last[0]);
+    play.inspect(&final_id, last[0], Some(last[1]));
+    play.act(1, &["number", "5"], "");
+    let hidden = [&marks[..], &last].concat();
+    for (args, exit) in play.open_views(&new) {
+        both(&home, &args, exit, &hidden);
+    }
+    play.log_lacks(&hidden);
+    play.act(2, &["number", "6"], "");
+    released(&play, "why", &hidden[2..]);
+    released(&play, "result", &[last[0], last[1]]);
+}
+
+#[test]
+fn a_review_keeps_its_weights_sealed_until_release() {
+    let home = Home::new();
+    let _stop = home.stop_on_drop();
+    let opened = open_format(&home, "review");
+    let play = Talk::new(&home, &opened);
+    let finding = "Quartz page 2 has a fault";
+    let id = play.act(0, &["finding"], finding);
+    play.inspect(&id, finding, None);
+    play.pass(&[1]);
+    // The author sees the finding only now.
+    assert!(run(&home, &["next", play.words[2]], 0).contains(finding));
+    play.act(2, &["answer", "--to", &id], "Right.");
+    let marks = ["Quartz weight reason", "A=7"];
+    let ballot = play.act(0, &["score", marks[1]], marks[0]);
+    play.inspect(&ballot, marks[0], Some(marks[1]));
+    play.log_lacks(&marks);
+    play.act(1, &["score", "A=4"], "");
+    released(&play, "why", &marks);
+    released(&play, "result", &["5.5", finding]);
 }
 
 #[cfg(debug_assertions)]
@@ -477,7 +564,7 @@ fn a_follow_and_wait_start_while_ballots_are_sealed() {
         for marker in [marks[1 - seat], scores[1 - seat]] {
             lacks(&raw(&next), marker, "next --wait");
         }
-        assert!(answer(&next, 0).contains(": object"));
+        assert!(answer(&next, 0).contains(": objections"));
         if seat == 1 {
             sealed_keys(&json(&next, 0));
         }
@@ -542,4 +629,185 @@ fn a_stop_releases_votes_but_not_words() {
         assert!(!answer.contains(play.lead));
     }
     play.log_lacks(&[reason, "A=1 B=9 C=3"]);
+}
+
+/// The texts of a discussion, each with the index of its writer.
+#[derive(Default)]
+struct Discussion(Vec<(usize, String, &'static str)>);
+
+impl Discussion {
+    /// The seats of a group have indexes that are all even or all odd.
+    fn check(&self, play: &Talk<'_>) {
+        let marks: Vec<_> = self.0.iter().map(|(.., mark)| *mark).collect();
+        let words = ["due", play.talk, "--words", "--lead", play.lead];
+        // Only the lead gets the words of the seats.
+        for flag in [None, Some("--json")] {
+            let shown = super::output(play.home.command(&words).args(flag));
+            assert_eq!(shown.status.code(), Some(0));
+            marks
+                .iter()
+                .for_each(|mark| lacks(&raw(&shown), mark, "due"));
+        }
+        for (_, entry, _) in &self.0 {
+            for (args, exit) in play.open_views(entry) {
+                both(play.home, &args, exit, &marks);
+            }
+        }
+        for (reader, word) in play.words.iter().enumerate() {
+            let is_other = |writer: usize| writer % 2 != reader % 2;
+            let texts = self.0.iter().filter(|(writer, ..)| is_other(*writer));
+            let hidden: Vec<_> = texts.map(|(.., mark)| *mark).collect();
+            for args in [&["join", word][..], &["next", word], &["read", word, "1"]] {
+                both(play.home, args, 0, &hidden);
+            }
+            for (writer, entry, mark) in &self.0 {
+                let exit = if is_other(*writer) { 2 } else { 0 };
+                for text in both(play.home, &["read", word, entry], exit, &hidden) {
+                    assert_eq!(text.contains(mark), !is_other(*writer));
+                }
+            }
+        }
+        play.log_lacks(&marks);
+    }
+}
+
+fn due(play: &Talk<'_>) -> Vec<usize> {
+    let due = json(&play.home.run(&["due", play.talk, "--json"]), 0);
+    let seats = due["data"]["seats"].as_array().into_iter().flatten();
+    seats
+        .filter_map(Value::as_u64)
+        .map(|n| n as usize - 1)
+        .collect()
+}
+
+/// The first group gives A the most points, and the second one gives them to B.
+fn vote_by_group(play: &Talk<'_>) {
+    for seat in 0..6 {
+        let points = if seat % 2 == 0 {
+            ["A=8", "B=2", "C=1"]
+        } else {
+            ["A=1", "B=9", "C=3"]
+        };
+        play.act(seat, &[&["score"], &points[..]].concat(), "");
+    }
+}
+
+fn open_grouped_decision(home: &Home) -> Value {
+    let args = [
+        "open",
+        "decision",
+        "Where should we keep the cache?",
+        "--seats",
+        "6",
+        "--groups",
+        "2",
+        "--option",
+        "Use one server.",
+        "--option",
+        "Use a local copy.",
+        "--option",
+        "Keep two copies.",
+        "--ruling",
+        "--json",
+    ];
+    json(&home.run(&args), 0)["data"].clone()
+}
+
+#[test]
+fn a_collect_restart_refusal_names_the_commands_that_work() {
+    let home = Home::new();
+    let _stop = home.stop_on_drop();
+    let opened = open_grouped_decision(&home);
+    let play = Talk::new(&home, &opened);
+    for _ in 0..2 {
+        play.pass(&[0, 1, 2, 3, 4, 5]);
+    }
+    vote_by_group(&play);
+    let order = [
+        "order",
+        "Check the cost.",
+        "--talk",
+        play.talk,
+        "--lead",
+        play.lead,
+    ];
+    let expected = format!(
+        "Not saved. The groups could read each other if this step starts again.\n\
+         Run hall order \"TEXT\" --talk {}, or open a new talk.\n",
+        play.talk,
+    );
+    let refusal = home.run(&[&order[..], &["--from", "options"]].concat());
+    assert_eq!(answer(&refusal, 3), expected);
+    let refusal = home.run(&[&order[..], &["--from", "options", "--json"]].concat());
+    assert_eq!(json(&refusal, 3)["text"], expected);
+    run(&home, &order, 0);
+    let card = home.run(&["next", play.words[0]]);
+    let shown = answer(&card, 0);
+    assert!(shown.contains(": first vote"));
+    assert!(shown.contains("Check the cost."));
+}
+
+#[test]
+fn no_command_shows_a_discussion_outside_its_group_until_the_release() {
+    let home = Home::new();
+    let _stop = home.stop_on_drop();
+    let opened = open_grouped_decision(&home);
+    let play = Talk::new(&home, &opened);
+    let all = [0, 1, 2, 3, 4, 5];
+    play.pass(&all);
+    play.pass(&all);
+    vote_by_group(&play);
+
+    let mut texts = Discussion::default();
+    for (writer, mark) in [(0, "Quartz objection one"), (1, "Quartz objection two")] {
+        let entry = play.act(writer, &["objection", "--to", "A"], mark);
+        texts.0.push((writer, entry, mark));
+        texts.check(&play);
+    }
+    play.pass(&[2, 3, 4, 5]);
+    let owners = due(&play);
+    assert_eq!(owners.len(), 2);
+    for (owner, mark) in owners
+        .into_iter()
+        .zip(["Quartz answer one", "Quartz answer two"])
+    {
+        let entry = texts.0[owner % 2].1.clone();
+        let entry = play.act(owner, &["answer", "--to", &entry], mark);
+        texts.0.push((owner, entry, mark));
+    }
+    // The last vote is due, and its cards show the discussion.
+    texts.check(&play);
+    vote_by_group(&play);
+
+    let marks: Vec<_> = texts.0.iter().map(|(.., mark)| *mark).collect();
+    let line = "Top of each group: A, B. The groups differ.";
+    let groups = |could_read: bool| {
+        let group = |n: u16, top: &str| serde_json::json!({"group": n, "ballots": 3, "top": [top], "discussed": true});
+        serde_json::json!({
+            "each": [group(1, "A"), group(2, "B")],
+            "differ": true,
+            "could_read_each_other": could_read,
+        })
+    };
+    released(&play, "why", &marks);
+    released(&play, "result", &[line]);
+    let result = json(&home.run(&["result", play.talk, "--json"]), 0);
+    assert_eq!(result["data"]["groups"], groups(false));
+
+    // A vote that starts again hides the texts again, but the groups had time to read them.
+    let order = [
+        "order",
+        "Look at the cost.",
+        "--talk",
+        play.talk,
+        "--lead",
+        play.lead,
+    ];
+    both(&home, &order, 0, &marks);
+    texts.check(&play);
+    vote_by_group(&play);
+    let sentence = format!("{line} The groups could read each other before this vote.");
+    released(&play, "result", &[&sentence]);
+    let result = json(&home.run(&["result", play.talk, "--json"]), 0);
+    assert_eq!(result["data"]["groups"], groups(true));
 }

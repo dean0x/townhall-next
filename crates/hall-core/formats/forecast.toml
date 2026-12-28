@@ -1,0 +1,55 @@
+format  = "forecast"
+version = 1
+purpose = "Estimate one number. Keep the spread, and the reasons for the lowest and the highest number."
+limit   = "4h"
+laps    = 2
+
+[roles.member]
+seats     = [3, 500]
+panel     = 5
+all_up_to = 7
+
+[[step]]
+name  = "facts"
+kind  = "collect"
+who   = "member"
+brief = "Write what helps to estimate this number: a past case with its number, a count, a limit. Give the source. Do not write your own estimate."
+say   = [{ kind = "fact", max = 3, chars = 300 }]
+close = { when = "all", need = 2, limit = "15m", short = "stop" }
+
+[[step]]
+name  = "first_vote"
+kind  = "vote"
+who   = "member"
+brief = "Write one whole number, in the unit of the question. Give your reason in one or two sentences."
+show  = ["fact"]
+say   = [{ kind = "number", form = "number", because = { kind = "fact", max = 3 }, reason = 300 }]
+close = { when = "all", need = 2, limit = "10m", short = "stop" }
+
+[[step]]
+name  = "objections"
+kind  = "discuss"
+who   = "member:panel"
+brief = [
+  "Name a fact that is wrong, or that does not fit this question. Say why. Do not write your number. Or pass.",
+  "Answer the objections that are given to you. Say it if an objection is right.",
+]
+show  = ["objection", "answer", "fact"]
+say   = [
+  { lap = 1, kind = "objection", effect = "against", to = "fact", max = 2, chars = 300 },
+  { lap = 2, kind = "answer", effect = "answer", to = "objection", max = "debts", chars = 300, because = { kind = "fact", max = 1 } },
+]
+close = { when = "all", need = 0, limit = "10m", short = "go_on" }
+again = { to = "objections", while = "new" }
+
+[[step]]
+name  = "last_vote"
+same  = "first_vote"
+brief = "Read the objections and the answers. Then write your number again. You can keep it or change it."
+show  = ["objection", "answer", "fact"]
+close = { when = "all", need = "half", limit = "10m", short = "stop" }
+
+[result]
+count = "median"
+shift = ["first_vote", "last_vote"]
+lists = ["open_objections", "facts_not_shown"]

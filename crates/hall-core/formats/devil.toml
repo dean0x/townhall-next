@@ -1,0 +1,42 @@
+format  = "devil"
+version = 1
+purpose = "Try to break one proposal before it costs something. The owner answers each attack."
+limit   = "4h"
+laps    = 1
+
+[roles.critic]
+seats = [2, 13]
+
+[roles.owner]
+seats = [1, 1]
+
+[[step]]
+name  = "attacks"
+kind  = "collect"
+who   = "critic"
+brief = "Attack the proposal in the question, also if you like it. Write how it fails, one way in each text. Say what must be true for this to happen."
+say   = [{ kind = "attack", max = 3, chars = 400 }]
+close = { when = "all", need = 2, limit = "30m", short = "stop" }
+
+[[step]]
+name  = "answers"
+kind  = "discuss"
+who   = "owner"
+brief = "Answer each attack. Say first if it is right. Then say what you change in the proposal, or why the attack fails."
+show  = ["attack"]
+say   = [{ kind = "answer", effect = "answer", to = "attack", max = "debts", chars = 400 }]
+close = { when = "all", need = 0, limit = "30m", short = "go_on" }
+
+[[step]]
+name  = "vote"
+kind  = "vote"
+who   = "critic"
+brief = "Read the attacks and the answers. Give each attack a number from 0 to 10. 10 = it breaks the proposal. 0 = the answer solves it."
+show  = ["attack", "answer"]
+say   = [{ kind = "score", form = "score", on = "attack", range = [0, 10], reason = 300 }]
+close = { when = "all", need = "half", limit = "15m", short = "stop" }
+
+[result]
+count = "each"
+shift = ["vote"]
+lists = ["open_objections"]

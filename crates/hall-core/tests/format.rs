@@ -1,6 +1,9 @@
+pub mod invented;
+
 use std::time::Duration;
 
-use hall_core::format::{Format, FormatError, Maximum, Need};
+use hall_core::format::{Count, Form, Format, FormatError, Maximum, Need, StepKind};
+use invented::{LENGTH, ROUTES, SURVEY};
 
 const SOURCE: &str = include_str!("../formats/decision.toml");
 
@@ -43,11 +46,21 @@ fn changes_to_the_file_change_the_rules() {
 }
 
 #[test]
-fn a_format_name_is_not_a_file_path() {
-    assert!(matches!(
-        Format::builtin("formats/decision.toml"),
-        Err(FormatError::UnknownFormat)
-    ));
+fn only_the_exact_name_of_a_built_in_format_finds_it() {
+    let names = [
+        "decision", "review", "devil", "forecast", "cause", "debate", "retro",
+    ];
+    assert!(Format::names().eq(names));
+    for name in names {
+        assert_eq!(Format::builtin(name).unwrap().name(), name);
+    }
+    for wrong in ["", "Review", "review ", "formats/review.toml", "vote"] {
+        assert_eq!(
+            Format::builtin(wrong),
+            Err(FormatError::UnknownFormat),
+            "{wrong}"
+        );
+    }
 }
 
 #[test]
@@ -55,9 +68,12 @@ fn an_unknown_key_names_the_key_at_each_level() {
     for (from, to) in [
         ("version = 1", "version = 1\nmystery = 0"),
         ("panel     = 5", "panel     = 5\nmystery = 0"),
-        ("name  = \"fact\"", "name  = \"fact\"\nmystery = 0"),
+        ("name  = \"facts\"", "name  = \"facts\"\nmystery = 0"),
         ("{ when = \"all\"", "{ mystery = 0, when = \"all\""),
-        ("{ to = \"object\"", "{ mystery = 0, to = \"object\""),
+        (
+            "{ to = \"objections\"",
+            "{ mystery = 0, to = \"objections\"",
+        ),
         (
             "{ kind = \"fact\", max = 3",
             "{ mystery = 0, kind = \"fact\", max = 3",
@@ -82,13 +98,12 @@ fn deferred_keys_and_values_have_the_version_error() {
             ],
         ),
         (
-            "name  = \"fact\"",
+            "name  = \"facts\"",
             &[
-                "name = \"fact\"\nsee = \"side\"",
-                "name = \"fact\"\ndeal = []",
-                "name = \"fact\"\nper = \"pair\"",
-                "name = \"fact\"\nenough = 2",
-                "name = \"fact\"\non_limit = \"stop\"",
+                "name = \"facts\"\nsee = \"side\"",
+                "name = \"facts\"\nper = \"pair\"",
+                "name = \"facts\"\nenough = 2",
+                "name = \"facts\"\non_limit = \"stop\"",
             ],
         ),
         (
@@ -127,19 +142,13 @@ fn deferred_keys_and_values_have_the_version_error() {
         ),
         (
             "form = \"score\"",
-            &[
-                "form = \"rank\"",
-                "form = \"share\"",
-                "form = \"number\"",
-                "form = \"consent\"",
-            ],
+            &["form = \"rank\"", "form = \"share\"", "form = \"consent\""],
         ),
         (
             "count = \"points\"",
             &[
                 "count = \"most\"",
                 "count = \"no_objection\"",
-                "count = \"median\"",
                 "count = \"mean_share\"",
                 "count = \"swiss\"",
                 "count = \"swiss of vote\"",
@@ -164,19 +173,97 @@ fn deferred_keys_and_values_have_the_version_error() {
 fn invalid_formats_fail_before_a_talk_can_use_them() {
     for (from, to) in [
         ("\"74h\"", "\"18446744073709551615h\""),
-        ("seats     = [3, 50]", "seats     = [50, 3]"),
+        ("seats     = [3, 500]", "seats     = [500, 3]"),
         ("who   = \"member:12\"", "who = \"missing:12\""),
-        ("same  = \"first\"", "same = \"last\""),
+        ("same  = \"first_vote\"", "same = \"last_vote\""),
         ("lap = 2", "lap = 3"),
         ("range = [0, 10]", "range = [10, 0]"),
         ("\"new\"", "\"new"),
         (
-            "shift = [\"first\", \"last\"]",
-            "shift = [\"first\", \"object\"]",
+            "shift = [\"first_vote\", \"last_vote\"]",
+            "shift = [\"first_vote\", \"objections\"]",
         ),
     ] {
         assert!(
             Format::parse(&SOURCE.replacen(from, to, 1)).is_err(),
+            "{to}"
+        );
+    }
+}
+
+#[test]
+fn a_format_with_one_vote_counts_each_item_and_owes_answers_in_round_1() {
+    let format = Format::parse(SURVEY).unwrap();
+    assert_eq!(format.result().count, Count::Each);
+    assert_eq!(format.result().first, None);
+    assert_eq!(format.result().counted, 2);
+    assert_eq!(format.steps()[1].say[0].lap, None);
+    assert_eq!(format.steps()[1].say[0].max, Maximum::Debts);
+}
+
+#[test]
+fn a_kind_from_open_can_be_dealt_shown_voted_on_and_named() {
+    let format = Format::parse(ROUTES).unwrap();
+    assert_eq!(format.steps()[1].deal.as_deref(), Some("route"));
+    assert_eq!(format.steps()[2].deal, None);
+    assert_eq!(format.result().first, Some(0));
+    assert_eq!(format.result().counted, 2);
+    for (from, to, key) in [
+        ("show  = [\"route\"]", "show = [\"rout\"]", "show"),
+        ("to = \"route\"", "to = \"rout\"", "to"),
+        ("deal  = \"route\"", "deal = \"rout\"", "deal"),
+        ("deal  = \"route\"", "deal = \"claim\"", "deal"),
+        ("deal  = \"route\"", "deal = [\"route\"]", "deal"),
+        (
+            "max = 1, chars",
+            "because = { kind = \"route\", max = 1 }, max = 1, chars",
+            "because",
+        ),
+    ] {
+        assert!(ROUTES.contains(from), "{from}");
+        assert_eq!(
+            Format::parse(&ROUTES.replacen(from, to, 1)),
+            Err(FormatError::Invalid(key)),
+            "{to}"
+        );
+    }
+}
+
+#[test]
+fn a_number_is_a_vote_with_no_item_and_no_range() {
+    let format = Format::parse(LENGTH).unwrap();
+    assert_eq!(format.result().count, Count::Median);
+    assert_eq!(format.steps()[1].kind, StepKind::Vote);
+    assert_eq!(format.steps()[1].say[0].form, Form::Number { reason: 100 });
+    let form = "form = \"number\"";
+    for (to, key) in [
+        ("form = \"number\", on = \"sign\"", "on"),
+        ("form = \"number\", range = [0, 9]", "range"),
+        ("form = \"number\", to = \"sign\"", "to"),
+        ("form = \"number\", chars = 100", "chars"),
+        ("form = \"number\", max = 2", "max"),
+    ] {
+        assert_eq!(
+            Format::parse(&LENGTH.replacen(form, to, 1)),
+            Err(FormatError::Invalid(key)),
+            "{to}"
+        );
+    }
+    let in_collect = LENGTH.replacen("max = 2, chars = 200", "form = \"number\", reason = 100", 1);
+    assert_eq!(Format::parse(&in_collect), Err(FormatError::Invalid("say")));
+}
+
+#[test]
+fn a_result_names_one_or_two_votes_in_their_order() {
+    let shift = "shift = [\"first_vote\", \"last_vote\"]";
+    for to in [
+        "[]",
+        "[\"last_vote\", \"first_vote\"]",
+        "[\"first_vote\", \"last_vote\", \"ruling\"]",
+    ] {
+        assert_eq!(
+            Format::parse(&SOURCE.replacen(shift, &format!("shift = {to}"), 1)),
+            Err(FormatError::Invalid("shift")),
             "{to}"
         );
     }

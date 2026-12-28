@@ -3,7 +3,7 @@ use std::time::Duration;
 use hall_core::engine::{Control, Env, GiveOrder, Input, Open, Reply, Say, decide};
 use hall_core::entry::{Door, Entry, EntryNo, RequestId, SeatId, TalkId};
 use hall_core::format::Format;
-use hall_core::talk::{MAIN, RULES, Shown, Talk};
+use hall_core::talk::{MAIN, Shown, Talk};
 use hall_core::text::AnswerInput;
 
 pub const KEY: [u8; 32] = [7; 32];
@@ -17,7 +17,8 @@ pub fn rid(text: &str) -> RequestId {
 }
 
 pub fn replay(talk: &Talk) -> Talk {
-    let mut state = Talk::new(talk.id().clone(), talk.format().clone());
+    let mut state = Talk::saved(talk.id().clone(), talk.format().clone(), talk.rules())
+        .unwrap_or_else(|err| panic!("Unknown rules number: {err}"));
     for row in talk.entries() {
         let entry = Entry {
             row: row.row.clone(),
@@ -45,10 +46,27 @@ impl Play {
     }
 
     pub fn open_with_options(seats: u16, ruling: bool, seed: u16, options: &[&str]) -> Self {
+        let format =
+            Format::builtin("decision").unwrap_or_else(|err| panic!("Invalid format: {err:?}"));
+        Self::open_in(format, seats, ruling, seed, options)
+    }
+
+    pub fn open_in(format: Format, seats: u16, ruling: bool, seed: u16, options: &[&str]) -> Self {
+        Self::open_groups(format, (seats, 1), ruling, seed, options)
+    }
+
+    /// A talk with this many seats, in this many blind groups.
+    pub fn open_groups(
+        format: Format,
+        (seats, groups): (u16, u16),
+        ruling: bool,
+        seed: u16,
+        options: &[&str],
+    ) -> Self {
         let mut play = Self {
             talk: Talk::new(
                 TalkId::parse("t9m1").unwrap_or_else(|| panic!("Invalid talk ID")),
-                Format::builtin("decision").unwrap_or_else(|err| panic!("Invalid format: {err:?}")),
+                format,
             ),
             wall: 21,
             seed: [0; 32],
@@ -61,6 +79,7 @@ impl Play {
             seats,
             width: 5,
             ruling,
+            groups,
             stay: false,
             again: false,
             door: Door::Terminal,
@@ -124,7 +143,7 @@ impl Play {
                 ids,
                 page: 1,
                 act_card: true,
-                version: RULES,
+                version: self.talk.rules(),
             },
             door: Door::Relay,
         });

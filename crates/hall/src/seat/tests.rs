@@ -625,6 +625,11 @@ fn the_end_of_a_program_ends_its_children_but_its_lock_stays_with_the_caller() {
         assert!(rustix::process::test_kill_process(child).is_err(), "{n}");
         assert!(is_locked(&path), "{n}");
         drop(lock);
+        // A program that another test starts now has a copy of each open file for a moment.
+        let end = Instant::now() + Duration::from_secs(2);
+        while is_locked(&path) && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(10));
+        }
         assert!(!is_locked(&path), "{n}");
         assert!(ended.try_recv().is_err(), "{n}");
         other.halt.one.store(true, Ordering::Relaxed);

@@ -1,0 +1,42 @@
+format  = "review"
+version = 1
+purpose = "Find what is wrong with a work. The author answers. The reviewers say how heavy each finding is."
+limit   = "4h"
+laps    = 1
+
+[roles.reviewer]
+seats = [2, 13]
+
+[roles.author]
+seats = [1, 1]       # the last seat
+
+[[step]]
+name  = "findings"
+kind  = "collect"
+who   = "reviewer"
+brief = "Read the work that the question names. Write what is wrong, one fault in each text. Say where it is and what happens because of it. If you find no fault, pass."
+say   = [{ kind = "finding", max = 3, chars = 400 }]
+close = { when = "all", need = 2, limit = "30m", short = "stop" }
+
+[[step]]
+name  = "answers"
+kind  = "discuss"
+who   = "author"
+brief = "Answer each finding. Say first if it is right. Then say what you change, or why the finding is wrong."
+show  = ["finding"]
+say   = [{ kind = "answer", effect = "answer", to = "finding", max = "debts", chars = 400 }]
+close = { when = "all", need = 0, limit = "30m", short = "go_on" }
+
+[[step]]
+name  = "vote"
+kind  = "vote"
+who   = "reviewer"
+brief = "Read the findings and the answers. Give each finding a number from 0 to 10. 10 = the work must change first. 0 = no fault, or solved by the answer."
+show  = ["finding", "answer"]
+say   = [{ kind = "score", form = "score", on = "finding", range = [0, 10], reason = 300 }]
+close = { when = "all", need = "half", limit = "15m", short = "stop" }
+
+[result]
+count = "each"
+shift = ["vote"]
+lists = ["open_objections"]

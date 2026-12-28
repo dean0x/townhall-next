@@ -13,9 +13,20 @@ use crate::entry::{
 use crate::format::{Format, Step, StepKind};
 use crate::text::OptionId;
 
-pub const RULES: u32 = 1;
+/// The rules number of a new talk. This build knows each number from 1 to this one.
+pub const RULES: u32 = 2;
 pub const MAIN: TrackId = TrackId { panel: 0, grp: 0 };
 pub const SLOT: &str = "";
+pub(crate) const MOST_WIDTH: u16 = 50;
+pub(crate) const MOST_GROUPS: u16 = 3;
+/// The most rows of one talk, and the most bytes of one field of a row. The store takes no more.
+pub const MOST_ROWS: u32 = 100_000;
+pub const MOST_BYTES: usize = 1024 * 1024;
+/// The most rows of one seat. All seats together use at most half of the rows of the talk.
+const MOST_SEAT_ROWS: usize = 200;
+const ALL_SEAT_ROWS: usize = MOST_ROWS as usize / 2;
+/// Seats and orders leave these rows free, so each open round can close and a stop is saved.
+const LAST_ROWS: usize = 100;
 const CHUNK: usize = 64;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -42,7 +53,9 @@ impl Outcome {
     }
 }
 
+// An unknown field can hold a rule about who sees which text. So it is an error.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Roster {
     pub seats: Vec<SeatId>,
     pub width: u16,
@@ -50,6 +63,61 @@ pub struct Roster {
     pub stay: bool,
     pub run_limit: Duration,
     pub format_sum: [u8; 32],
+    /// The item that each seat defends, if a step of the format deals them.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sides: BTreeMap<SeatId, OptionId>,
+    /// The number of blind groups. A row that does not name it has one.
+    #[serde(default = "one", skip_serializing_if = "is_one")]
+    pub groups: u16,
+}
+
+fn one() -> u16 {
+    1
+}
+
+fn is_one(n: &u16) -> bool {
+    *n == 1
+}
+
+impl Roster {
+    /// The group of a seat, from 1. No row can change it later.
+    pub fn group(&self, seat: SeatId) -> u16 {
+        (seat.get() - 1) % self.groups + 1
+    }
+
+    /// A role with one seat has the last seat.
+    pub(crate) fn role_seats(&self, format: &Format, step: &Step) -> &[SeatId] {
+        let single = usize::from(format.single_seats());
+        let (many, last) = self.seats.split_at(self.seats.len().saturating_sub(single));
+        if format.role(step).is_some_and(|role| role.is_single()) {
+            last
+        } else {
+            many
+        }
+    }
+
+    fn sides_fit(&self, format: &Format) -> bool {
+        let Some(step) = format.steps().iter().find(|step| step.deal.is_some()) else {
+            return self.sides.is_empty();
+        };
+        let seats = self.role_seats(format, step);
+        self.sides.len() == seats.len() && seats.iter().all(|seat| self.sides.contains_key(seat))
+    }
+
+    /// Only the start row has the letters to compare with the saved sides.
+    fn has_defenders(&self, options: &[OptionLine]) -> bool {
+        if self.sides.is_empty() {
+            return true;
+        }
+        let mut counts = BTreeMap::new();
+        for &side in self.sides.values() {
+            *counts.entry(side).or_insert(0_usize) += 1;
+        }
+        counts.len() == options.len()
+            && options
+                .iter()
+                .all(|line| counts.remove(&line.label).is_some_and(|n| n >= 2))
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -83,6 +151,19 @@ pub struct Start {
     pub facts: Deal,
     pub debts: Vec<Debt>,
     pub discussion: Vec<EntryNo>,
+    /// The deals of the groups after the first one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub more: Vec<Deal>,
+}
+
+impl Start {
+    /// The deal of a group. The first group has `facts`.
+    pub fn deal(&self, group: u16) -> Option<&Deal> {
+        match usize::from(group).checked_sub(2) {
+            None => Some(&self.facts),
+            Some(index) => self.more.get(index),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -96,6 +177,17 @@ pub enum Act {
         scores: BTreeMap<OptionId, i16>,
         because: Vec<EntryNo>,
     },
+    Number {
+        value: u64,
+        because: Vec<EntryNo>,
+    },
+}
+
+impl Act {
+    /// Whether the act has a value that stays sealed. A new kind of act is a ballot by default.
+    pub fn is_ballot(&self) -> bool {
+        !matches!(self, Self::Pass | Self::Text { .. })
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -205,6 +297,8 @@ pub(crate) struct Track {
     pub used: Duration,
     pub run_used: Duration,
     pub laps: BTreeMap<(u16, u16), Arc<Lap>>,
+    /// The first discussion starts for all groups at once. Keep it across restarts.
+    first_discussion: Option<EntryNo>,
     pub present: Option<(u16, u16)>,
     pub result: Option<EntryNo>,
     stopped: bool,
@@ -223,6 +317,7 @@ pub(crate) struct SeatLog {
 pub struct Talk {
     id: TalkId,
     format: Arc<Format>,
+    rules: u32,
     len: usize,
     rows: Vec<Arc<Vec<Arc<Saved>>>>,
     pub(crate) tracks: BTreeMap<TrackId, Track>,
@@ -241,6 +336,7 @@ impl Talk {
         Self {
             id,
             format: Arc::new(format),
+            rules: RULES,
             len: 0,
             rows: Vec::new(),
             tracks: BTreeMap::new(),
@@ -255,11 +351,25 @@ impl Talk {
         }
     }
 
+    /// An empty talk for saved rows. It keeps the rules number that the talk got when it began.
+    pub fn saved(id: TalkId, format: Format, rules: u32) -> Result<Self, ApplyError> {
+        if !(1..=RULES).contains(&rules) {
+            return Err(ApplyError::Rules);
+        }
+        Ok(Self {
+            rules,
+            ..Self::new(id, format)
+        })
+    }
+
     pub fn id(&self) -> &TalkId {
         &self.id
     }
     pub fn format(&self) -> &Format {
         &self.format
+    }
+    pub fn rules(&self) -> u32 {
+        self.rules
     }
 
     pub fn entries(&self) -> impl DoubleEndedIterator<Item = &Saved> {
@@ -278,6 +388,11 @@ impl Talk {
             return None;
         };
         Some(open)
+    }
+
+    /// The item that this seat defends.
+    pub(crate) fn side(&self, seat: SeatId) -> Option<OptionId> {
+        self.roster()?.sides.get(&seat).copied()
     }
 
     pub fn question(&self) -> Option<EntryNo> {
@@ -353,12 +468,45 @@ impl Talk {
             && !lap.silent.contains_key(&seat)
     }
 
+    /// The most rows that one seat can use. It is a rule for a new row, never for a saved one.
+    pub(crate) fn seat_rows(&self) -> usize {
+        MOST_SEAT_ROWS.min(ALL_SEAT_ROWS / self.seats.len().max(1))
+    }
+
+    /// Whether only the rows for a close and a stop are left.
+    pub(crate) fn is_full(&self, more: usize) -> bool {
+        self.len + more > MOST_ROWS as usize - LAST_ROWS
+    }
+
     pub(crate) fn next_no(&self) -> Result<EntryNo, ApplyError> {
         u64::try_from(self.len)
             .ok()
             .and_then(|n| n.checked_add(1))
             .and_then(EntryNo::new)
             .ok_or(ApplyError::Number)
+    }
+
+    pub(crate) fn discussion_started(&self, track: TrackId) -> bool {
+        self.tracks
+            .get(&track)
+            .is_some_and(|state| state.first_discussion.is_some())
+    }
+
+    /// The group of a late collect text sent after the discussion started.
+    pub(crate) fn late_collect_group(&self, entry: &Saved) -> Option<u16> {
+        let Action::Say {
+            key,
+            arrival: Arrival::Late,
+            ..
+        } = &entry.row.action
+        else {
+            return None;
+        };
+        let place = entry.row.place;
+        let first = self.tracks.get(&place.track)?.first_discussion?;
+        let roster = self.roster()?;
+        (first < entry.n && roster.groups > 1 && definition(self, place)?.kind == StepKind::Collect)
+            .then(|| roster.group(key.seat))
     }
 
     pub(crate) fn act_parts(&self, act: ActRef) -> impl Iterator<Item = &Saved> {
@@ -394,7 +542,9 @@ fn definition(talk: &Talk, place: Place) -> Option<&Step> {
 
 fn check_start(talk: &Talk, place: Place, plan: &Start) -> Result<(), ApplyError> {
     let def = definition(talk, place).ok_or(ApplyError::Row)?;
-    if place.lap == 0
+    let roster = talk.roster().ok_or(ApplyError::Row)?;
+    if !roster.has_defenders(&plan.options)
+        || place.lap == 0
         || place.lap > talk.format.laps()
         || (place.lap > 1 && def.again.is_none())
         || plan
@@ -402,6 +552,7 @@ fn check_start(talk: &Talk, place: Place, plan: &Start) -> Result<(), ApplyError
             .iter()
             .any(|seat| !talk.seats.contains_key(seat))
         || plan.holds.iter().any(|seat| !plan.eligible.contains(seat))
+        || plan.more.len() + 1 != usize::from(roster.groups)
     {
         return Err(ApplyError::Row);
     }
@@ -525,7 +676,7 @@ pub(crate) fn apply_saved(talk: &mut Talk, entry: Saved) -> Result<(), ApplyErro
     if row.talk != talk.id {
         return Err(ApplyError::Talk);
     }
-    if row.data.rules != RULES {
+    if row.data.rules != talk.rules {
         return Err(ApplyError::Rules);
     }
     let id = row.place.track;
@@ -585,12 +736,14 @@ pub(crate) fn apply_saved(talk: &mut Talk, entry: Saved) -> Result<(), ApplyErro
     };
     match (&row.action, &row.data.value) {
         (A::Open(_), P::Open(roster)) if talk.open.is_none() => {
-            let members = talk.format.roles().get("member").ok_or(ApplyError::Rules)?;
+            let (low, high) = talk.format.seat_range();
             let count = u16::try_from(roster.seats.len()).map_err(|_| ApplyError::Row)?;
             if (row.place.run, row.place.step, row.place.lap) != (0, 1, 1)
-                || !(members.seats.0..=members.seats.1).contains(&count)
-                || !(1..=members.seats.1).contains(&roster.width)
+                || !(low..=high).contains(&count)
+                || !(1..=MOST_WIDTH).contains(&roster.width)
+                || !(1..=MOST_GROUPS).contains(&roster.groups)
                 || roster.seats.iter().collect::<BTreeSet<_>>().len() != usize::from(count)
+                || !roster.sides_fit(&talk.format)
                 || roster.format_sum
                     != crate::integrity::format_sum(talk.format.source().as_bytes())
             {
@@ -606,7 +759,7 @@ pub(crate) fn apply_saved(talk: &mut Talk, entry: Saved) -> Result<(), ApplyErro
             );
         }
         (A::Record { kind }, P::GivenOption)
-            if kind == "option"
+            if talk.format.item() == Some(kind)
                 && talk.lap(id).is_none()
                 && talk.open.and_then(|n| talk.entry(n)).is_some_and(|open| {
                     open.row.place == row.place && open.row.door == row.door
@@ -626,7 +779,12 @@ pub(crate) fn apply_saved(talk: &mut Talk, entry: Saved) -> Result<(), ApplyErro
         (A::Record { kind }, P::Start(plan)) if kind == "start" => {
             check_start(talk, row.place, plan)?;
             let key = (row.place.step, row.place.lap);
+            let discusses =
+                definition(talk, row.place).is_some_and(|def| def.kind == StepKind::Discuss);
             let track = talk.tracks.entry(id).or_default();
+            if discusses {
+                track.first_discussion.get_or_insert(n);
+            }
             track.laps.insert(
                 key,
                 Arc::new(Lap {
@@ -723,7 +881,7 @@ pub(crate) fn apply_saved(talk: &mut Talk, entry: Saved) -> Result<(), ApplyErro
         }
         (A::Rule(_), P::Rule { choice, .. })
             if active
-                && definition(talk, row.place).is_some_and(|def| def.who.role == "decider")
+                && definition(talk, row.place).is_some_and(Step::is_ruling)
                 && talk.roster().is_some_and(|roster| roster.ruling)
                 && choice.is_none_or(|choice| {
                     present.and_then(|lap| talk.start(lap)).is_some_and(|plan| {
@@ -781,6 +939,10 @@ pub(crate) fn record(kind: &str) -> Action {
 }
 
 impl Saved {
+    pub fn is_ballot(&self) -> bool {
+        matches!(&self.row.data.value, Payload::Say(act) if act.is_ballot())
+    }
+
     pub fn author(&self) -> crate::entry::Author {
         use crate::entry::Author;
         match (&self.row.action, &self.row.data.value) {

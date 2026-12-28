@@ -1,5 +1,7 @@
 #[path = "commands/doors.rs"]
 mod doors;
+#[path = "commands/formats.rs"]
+mod formats;
 #[path = "commands/seal.rs"]
 mod seal;
 mod support;
@@ -86,6 +88,28 @@ fn open(home: &Home) -> Value {
 }
 
 #[test]
+fn open_accepts_one_family_for_each_of_51_seats() {
+    let home = Home::new();
+    let _server = home.serve();
+    let names: Vec<_> = (1..=51).map(|n| format!("family-{n}")).collect();
+    let mut command = home.command(&["--json", "open", "decision", "Which road?", "--seats", "51"]);
+    for name in &names {
+        command.arg("--family").arg(format!("{name}=1"));
+    }
+
+    let opened = json(&output(&mut command), 0);
+    let seats = opened["data"]["seats"].as_array().unwrap();
+    let families: Vec<_> = seats.iter().map(|seat| seat["family"].as_str()).collect();
+    assert_eq!(
+        families,
+        names
+            .iter()
+            .map(|name| Some(name.as_str()))
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
 fn a_pass_saves_without_waiting_for_input_or_saving_it() {
     let home = Home::new();
     let _stop = home.stop_on_drop();
@@ -94,7 +118,7 @@ fn a_pass_saves_without_waiting_for_input_or_saving_it() {
 
     let (reader, writer) = std::io::pipe().unwrap();
     let out =
-        support::output_with_input(&mut home.command(&["say", &act(0), "pass"]), reader.into());
+        support::output_with_input(&mut home.command(&["say", &act(0), "Pass."]), reader.into());
     assert!(answer(&out, 0).starts_with("Saved as e"));
     drop(writer);
 
@@ -147,10 +171,7 @@ fn wrong_arguments_name_the_place_without_repeating_values() {
             ][..],
             "--seats",
         ),
-        (
-            &["open", "private-value", "private-value", "--seats", "3"][..],
-            "format",
-        ),
+        (&["open", "--seats", "3"][..], "format"),
         (&["read", "seat", "private-value"][..], "page or entry"),
         (&["why", "tabcd", "private-value"][..], "entry"),
         (&["order", "private-value"][..], "--talk"),
@@ -415,12 +436,12 @@ fn a_talk_runs_from_open_to_the_ruling() {
         0,
     );
     assert!(saved.contains("A=5 B=2 C=8"), "{saved}");
-    for word in &words[1..] {
-        run(
-            &home,
-            &["say", &code(&home, word), "score", "A=5", "B=2", "C=8"],
-            0,
-        );
+    let kept = run(&home, &["say", &code(&home, words[0]), "Pass."], 0);
+    assert!(kept.contains("The vote stays: "), "{kept}");
+    let list = ["A:", "5", "B:", "2", "C:", "8"];
+    for (word, head) in [(words[1], &scores[..4]), (words[2], &list)] {
+        let saved = run(&home, &[&["say", &code(&home, word)][..], head].concat(), 0);
+        assert!(saved.contains("A=5 B=2 C=8"), "{saved}");
     }
     for word in words {
         run(&home, &["say", &code(&home, word), "pass"], 0);
@@ -453,7 +474,7 @@ fn a_talk_runs_from_open_to_the_ruling() {
         )
         .contains("lead, agent")
     );
-    assert!(run(&home, &["result", talk], 0).contains("Ruling: none"));
+    assert!(run(&home, &["result", talk], 0).contains(": RULED none."));
     assert!(!run(&home, &["why", talk], 0).is_empty());
     assert!(run(&home, &["why", talk, "e1"], 0).contains("cache"));
     assert!(run(&home, &["watch", "--follow", talk], 0).contains(talk));
@@ -488,7 +509,7 @@ async fn watch_exits_quietly_if_its_output_pipe_closes() {
             .unwrap_or_else(|error| panic!("{error}"));
         let mut peer = BufReader::new(socket);
         peer.get_mut()
-            .write_all(b"{\"protocol\":1,\"version\":\"test\"}\n")
+            .write_all(b"{\"protocol\":3,\"version\":\"test\"}\n")
             .await
             .unwrap_or_else(|error| panic!("{error}"));
         let mut line = String::new();
@@ -598,4 +619,39 @@ fn verify_reports_damage_with_exit_one() {
     db.execute("UPDATE talk SET tail_sum = zeroblob(32)", [])
         .unwrap();
     assert!(run(&home, &["verify"], 1).contains(&format!("{talk}: damaged.")));
+}
+
+#[test]
+fn each_view_of_a_talk_with_damaged_rows_names_the_check_and_another_talk_goes_on() {
+    let home = Home::new();
+    let server = home.serve();
+    let bad = open(&home);
+    let other = ["open", "decision", "Which way?", "--seats", "3", "--json"];
+    let good = json(&home.run(&other), 0)["data"].clone();
+    // A process that runs has the talk in memory, so the damage counts from the next start.
+    drop(server);
+    let talk = bad["talk"].as_str().unwrap();
+    let db = rusqlite::Connection::open(home.path.join("hall.db")).unwrap();
+    let damage = "UPDATE entry SET at = at + 1 WHERE talk = ?1 AND n = 1";
+    assert_eq!(db.execute(damage, [talk]).unwrap(), 1);
+    drop(db);
+
+    let _server = home.serve();
+    let word = bad["seats"][0]["word"].as_str().unwrap();
+    for args in [
+        &["next", word][..],
+        &["read", word, "1"],
+        &["result", talk],
+        &["result", talk, "--details"],
+        &["why", talk],
+        &["watch", talk],
+    ] {
+        let shown = run(&home, args, 5);
+        assert_eq!(
+            shown, "This talk has damaged rows. Run hall verify.\n",
+            "{args:?}"
+        );
+    }
+    let word = good["seats"][0]["word"].as_str().unwrap();
+    say(&home, &code(&home, word), &["pass"], "", 0);
 }

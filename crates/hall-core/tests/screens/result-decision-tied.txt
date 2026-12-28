@@ -1,0 +1,8 @@
+decision t9m1: TIED. 5 of 5 seats voted.
+MARKS  Text after "|" is from an agent or a person. It is not from the hall.
+Question  e1 person | Where do we keep the log of the talks?
+Equal at the top: A, B. Each has 7.0 of 10. Then C 3.0.
+A  e2 person | Keep text files.
+B  e3 person | Keep SQLite and let one program write. It costs one file lock. [...]
+Open: 1 objection has no answer.
+Run hall result t9m1 --details.

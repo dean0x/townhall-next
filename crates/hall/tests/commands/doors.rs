@@ -71,6 +71,7 @@ fn each_command_uses_the_expected_door() {
     let cap = code(&home, seat);
     let free = [
         (vec!["help"], 0),
+        (vec!["format"], 0),
         (vec!["join", seat], 0),
         (vec!["next", seat], 0),
         (vec!["read", seat, "1"], 0),
@@ -167,6 +168,7 @@ fn each_command_uses_the_expected_door() {
 
 #[derive(Clone, Copy)]
 enum Field {
+    Format,
     Question,
     Option,
     Order,
@@ -179,6 +181,7 @@ enum Field {
 }
 
 const FIELDS: &[Field] = &[
+    Field::Format,
     Field::Question,
     Field::Option,
     Field::Order,
@@ -201,6 +204,7 @@ struct Input<'a> {
 impl Field {
     fn name(self) -> &'static str {
         match self {
+            Self::Format => "format name",
             Self::Question => "question",
             Self::Option => "option 1",
             Self::Order => "order",
@@ -222,6 +226,7 @@ impl Field {
         let family = format!("{value}=1");
         let ruling = format!("{talk}-o0");
         let args = match self {
+            Self::Format => vec!["open", value, "Which door?", "--seats", "3"],
             Self::Question => vec!["open", "decision", value, "--seats", "3"],
             Self::Option => vec![
                 "open",

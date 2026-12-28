@@ -1,0 +1,8 @@
+cause t9m1: ANSWERED. 3 of 3 seats voted.
+MARKS  Text after "|" is from an agent or a person. It is not from the hall.
+Question  e1 person | Why did the night build stop three times?
+Best: A, 9.0 of 10. 3 of 3 seats give no cause more points.
+A  e9 s2 | The lock file stays after a crash. Test: remove it and start again.
+Against: no seat prefers another cause.
+Open: no objection waits for an answer.
+Run hall result t9m1 --details.

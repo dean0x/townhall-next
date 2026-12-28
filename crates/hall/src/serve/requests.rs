@@ -5,18 +5,18 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use hall_core::engine::{Control, Refusal, Reply};
+use hall_core::engine::{Control, Extent, Refusal, Reply};
 use hall_core::entry::{Place, RequestId, SeatId, TalkId};
 use hall_core::integrity::word;
 use hall_core::talk::MAIN;
-use hall_core::text::{Field, escape};
-use hall_core::view::{self, Receipt, Viewer};
+use hall_core::text::{self, Field, escape};
+use hall_core::view::{self, Receipt, ResultForm, Same, Viewer};
 use serde_json::json;
 use tokio::sync::Semaphore;
 
 use crate::door::{self, Access, Needs};
 use crate::store::{self, Loaded, Store};
-use crate::wire::{Command, ReadItem, Response, Source};
+use crate::wire::{Command, Limit, ReadItem, Response, Source};
 use crate::writer::{
     self, Active, Answer, Answered, Ask, Call, NewTalk, Request, Snapshot, Writer,
 };
@@ -122,16 +122,13 @@ impl Dispatch {
         if state.offline {
             return Err(writer::Error::Offline.into());
         }
-        if state.damaged.contains(&id) {
-            return Err(writer::Error::Damaged.into());
-        }
-        if let Some(active) = state.open.get(&id) {
+        if let Some(active) = state.talk(&id)? {
             return Ok(Some(active.clone()));
         }
         self.read(move |store| {
             Ok(store
                 .replay(&id)
-                .map_err(|_| writer::Error::Damaged)?
+                .map_err(|error| writer::unreadable(&error))?
                 .map(|saved| Active {
                     saved: Arc::new(saved),
                     anchor: Instant::now(),
@@ -199,7 +196,14 @@ impl Dispatch {
             Answered::Opened(open) => Ok(opened(open)),
             Answered::View(view) => output(*view),
             Answered::Act(Reply::Refused(Refusal::Code), _) => Err(Refused::Code),
-            Answered::Act(reply, saved) => receipt(&saved, reply, who),
+            Answered::Act(reply, saved) => {
+                let response = receipt(&saved, reply, who)?;
+                Ok(match reply {
+                    Reply::Refused(Refusal::Full) => response.with_limit(Limit::Seat),
+                    Reply::Refused(Refusal::TalkFull) => response.with_limit(Limit::Talk),
+                    _ => response,
+                })
+            }
         }
     }
 
@@ -223,10 +227,12 @@ impl Dispatch {
             }
             Command::Open {
                 id,
+                format,
                 question,
                 options,
                 seats,
                 width,
+                groups,
                 ruling,
                 stay,
                 again,
@@ -236,10 +242,12 @@ impl Dispatch {
                     .submit(
                         Request::Open(NewTalk {
                             id: request_id(id)?,
+                            format,
                             question,
                             options,
                             seats,
-                            width,
+                            width: width.unwrap_or(default_width(seats)),
+                            groups: groups.unwrap_or(1),
                             ruling,
                             stay,
                             again,
@@ -284,7 +292,7 @@ impl Dispatch {
                 let (answer, who) = if matches!(source, Source::Relay) {
                     (Answer::Relay(body), Who::Relay(code.clone()))
                 } else {
-                    let pass = head == ["pass"];
+                    let pass = matches!(&head[..], [word] if text::is_pass(word));
                     (Answer::Cli { head, body }, Who::Code(code.clone(), pass))
                 };
                 (id, Call::Say { code, answer, door }, who)
@@ -384,17 +392,26 @@ impl Dispatch {
                 let talk = talk_id(&talk)?;
                 return self.due(talk, source, need, json, lead).await;
             }
-            Command::Result { talk, json } => {
-                return self
-                    .view(
-                        talk_id(&talk)?,
-                        if json {
-                            view::Request::ResultJson(())
-                        } else {
-                            view::Request::Result(())
-                        },
-                    )
-                    .await;
+            Command::Result {
+                talk,
+                json,
+                details,
+                same,
+            } => {
+                let form = if json {
+                    ResultForm::Json
+                } else if details {
+                    ResultForm::Details
+                } else {
+                    ResultForm::Short
+                };
+                let request = match form {
+                    _ if !same.is_empty() => view::Request::ResultSame(Same { joins: &same, form }),
+                    ResultForm::Short => view::Request::Result(()),
+                    ResultForm::Details => view::Request::ResultDetails(()),
+                    ResultForm::Json => view::Request::ResultJson(()),
+                };
+                return self.view(talk_id(&talk)?, request).await;
             }
             Command::Why { talk, entry } => {
                 return self.view(talk_id(&talk)?, view::Request::Why(entry)).await;
@@ -504,19 +521,14 @@ impl Dispatch {
         for active in state.open.values() {
             text.push_str(&watch_line(active)?.text);
         }
-        for id in &state.damaged {
-            writeln!(
-                text,
-                "{}: This talk has damaged rows. Run hall verify.",
-                id.as_str()
-            )
-            .map_err(|_| writer::Error::Damaged)?;
+        for (id, error) in &state.unreadable {
+            writeln!(text, "{}: {error}", id.as_str()).map_err(|_| writer::Error::Damaged)?;
         }
         if state.invalid_open != 0 {
             text.push_str("Some talks have damaged ids. Run hall verify.\n");
         }
         if text.is_empty() {
-            text.push_str("No open talks. Run hall open decision QUESTION.\n");
+            text.push_str("No open talks. Run hall format.\n");
         }
         Ok((Response::text(0, text), state.open.is_empty()))
     }
@@ -537,36 +549,82 @@ impl Dispatch {
         let _cancel = CancelVerify(control.clone());
         self.read(move |mut store| {
             let _permit = permit;
-            let mut damaged = 0usize;
-            let mut checked = 0usize;
-            let mut lines = Vec::new();
-            let result = store.verify_cancellable(id.as_ref(), &control, |name, result| {
-                checked = checked.saturating_add(1);
-                if result.is_err() {
-                    damaged = damaged.saturating_add(1);
-                    if lines.len() < VERIFY_LINES {
-                        let mut label = name.chars().take(VERIFY_ID_CHARS).collect::<String>();
-                        if label.len() < name.len() { label.push_str("..."); }
-                        lines.push(format!("{label}: damaged."));
+            let mut healthy = 0usize;
+            let mut damaged = Unread::default();
+            let mut newer = Unread::default();
+            let result =
+                store.verify_cancellable(id.as_ref(), &control, |name, result| match result {
+                    Ok(()) => healthy = healthy.saturating_add(1),
+                    Err(store::Error::NewerTalk) => {
+                        newer.add(name, &writer::Error::Newer.to_string())
                     }
-                }
-            });
+                    Err(_) => damaged.add(name, "damaged."),
+                });
             let store_damaged = match result {
                 Ok(true) => false,
                 Ok(false) => return Ok(Response::text(1, "No such talk. Run hall watch.")),
                 Err(store::Error::Damage) => true,
                 Err(error) => return Err(store_error(error)),
             };
-            Ok(if damaged == 0 && !store_damaged {
-                Response::text(0, format!("Checked {checked} talks. No damage found. Run hall watch."))
-            } else {
-                let rest = damaged.saturating_sub(lines.len());
-                if rest != 0 { lines.push(format!("{rest} more damaged talks.")); }
-                if store_damaged { lines.push("The store has damaged pages or indexes.".into()); }
-                Response::text(1, format!("Checked {checked} talks. {damaged} have damage.\n{}\nKeep the store for inspection. Run hall watch.", lines.join("\n")))
-            })
-        }).await
+            if id.is_some() && newer.count != 0 {
+                return Ok(Response::text(1, writer::Error::Newer.to_string()));
+            }
+            Ok(verified(healthy, damaged, newer, store_damaged))
+        })
+        .await
     }
+}
+
+/// The talks of one kind that a check could not read. It keeps only the first lines.
+#[derive(Default)]
+struct Unread {
+    count: usize,
+    lines: Vec<String>,
+}
+
+impl Unread {
+    fn add(&mut self, name: &str, state: &str) {
+        self.count = self.count.saturating_add(1);
+        if self.lines.len() < VERIFY_LINES {
+            let mut label = name.chars().take(VERIFY_ID_CHARS).collect::<String>();
+            if label.len() < name.len() {
+                label.push_str("...");
+            }
+            self.lines.push(format!("{label}: {state}"));
+        }
+    }
+
+    fn lines(mut self, kind: &str) -> Vec<String> {
+        let rest = self.count.saturating_sub(self.lines.len());
+        if rest != 0 {
+            self.lines.push(format!("{rest} more {kind}."));
+        }
+        self.lines
+    }
+}
+
+fn verified(healthy: usize, damaged: Unread, newer: Unread, store_damaged: bool) -> Response {
+    let checked = healthy.saturating_add(damaged.count);
+    let has_damage = damaged.count != 0 || store_damaged;
+    let mut lines = vec![if has_damage {
+        format!("Checked {checked} talks. {} have damage.", damaged.count)
+    } else {
+        format!("Checked {checked} talks. No damage found.")
+    }];
+    lines.extend(damaged.lines("damaged talks"));
+    if store_damaged {
+        lines.push("The store has damaged pages or indexes.".into());
+    }
+    lines.extend(newer.lines("talks of a newer hall"));
+    if lines.len() == 1 {
+        return Response::text(0, format!("{} Run hall watch.", lines.join("")));
+    }
+    lines.push(if has_damage {
+        "Keep the store for inspection. Run hall watch.".into()
+    } else {
+        "Run hall watch.".into()
+    });
+    Response::text(1, lines.join("\n"))
 }
 
 pub enum Who {
@@ -579,6 +637,24 @@ pub enum Who {
 
 /// The answer to a runner.
 fn relayed(saved: &Loaded, reply: Reply, code: &str) -> Result<Response> {
+    match reply {
+        Reply::Refused(Refusal::Full) => {
+            return Ok(Response::text(
+                reply.exit(),
+                "Not saved. The seat has reached its limit.",
+            ));
+        }
+        Reply::Refused(Refusal::TalkFull) => {
+            return Ok(Response::text(
+                reply.exit(),
+                format!(
+                    "Not saved. The talk has reached its limit. Run hall stop {}.",
+                    saved.talk.id().as_str()
+                ),
+            ));
+        }
+        _ => (),
+    }
     let viewer = saved
         .talk
         .act_seat(code, &saved.key)
@@ -588,6 +664,11 @@ fn relayed(saved: &Loaded, reply: Reply, code: &str) -> Result<Response> {
         response.data = Some(json!({"entry":id}));
     }
     Ok(response)
+}
+
+/// With 5 agents at a time, a step of a large talk would take too many rounds.
+fn default_width(seats: u16) -> u16 {
+    if seats > 50 { 16 } else { 5 }
 }
 
 /// The answer has data only if a runner has work to do.
@@ -611,7 +692,7 @@ fn can_run(saved: &Loaded) -> Result<Response> {
         ));
     }
     let mut response = Response::text(0, format!("{id} is open. Run hall due {id}."));
-    response.data = Some(json!({"seats":roster.seats.len()}));
+    response.data = Some(json!({"seats":roster.seats.len(),"width":roster.width}));
     Ok(response)
 }
 
@@ -656,6 +737,17 @@ fn opened(open: writer::Opened) -> Response {
         text.push('\n');
         seats.push(json!({"seat":seat,"word":word,"family":family}));
     }
+    if let Some((role, seat)) = open.single {
+        text.push_str(&format!("{seat} is the {role}.\n"));
+    }
+    if open.groups > 1 {
+        text.push_str(&format!(
+            "The seats are in {} blind groups. The hall keeps discussions in their groups until the last vote ends.\n\
+             A seat word lets you read that seat's card, with its group's discussion. To stay blind, do not use the seat words yourself.\n",
+            open.groups
+        ));
+    }
+    text.push_str(&extent(open.extent));
     text.push_str(&format!("Run hall watch {talk}.\n"));
     if !open.words_saved {
         text.push_str("The talk was saved, but the words file was not. Run the same hall open command again.\n");
@@ -665,6 +757,30 @@ fn opened(open: writer::Opened) -> Response {
         json!({"talk":talk,"entry":open.entry,"lead":open.lead,"seats":seats,"words_saved":open.words_saved}),
     );
     answer
+}
+
+fn extent(extent: Extent) -> String {
+    let mut text = format!(
+        "At most {} starts of agents and {}. A retry adds starts, and an order can add both.\n",
+        extent.starts,
+        hours(extent.time)
+    );
+    if !extent.ruling.is_zero() {
+        text.push_str(&format!(
+            "The ruling can take {} more.\n",
+            hours(extent.ruling)
+        ));
+    }
+    text
+}
+
+fn hours(time: Duration) -> String {
+    let minutes = time.as_secs().div_ceil(60);
+    match (minutes / 60, minutes % 60) {
+        (0, minutes) => format!("{minutes} min"),
+        (hours, 0) => format!("{hours} h"),
+        (hours, minutes) => format!("{hours} h {minutes} min"),
+    }
 }
 
 fn watch_line(active: &Active) -> Result<Response> {
@@ -742,11 +858,12 @@ fn before_access(call: &Command) -> Vec<(Field, &str)> {
             .collect(),
         Command::Open {
             id,
+            format,
             question,
             options,
             families,
             ..
-        } => writer::open_fields(id, question, options, families),
+        } => writer::open_fields(id, format, question, options, families),
         Command::Say { head, body, .. } => head
             .iter()
             .map(|value| (Field::AnswerHead, value.as_str()))
@@ -767,7 +884,18 @@ fn before_access(call: &Command) -> Vec<(Field, &str)> {
             .into_iter()
             .chain(reason.iter().map(|value| (Field::Reason, value.as_str())))
             .collect(),
-        _ => Vec::new(),
+        // These have no text, only words, ids, numbers and switches.
+        Command::Serve {}
+        | Command::ServeStop {}
+        | Command::Next { .. }
+        | Command::Read { .. }
+        | Command::Silent { .. }
+        | Command::Run { .. }
+        | Command::Due { .. }
+        | Command::Watch { .. }
+        | Command::Result { .. }
+        | Command::Why { .. }
+        | Command::Verify { .. } => Vec::new(),
     }
 }
 
@@ -779,6 +907,45 @@ mod tests {
     use std::sync::mpsc;
     use std::time::Duration;
 
+    #[test]
+    fn verify_lists_damage_first_and_at_most_twenty_newer_talks() {
+        let listed = |count: usize, state| {
+            let mut list = Unread::default();
+            for n in 0..count {
+                list.add(&format!("t{n}"), state);
+            }
+            list
+        };
+        let none = Unread::default;
+        let answer = verified(1, listed(1, "damaged."), listed(22, "newer."), false);
+        let lines: Vec<_> = answer.text.lines().collect();
+        assert_eq!(answer.exit, 1);
+        assert_eq!(lines.len(), 24);
+        assert_eq!(
+            lines[..3],
+            [
+                "Checked 2 talks. 1 have damage.",
+                "t0: damaged.",
+                "t0: newer."
+            ]
+        );
+        assert_eq!(lines[21], "t19: newer.");
+        assert_eq!(lines[22], "2 more talks of a newer hall.");
+        assert_eq!(lines[23], "Keep the store for inspection. Run hall watch.");
+        let clean = verified(4, none(), none(), false);
+        assert_eq!(clean.exit, 0);
+        assert_eq!(
+            clean.text,
+            "Checked 4 talks. No damage found. Run hall watch."
+        );
+        let pages = verified(4, none(), none(), true);
+        assert_eq!(pages.exit, 1);
+        assert!(
+            pages
+                .text
+                .contains("\nThe store has damaged pages or indexes.\n")
+        );
+    }
     #[tokio::test]
     async fn verify_distinguishes_an_unknown_talk_from_orphaned_rows() {
         let dir = tempfile::tempdir().unwrap();

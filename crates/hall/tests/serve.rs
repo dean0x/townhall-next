@@ -7,7 +7,7 @@ use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use support::Home;
+use support::{Home, PROTOCOL};
 
 struct Peer(BufReader<UnixStream>);
 
@@ -26,8 +26,8 @@ impl Peer {
 
     fn new(home: &Home) -> Self {
         let mut peer = Self::raw(home);
-        assert_eq!(peer.receive()["protocol"], 1);
-        peer.send(json!({"protocol":1}));
+        assert_eq!(peer.receive()["protocol"], PROTOCOL);
+        peer.send(json!({"protocol":PROTOCOL}));
         peer
     }
 
@@ -61,7 +61,7 @@ impl Peer {
 
 fn open(peer: &mut Peer, again: bool, id: &str) -> Value {
     peer.ok(
-        json!({"op":"open","id":id,"again":again,"question":"Where shall we put the meeting room?",
+        json!({"op":"open","id":id,"format":"decision","again":again,"question":"Where shall we put the meeting room?",
         "options":["Use the east room", "Use the west room"],"seats":3,"width":1}),
     )["data"]
         .clone()
@@ -84,16 +84,137 @@ fn seat(data: &Value, n: usize) -> &str {
 fn rejects_a_wrong_protocol_without_stopping_the_process() {
     let home = Home::new();
     let _process = home.serve();
-    let mut old = Peer::raw(&home);
-    assert_eq!(old.receive()["protocol"], 1);
-    old.send(json!({"protocol":2}));
-    let answer = old.receive();
-    assert_eq!(answer["exit"], 5);
+    let talk = open(&mut Peer::new(&home), false, "open-one")["talk"].clone();
+    for protocol in [1, 2] {
+        let mut old = Peer::raw(&home);
+        assert_eq!(old.receive()["protocol"], PROTOCOL);
+        // Send only the hello. The process closes this socket after the refusal.
+        old.send(json!({"protocol":protocol}));
+        let answer = old.receive();
+        assert_eq!(answer["exit"], 5);
+        assert_eq!(
+            answer["text"],
+            "The hall uses a different protocol. Run hall serve --stop. Then run the same command again."
+        );
+    }
+    let mut peer = Peer::new(&home);
+    let open_talks = peer.ok(json!({"op":"watch"}))["text"].clone();
     assert_eq!(
-        answer["text"],
-        "The hall uses a different protocol. Run hall serve --stop. Then run the same command again."
+        open_talks.as_str().map(|text| text.lines().count()),
+        Some(2)
     );
-    Peer::new(&home).ok(json!({"op":"serve"}));
+    let checked = peer.ok(json!({"op":"verify","talk":talk}));
+    assert_eq!(
+        checked["text"],
+        "Checked 1 talks. No damage found. Run hall watch."
+    );
+}
+
+#[test]
+fn a_repeated_open_gives_the_same_talk_with_its_groups() {
+    let home = Home::new();
+    let _process = home.serve();
+    let mut peer = Peer::new(&home);
+    let call = |id: &str, groups: u16| json!({"op":"open","id":id,"format":"decision","question":"Where shall we meet?","seats":6,"width":1,"groups":groups});
+    let first = peer.ok(call("open-one", 2));
+    let line = "The seats are in 2 blind groups. The hall keeps discussions in their groups until the last vote ends.\n\
+                A seat word lets you read that seat's card, with its group's discussion. To stay blind, do not use the seat words yourself.\n";
+    assert_eq!(first["text"].as_str().unwrap().matches(line).count(), 1);
+    // A client that lost the answer sends the same request on another connection.
+    let again = Peer::new(&home).ok(call("open-one", 2));
+    assert!(first == again, "The repeat has another answer.");
+    // Wrong numbers save nothing, and the process is the one that says so.
+    for (n, groups) in (0..).zip([0, 4]) {
+        let mut call = call(&format!("open-wrong-{n}"), groups);
+        call["again"] = json!(true);
+        let answer = peer.call("agent", call);
+        assert_eq!(answer["exit"], 2);
+        assert_eq!(
+            answer["text"],
+            "A talk has 1 to 3 groups, with at least 3 seats in each. Run hall open again with other numbers after --seats and --groups.\n"
+        );
+    }
+    let open_talks = peer.ok(json!({"op":"watch"}))["text"].clone();
+    assert_eq!(
+        open_talks.as_str().map(|text| text.lines().count()),
+        Some(2)
+    );
+}
+
+#[test]
+fn the_process_sets_the_width_of_an_open_that_names_none() {
+    let home = Home::new();
+    let _process = home.serve();
+    let mut peer = Peer::new(&home);
+    for (seats, width, expected) in [
+        (3, None, 5),
+        (50, None, 5),
+        (51, None, 16),
+        (500, None, 16),
+        (3, Some(50), 50),
+        (500, Some(1), 1),
+    ] {
+        let mut call = json!({"op":"open","id":format!("open-{seats}-{expected}"),"format":"decision","question":"Where shall we meet?","seats":seats,"again":true});
+        if let Some(width) = width {
+            call["width"] = json!(width);
+        }
+        let opened = peer.ok(call.clone());
+        let run = peer
+            .ok(json!({"op":"run","talk":opened["data"]["talk"],"lead":opened["data"]["lead"]}));
+        assert_eq!(run["data"], json!({"seats":seats,"width":expected}));
+        // The same request after a lost answer opens no second talk.
+        assert!(opened == peer.ok(call), "The repeat has another answer.");
+    }
+    for width in [0, 51] {
+        let answer = peer.call(
+            "agent",
+            json!({"op":"open","id":format!("wrong-{width}"),"format":"decision","question":"Where shall we meet?","seats":500,"width":width,"again":true}),
+        );
+        assert_eq!(answer["exit"], 2);
+        assert_eq!(
+            answer["text"],
+            "The width is a number from 1 to 50. Run hall open again with such a number after --width.\n"
+        );
+    }
+}
+
+#[test]
+fn the_process_takes_only_the_name_of_a_format() {
+    let home = Home::new();
+    let _process = home.serve();
+    let mut peer = Peer::new(&home);
+    let base =
+        json!({"op":"open","id":"open-one","question":"Where shall we meet?","seats":3,"width":1});
+    let mut call = |format: Option<Value>| {
+        let mut call = base.clone();
+        if let Some(format) = format {
+            call["format"] = format;
+        }
+        let answer = peer.call("agent", call);
+        assert_eq!(answer["exit"], 2, "{answer}");
+        answer["text"].clone()
+    };
+    for name in [
+        "",
+        "Decision",
+        "vote",
+        "decision.toml",
+        "../formats/decision.toml",
+    ] {
+        assert_eq!(
+            call(Some(json!(name))),
+            "Unknown format. Run hall open again with one of these names: decision, review, devil, forecast, cause, debate, retro."
+        );
+    }
+    for wrong in [None, Some(json!({"steps":[]})), Some(Value::Null)] {
+        assert_eq!(call(wrong), "Invalid request line. Run hall watch.");
+    }
+    let nothing = peer.ok(json!({"op":"watch"}));
+    assert!(
+        nothing["text"]
+            .as_str()
+            .is_some_and(|text| text.starts_with("No open talks."))
+    );
 }
 
 #[test]
@@ -245,12 +366,12 @@ fn only_the_right_door_or_the_lead_of_this_talk_can_control_it() {
 #[cfg(debug_assertions)]
 mod waits {
     use super::*;
-    use rustix::process::{Resource, getrlimit, setrlimit};
+    use rustix::process::{Resource, getrlimit, setrlimit, test_kill_process};
     use std::cell::RefCell;
     use std::io::{ErrorKind, Read};
     use std::os::unix::net::UnixDatagram;
     use std::path::PathBuf;
-    use support::Process;
+    use support::{Process, wait_until};
 
     struct Probe {
         sink: UnixDatagram,
@@ -787,7 +908,7 @@ mod waits {
             let path = files.path().join("seat-one.jsonl");
             let mut file = File::create(&path).unwrap_or_else(|error| panic!("{error}"));
             let open = send(
-                json!({"op":"open","id":"desk-open","question":"Which desk should we use?","seats":3,"width":1}),
+                json!({"op":"open","id":"desk-open","format":"decision","question":"Which desk should we use?","seats":3,"width":1}),
             );
             transmit(&mut peer, &mut file, 0, &open);
             let answer = peer.receive();
@@ -1247,7 +1368,7 @@ mod waits {
                 {
                     self.ordered = true;
                     return vec![send(
-                        json!({"op":"order","talk":self.id(),"lead":self.data["lead"],"id":format!("order-{index}"),"text":format!("Review marker {index} again."),"from":"first"}),
+                        json!({"op":"order","talk":self.id(),"lead":self.data["lead"],"id":format!("order-{index}"),"text":format!("Review marker {index} again."),"from":"first_vote"}),
                     )];
                 }
                 let seats = if index.is_multiple_of(3) && !self.ordered && step == 3 {
@@ -1303,7 +1424,7 @@ mod waits {
                 size,
             };
             let open: Vec<_> = (0..size.talks).map(|i| {
-                send(json!({"op":"open","id":format!("open-{i}"),"question":format!("Which deck should team {i} use?"),"options":["Upper deck","Lower deck"],"seats":size.seats,"width":1,"ruling":i % 4 == 0}))
+                send(json!({"op":"open","id":format!("open-{i}"),"format":"decision","question":format!("Which deck should team {i} use?"),"options":["Upper deck","Lower deck"],"seats":size.seats,"width":1,"ruling":i % 4 == 0}))
             }).collect();
             let mut talks: Vec<_> = run
                 .exchange(&open)
@@ -1429,12 +1550,19 @@ mod waits {
                 answer
             }
 
+            /// Stop the process and wait until it is gone. A client can have started it, and until
+            /// its end it holds the lock, so a new process would end at once.
             fn quit(&mut self) {
+                let server = self
+                    .home
+                    .server_pid()
+                    .unwrap_or_else(|| panic!("no process"));
                 let mut peer = Peer::raw(&self.home);
-                assert_eq!(peer.receive()["protocol"], 1);
-                peer.send(json!({"protocol":1,"stop":{"door":"terminal"}}));
+                assert_eq!(peer.receive()["protocol"], PROTOCOL);
+                peer.send(json!({"protocol":PROTOCOL,"stop":{"door":"terminal"}}));
                 assert_eq!(peer.receive()["exit"], 0);
                 assert!(self.process.wait().success());
+                assert!(wait_until(|| test_kill_process(server).is_err()));
             }
 
             fn start(&mut self, hold: &str) -> Probe {
@@ -1502,7 +1630,7 @@ mod waits {
         }
 
         fn opened(id: &str, seats: usize, ruling: bool) -> Value {
-            json!({"op":"open","id":id,"question":format!("Which route should {id} use?"),
+            json!({"op":"open","id":id,"format":"decision","question":format!("Which route should {id} use?"),
                 "options":["North road","South road"],"seats":seats,"width":1,"ruling":ruling})
         }
 
@@ -1986,7 +2114,7 @@ mod waits {
                     (
                         Peer::new(&hall.home),
                         json!({"op":"order","id":format!("race-{round}"),"talk":talk_id(talk),
-                            "text":format!("Check road marker {round} again."),"from":"first","retire":retire}),
+                            "text":format!("Check road marker {round} again."),"from":"first_vote","retire":retire}),
                     )
                 })
                 .collect();
@@ -2126,7 +2254,7 @@ mod waits {
         assert_eq!(order["exit"], 0, "{order}");
         let run = reserved.call("terminal", json!({"op":"run","talk":talk}));
         assert_eq!(run["exit"], 0, "{run}");
-        assert_eq!(run["data"], json!({"seats":3}));
+        assert_eq!(run["data"], json!({"seats":3,"width":1}));
         let stop = reserved.call(
             "terminal",
             json!({"op":"stop","talk":talk,"id":"reserve-stop"}),
@@ -2148,7 +2276,7 @@ mod waits {
         );
 
         let mut stop = Peer::raw(&home);
-        assert_eq!(stop.receive()["protocol"], 1);
+        assert_eq!(stop.receive()["protocol"], PROTOCOL);
         stop.send(json!({"protocol":73,"stop":{"door":"terminal"}}));
         assert_eq!(stop.receive()["exit"], 0);
         assert!(process.wait().success());
@@ -2161,7 +2289,7 @@ mod waits {
         let (probe, _process) = Probe::boot(&home, "before_replay");
         probe.event("before_replay");
         let mut peer = Peer::raw(&home);
-        peer.send(json!({"protocol":1}));
+        peer.send(json!({"protocol":PROTOCOL}));
         peer.send(json!({"door":"agent","call":{"op":"serve"}}));
         peer.0
             .get_mut()
@@ -2173,7 +2301,7 @@ mod waits {
             .get_mut()
             .set_read_timeout(Some(Duration::from_secs(4)))
             .unwrap_or_else(|error| panic!("{error}"));
-        assert_eq!(peer.receive()["protocol"], 1);
+        assert_eq!(peer.receive()["protocol"], PROTOCOL);
         assert_eq!(peer.receive()["exit"], 0);
     }
 
@@ -2221,10 +2349,10 @@ mod waits {
         }
         probe.release(b'c');
         for peer in &mut peers {
-            assert_eq!(peer.receive()["protocol"], 1);
+            assert_eq!(peer.receive()["protocol"], PROTOCOL);
         }
         let last = &mut peers[CLIENTS - 1];
-        last.send(json!({"protocol":1}));
+        last.send(json!({"protocol":PROTOCOL}));
         last.ok(json!({"op":"serve"}));
     }
 
@@ -2265,7 +2393,7 @@ mod waits {
         let home = Home::new();
         let (probe, _process) = Probe::start(&home, "short_wait");
         let mut peer = Peer::new(&home);
-        let data = peer.ok(json!({"op":"open","id":"order-wakes","question":"Which room?","options":["East room","West room"],"seats":8,"width":1}))["data"].clone();
+        let data = peer.ok(json!({"op":"open","id":"order-wakes","format":"decision","question":"Which room?","options":["East room","West room"],"seats":8,"width":1}))["data"].clone();
         let talk = talk_value(&data);
         let a = seat(&data, 0);
         let order = |peer: &mut Peer, id: &str, text: &str, from: Option<&str>| {
@@ -2321,7 +2449,7 @@ mod waits {
         for n in 1..8 {
             vote(&mut peer, n);
         }
-        order(&mut peer, "o3", "Check the cost again.", Some("object"));
+        order(&mut peer, "o3", "Check the cost again.", Some("objections"));
         let due = peer.ok(json!({"op":"due","talk":talk,"json":true}));
         let due_seats = due["data"]["seats"]
             .as_array()
@@ -2520,11 +2648,11 @@ mod waits {
         let mut a = Peer::new(&home);
         let mut b = Peer::new(&home);
         let mut stop = Peer::new(&home);
-        a.send(json!({"door":"agent","call":{"op":"open","id":"open-one","question":"Where shall we meet?","seats":3,"width":1}}));
+        a.send(json!({"door":"agent","call":{"op":"open","id":"open-one","format":"decision","question":"Where shall we meet?","seats":3,"width":1}}));
         probe.event("before_commit");
         probe.event("queued");
 
-        b.send(json!({"door":"agent","call":{"op":"open","id":"open-two","question":"What shall we eat?","seats":3,"width":1}}));
+        b.send(json!({"door":"agent","call":{"op":"open","id":"open-two","format":"decision","question":"What shall we eat?","seats":3,"width":1}}));
         probe.event("queued");
         stop.send(json!({"door":"terminal","call":{"op":"serve_stop"}}));
         probe.event("draining");
@@ -2542,7 +2670,7 @@ mod waits {
         let home = Home::new();
         let (probe, mut process) = Probe::start(&home, "before_commit");
         let mut author = Peer::new(&home);
-        author.send(json!({"door":"agent","call":{"op":"open","id":"open-one","question":"Where shall we meet?","seats":3,"width":1}}));
+        author.send(json!({"door":"agent","call":{"op":"open","id":"open-one","format":"decision","question":"Where shall we meet?","seats":3,"width":1}}));
         probe.event("before_commit");
         probe.release(b'c');
         let data = author.receive()["data"].clone();
@@ -2556,7 +2684,7 @@ mod waits {
         probe.release(b'c');
         assert_eq!(author.receive()["exit"], 0);
         let mut waiting = park(&home, &probe, word);
-        author.send(json!({"door":"agent","call":{"op":"open","id":"open-two","question":"What shall we eat?","seats":3,"width":1}}));
+        author.send(json!({"door":"agent","call":{"op":"open","id":"open-two","format":"decision","question":"What shall we eat?","seats":3,"width":1}}));
         probe.event("before_commit");
         let db = home.path.join("hall.db");
         std::fs::rename(&db, home.path.join("backup")).unwrap_or_else(|error| panic!("{error}"));
@@ -2577,7 +2705,7 @@ fn the_first_line_has_a_deadline() {
     let home = Home::new();
     let _process = home.serve();
     let mut peer = Peer::raw(&home);
-    assert_eq!(peer.receive()["protocol"], 1);
+    assert_eq!(peer.receive()["protocol"], PROTOCOL);
     let mut line = String::new();
     assert_eq!(
         peer.0
@@ -2663,7 +2791,7 @@ fn only_a_terminal_can_stop_a_process_with_a_different_protocol() {
     let mut process = home.serve();
     for (door, exit) in [("agent", 5), ("terminal", 0)] {
         let mut peer = Peer::raw(&home);
-        assert_eq!(peer.receive()["protocol"], 1);
+        assert_eq!(peer.receive()["protocol"], PROTOCOL);
         peer.send(json!({"protocol":73,"stop":{"door":door}}));
         assert_eq!(peer.receive()["exit"], exit);
     }
@@ -2694,7 +2822,7 @@ fn each_of_fifty_seats_can_get_the_end_state_at_once() {
     let _process = home.serve();
     let mut peer = Peer::new(&home);
     let data = peer
-        .ok(json!({"op":"open","id":"large","question":"Which room?","seats":50,"width":1}))["data"]
+        .ok(json!({"op":"open","id":"large","format":"decision","question":"Which room?","seats":50,"width":1}))["data"]
         .clone();
     assert_eq!(
         peer.call(

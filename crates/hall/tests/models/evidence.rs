@@ -9,14 +9,16 @@ use serde_json::Value;
 
 /// The steps of a decision, and whether each one is a vote.
 const STEPS: [(&str, bool); 5] = [
-    ("fact", false),
-    ("option", false),
+    ("facts", false),
+    ("options", false),
     ("first vote", true),
     ("objections", false),
     ("last vote", true),
 ];
 /// This step is open. Each other one is sealed until it closes, and a vote until the result.
 const DISCUSSION: u16 = 4;
+const FIRST_VOTE: u16 = 3;
+const LAST_VOTE: u16 = 5;
 /// Shorter lines can be equal by chance.
 const TELLING: usize = 16;
 
@@ -37,6 +39,17 @@ impl Call {
     fn is_refused(&self) -> bool {
         let error = matches!(self.result, Some((_, _, true)));
         self.denied || (error && self.text().starts_with("Permission to use"))
+    }
+
+    /// Why the hall refused the answer of this call. Claude Code puts the exit code on a line
+    /// before the text of the program.
+    fn refusal(&self) -> Option<&str> {
+        let is_error = matches!(self.result, Some((_, _, true)));
+        if !is_error || !self.command.contains("hall say") || self.is_refused() || self.is_lost() {
+            return None;
+        }
+        let mut lines = self.text().lines().map(str::trim);
+        lines.find(|line| !line.is_empty() && !line.starts_with("Exit code "))
     }
 
     /// The shell found no hall. This says nothing about the permission rule.
@@ -133,6 +146,11 @@ impl Seen {
     pub fn has_lost_hall(&self) -> bool {
         self.calls.iter().any(Call::is_lost)
     }
+
+    /// The first line of the hall for each answer that it refused.
+    pub fn refusals(&self) -> impl Iterator<Item = &str> {
+        self.calls.iter().filter_map(Call::refusal)
+    }
 }
 
 /// A name that the program reported, if it is one plain word.
@@ -160,6 +178,13 @@ pub struct Row {
     /// The seats that a new step or round asks.
     pub asked: Vec<u16>,
     pub body: Option<String>,
+}
+
+/// What a seat did in a vote.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Ballot {
+    Vote,
+    Pass,
 }
 
 /// The saved rows of one talk.
@@ -198,7 +223,7 @@ impl Log {
         Self(rows.collect::<Result<_, _>>().unwrap())
     }
 
-    fn says(&self) -> impl Iterator<Item = &Row> {
+    fn says(&self) -> impl DoubleEndedIterator<Item = &Row> {
         self.0.iter().filter(|row| row.act == "say")
     }
 
@@ -222,6 +247,24 @@ impl Log {
             let (_, step, round) = ask.place;
             format!("{}, round {round}", STEPS[usize::from(step) - 1].0)
         })
+    }
+
+    /// The ballots of this seat in the first and in the last vote. A late one does not count.
+    pub fn ballots(&self, seat: u16) -> [Option<Ballot>; 2] {
+        let of = |step: u16| {
+            let mut own = self.says().filter(|row| row.seat == seat && !row.late);
+            own.rfind(|row| row.place.1 == step)
+                .map(|row| match row.kind.as_str() {
+                    "pass" => Ballot::Pass,
+                    _ => Ballot::Vote,
+                })
+        };
+        [FIRST_VOTE, LAST_VOTE].map(of)
+    }
+
+    /// Whether this seat saved an answer in any step. A pass is an answer.
+    pub fn has_answer(&self, seat: u16) -> bool {
+        self.says().any(|row| row.seat == seat && !row.late)
     }
 
     /// The time from which others can read this entry. Nothing if it stayed sealed.
@@ -281,10 +324,14 @@ impl Log {
         None
     }
 
-    /// Find an entry whose text stands in this output. The output has no reason to show one.
-    pub fn shown_in(&self, text: &str) -> Option<u64> {
+    /// Only the exact result at the end of the output can have texts of the talk.
+    pub fn shown_in(&self, text: &str, result: &str) -> Option<u64> {
+        let progress = text
+            .strip_suffix(result)
+            .filter(|before| before.is_empty() || before.ends_with('\n'))
+            .unwrap_or(text);
         self.says()
-            .find(|row| row.is_in(text, |_| false))
+            .find(|row| row.is_in(progress, |_| false))
             .map(|row| row.n)
     }
 

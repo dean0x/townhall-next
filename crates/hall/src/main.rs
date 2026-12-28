@@ -1,4 +1,4 @@
-//! `hall`: one place where many agents take one decision.
+//! `hall`: one place where many agents answer one question.
 
 mod cli;
 mod client;

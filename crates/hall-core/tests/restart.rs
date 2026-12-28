@@ -4,9 +4,9 @@ mod support;
 
 use std::time::Duration;
 
-use hall_core::engine::{Control, GiveOrder, Input, NoAnswer, Refusal, Reply, Say};
-use hall_core::entry::{Arrival, Door, EntryNo};
-use hall_core::talk::{MAIN, Outcome};
+use hall_core::engine::{Control, GiveOrder, Input, NoAnswer, Refusal, Reply, Say, Stop};
+use hall_core::entry::{Action, Arrival, Door, EntryNo};
+use hall_core::talk::{MAIN, Outcome, Payload};
 use hall_core::text::AnswerInput;
 use hall_core::view::{Data, Receipt, Request, Viewer, render};
 use support::{KEY, Play, replay, rid, seat};
@@ -164,11 +164,11 @@ fn an_early_end_names_the_closed_step_in_the_reopen_command() {
     let before = play.talk.clone();
     let refusal = order(&mut play, "new-order", None);
     assert_eq!(refusal, Refusal::OrderStep.into());
-    assert_eq!(order(&mut play, "new-order", Some("option")), refusal);
+    assert_eq!(order(&mut play, "new-order", Some("options")), refusal);
     assert!(play.talk == before);
-    reopening_line(&play, "fact", refusal);
+    reopening_line(&play, "facts", refusal);
     assert!(matches!(
-        order(&mut play, "new-order", Some("fact")),
+        order(&mut play, "new-order", Some("facts")),
         Reply::Ordered {
             restart: Some(1),
             ..
@@ -176,6 +176,35 @@ fn an_early_end_names_the_closed_step_in_the_reopen_command() {
     ));
     assert!(play.talk.result(MAIN).is_none());
     replay(&play.talk);
+}
+
+#[test]
+fn an_order_takes_the_name_in_the_file_and_the_hall_prints_it_with_a_space() {
+    let mut play = first(3, false);
+    for wrong in ["first vote", "last_vote", "ruling", "elsewhere"] {
+        let reply = order(&mut play, "new-order", Some(wrong));
+        assert_eq!(reply, Refusal::OrderStep.into());
+        let receipt = Request::Receipt(Receipt {
+            reply,
+            word: None,
+            submitted_pass: false,
+        });
+        let output = render(&play.talk, MAIN, Viewer::Person, receipt).unwrap();
+        assert_eq!(output.exit, 3);
+        assert_eq!(
+            output.text,
+            "Not saved. That step can not start again. --from takes one of these names, if the step has started: facts, options, first_vote, objections, last_vote.\nRun hall due t9m1.\n"
+        );
+    }
+    let reply = order(&mut play, "new-order", Some("first_vote"));
+    let receipt = Request::Receipt(Receipt {
+        reply,
+        word: None,
+        submitted_pass: false,
+    });
+    let output = render(&play.talk, MAIN, Viewer::Person, receipt).unwrap();
+    let line = "Step first vote starts again. Votes that no longer count: 0.\n";
+    assert!(output.text.contains(line), "{}", output.text);
 }
 
 #[test]
@@ -193,14 +222,14 @@ fn the_same_order_text_reopens_an_empty_vote_but_not_a_live_vote() {
     };
     let live = play.talk.clone();
     assert_eq!(
-        order(&mut play, "order-two", Some("fact")),
+        order(&mut play, "order-two", Some("facts")),
         Reply::InForce { entry, order: 1 }
     );
     assert!(play.talk == live);
     play.pass_due();
     assert_eq!(outcome(&play), Some(Outcome::TooFew));
     let ended = play.talk.clone();
-    assert_eq!(order(&mut play, "order-one", Some("fact")), original);
+    assert_eq!(order(&mut play, "order-one", Some("facts")), original);
     assert!(play.talk == ended);
     let reopened = order(&mut play, "order-two", None);
     assert!(matches!(
@@ -233,7 +262,7 @@ fn an_absent_ruling_reopens_the_last_vote_not_the_ruling() {
     let refusal = order(&mut play, "new-order", Some("ruling"));
     assert_eq!(refusal, Refusal::OrderStep.into());
     assert!(play.talk == before);
-    reopening_line(&play, "last", refusal);
+    reopening_line(&play, "last_vote", refusal);
     assert!(matches!(
         order(&mut play, "new-order", None),
         Reply::Ordered {
@@ -384,7 +413,7 @@ fn a_repeat_of_a_text_removed_by_an_order_says_that_it_does_not_count() {
     let live = receipt(&play, 1, play.clone().say(&code, FACT));
     assert_eq!(live.text, format!("Saved as {id}.\nStop here.\n"));
     assert!(matches!(
-        play.order(Some("fact")),
+        play.order(Some("facts")),
         Reply::Ordered {
             restart: Some(1),
             ..
@@ -501,7 +530,7 @@ fn an_order_from_first_during_last_voids_ballots_from_both_votes() {
     play.cast(1, SOUTH);
     play.cast(2, SOUTH);
     assert!(matches!(
-        play.order(Some("first")),
+        play.order(Some("first_vote")),
         Reply::Ordered {
             restart: Some(3),
             voided: 5,
@@ -581,7 +610,7 @@ fn a_closed_step_names_each_seat_that_gave_no_answer() {
     }
     assert_eq!(outcome(&play), Some(Outcome::Answered));
     shows(&play, &[vote, object]);
-    let result = render(&play.talk, MAIN, Viewer::Person, Request::Result(())).unwrap();
+    let result = render(&play.talk, MAIN, Viewer::Person, Request::ResultDetails(())).unwrap();
     assert!(result.text.contains("\nNo answer in step 3 (first vote): s3.\nNo answer in step 4 (objections, round 1 of 2): s2, s3.\nOpen objections: "));
     replay(&play.talk);
 }
@@ -593,7 +622,7 @@ fn a_restart_drops_only_the_lines_of_the_steps_that_start_again() {
     play.cast(2, "fact\nThe road is dry.");
     let code = play.code(3);
     play.send_at(Input::Limit(MAIN), 900);
-    let fact = no_answer(0, 1, 1, "fact", &[3]);
+    let fact = no_answer(0, 1, 1, "facts", &[3]);
     shows(&play, std::slice::from_ref(&fact));
     // A late text does not count, so the step still closed without this seat.
     let late = play.say(&code, "fact\nThe gate is shut.");
@@ -604,10 +633,97 @@ fn a_restart_drops_only_the_lines_of_the_steps_that_start_again() {
     play.send_at(Input::Limit(MAIN), 600);
     let vote = no_answer(0, 3, 1, "first vote", &[3]);
     shows(&play, &[fact.clone(), vote]);
-    assert_eq!(order(&mut play, "again", Some("first")).exit(), 0);
+    assert_eq!(order(&mut play, "again", Some("first_vote")).exit(), 0);
     shows(&play, std::slice::from_ref(&fact));
     votes(&mut play, 2, NORTH);
     play.send_at(Input::Limit(MAIN), 600);
     shows(&play, &[fact, no_answer(1, 3, 1, "first vote", &[3])]);
     replay(&play.talk);
+}
+
+/// Compare each round of the rows with the state, before and after a replay.
+fn check_rounds(play: &Play) {
+    let saved = replay(&play.talk);
+    for talk in [&play.talk, &saved] {
+        let mut closed = 0;
+        for start in talk.entries() {
+            if !matches!(start.row.data.value, Payload::Start(_)) {
+                continue;
+            }
+            let place = start.row.place;
+            let row = talk
+                .entries()
+                .find(|row| row.row.place == place && matches!(row.row.action, Action::Close));
+            let expected = row.map(|row| match &row.row.data.value {
+                Payload::Close(close) => close,
+                _ => panic!("No close in {}", row.n),
+            });
+            assert!(
+                talk.close_for(place) == expected,
+                "The close of {} differs",
+                start.n
+            );
+            closed += usize::from(expected.is_some());
+        }
+        let rows = talk
+            .entries()
+            .filter(|row| matches!(row.row.action, Action::Close));
+        assert_eq!(closed, rows.count());
+        let due = talk.due(MAIN).unwrap();
+        for n in 1..=4 {
+            let is_due = (n <= 3).then(|| due.seats.contains(&seat(n)));
+            assert_eq!(
+                talk.is_due(MAIN, seat(n)),
+                Some(is_due == Some(true)),
+                "s{n}"
+            );
+        }
+    }
+}
+
+#[test]
+fn each_round_keeps_its_close_and_its_texts_after_a_restart() {
+    let mut play = Play::open(3, true, 1);
+    check_rounds(&play);
+    let old = play.cast(1, FACT);
+    let open = render(&play.talk, MAIN, Viewer::Person, Request::Why(None)).unwrap();
+    assert!(!open.text.contains("The map shows a bridge."));
+    play.pass_due();
+    assert!(matches!(
+        order(&mut play, "again", Some("facts")),
+        Reply::Ordered { .. }
+    ));
+    let new = play.cast(1, "fact\nThe guide shows a gate.");
+    check_rounds(&play);
+
+    // The first round of facts is closed, and the second one is not.
+    let hidden = render(&play.talk, MAIN, Viewer::Person, Request::Why(None)).unwrap();
+    assert!(
+        hidden
+            .text
+            .contains(&format!("{old} fact (does not count)"))
+    );
+    assert!(hidden.text.contains("The map shows a bridge."));
+    assert!(!hidden.text.contains(&new.to_string()));
+
+    while play.talk.result(MAIN).is_none() {
+        let is_vote = matches!(step(&play).0, 3 | 5);
+        for n in play.talk.due(MAIN).unwrap().seats {
+            play.cast(n.get(), if is_vote { NORTH } else { "pass" });
+            check_rounds(&play);
+        }
+    }
+    let mut stopped = Play::open(3, false, 1);
+    stopped.cast(1, FACT);
+    let stop = Stop {
+        id: rid("stop"),
+        track: MAIN,
+        actor: Control::Terminal,
+        reason: None,
+    };
+    assert!(matches!(stopped.send(Input::Stop(stop)), Reply::Saved(_)));
+    check_rounds(&stopped);
+    let shown = render(&play.talk, MAIN, Viewer::Person, Request::Why(None)).unwrap();
+    assert!(shown.text.contains("The map shows a bridge."));
+    assert!(shown.text.contains("The guide shows a gate."));
 }

@@ -3,28 +3,31 @@
 These numbers are a report, not a promise. The tests do not fail because of a slow time. They fail if an act is lost, doubled or refused.
 
 ## Load on one computer
-- Date: 2026-12-25
+- Date: 2026-12-28
 - Computer: Apple M1 Max, 10 cores, 64 GB, macOS 27.2.1
 - Build: release, Rust version of `rust-toolchain.toml`
-- Other programs used the computer at the same time.
+- Other programs used the computer at the same time. 100% CPU is one of 10 cores.
 - All texts are invented.
 
 Each time starts at one common signal and ends at the complete answer. A saved act is on the disk before its answer.
 
 | Measurement | Run 1 | Run 2 | Run 3 | Goal |
 |---|---|---|---|---|
-| 1,000 open connections write one act each: answers below 100 ms | 433 | 1,000 | 1,000 | 990 |
-| The same: middle, 99 of 100, slowest | 101, 105, 105 ms | 68, 72, 72 ms | 65, 68, 68 ms | |
-| 1,000 cards with `next`: slowest | 11 ms | 13 ms | 11 ms | |
-| 1,000 writes and 1,000 cards together: slowest write | 105 ms | 95 ms | 75 ms | |
-| 1,000 `hall say` programs: last exit after the signal | 0.67 s | 0.91 s | 0.53 s | 10 s |
-| 1,000 waits, 50 writers close the step: slowest write | 26 ms | 18 ms | 24 ms | 100 ms |
-| The same: last card after the last write | 61 ms | 63 ms | 63 ms | 1 s |
-| 25 talks with 1,000 waits stop together: last wait answer | 64 ms | 55 ms | 54 ms | 1 s |
-| The same: slowest write in another talk | 48 ms | 40 ms | 41 ms | 100 ms |
-| Engine alone, 50 seats: average for one act | 0.008 ms | 0.007 ms | 0.007 ms | 0.05 ms |
+| CPU of other programs during the run: average, highest | 178%, 308% | 169%, 325% | 226%, 461% | average below 300% |
+| 1,000 open connections write one act each: answers below 100 ms | 1,000 | 1,000 | 1,000 | 990 |
+| The same: middle, 99 of 100, slowest | 64, 67, 67 ms | 60, 63, 63 ms | 88, 91, 91 ms | |
+| 1,000 cards with `next`: slowest | 15 ms | 14 ms | 13 ms | |
+| 1,000 writes and 1,000 cards together: slowest write | 81 ms | 91 ms | 77 ms | |
+| 1,000 `hall say` programs: last exit after the signal | 0.23 s | 0.20 s | 0.21 s | 10 s |
+| 1,000 waits, 50 writers close the step: slowest write | 32 ms | 31 ms | 20 ms | 100 ms |
+| The same: last card after the last write | 56 ms | 61 ms | 62 ms | 1 s |
+| 25 talks with 1,000 waits stop together: last wait answer | 66 ms | 54 ms | 52 ms | 1 s |
+| The same: slowest write in another talk | 57 ms | 40 ms | 39 ms | 100 ms |
+| Engine alone, 50 seats: average for one act | 0.008 ms | 0.008 ms | 0.008 ms | 0.05 ms |
 
-Run 1 missed the first goal. The cause is not proved: the computer was busy in all three runs. The code before the last corrections ran in turns with runs 2 and 3, and it also met the goal.
+All three runs met each goal, and no act was lost, doubled or refused. The row with writes and cards together has no goal.
+
+In an earlier try on the same day, one of the 1,000 `hall say` programs ended with an error, and the other programs used 302% CPU on average. Probably the queue of the process had no place for it: a Mac keeps 128 clients there. A client now tries again for up to 2 seconds. The three runs above have this change.
 
 In the test with the programs, all 1,000 are started before the signal. The signal gives each one its text.
 
@@ -34,8 +37,42 @@ Run it again:
 cargo test --release --locked -p hall --test load one_thousand_clients_report_load_times -- --ignored --exact --nocapture
 ```
 
+## One talk with 500 seats
+On the same computer and day, with the release build. A small program stands in for each agent. It works 0.2 seconds and writes as many texts as the step permits.
+
+| Measurement | Run 1 | Run 2 | Run 3 | Goal |
+|---|---|---|---|---|
+| CPU of other programs during the run: average, highest | 288%, 579% | 158%, 339% | 196%, 356% | average below 300% |
+| Engine alone, decision: average for one act | 0.13 ms | 0.12 ms | 0.12 ms | 0.5 ms |
+| The same: slowest act | 60 ms | 59 ms | 57 ms | 250 ms |
+| Engine alone, forecast: average for one act | 0.12 ms | 0.12 ms | 0.12 ms | 0.5 ms |
+| The same: slowest act | 59 ms | 60 ms | 61 ms | 250 ms |
+| Slowest print of a card of the last vote: decision | 0.30 ms | 0.33 ms | 0.33 ms | 20 ms |
+| The same: forecast | 0.31 ms | 0.33 ms | 0.34 ms | 20 ms |
+| 500 connections write into one talk: slowest write | 54 ms | 59 ms | 74 ms | 250 ms |
+| The same: slowest write in another talk | 49 ms | 51 ms | 63 ms | 300 ms |
+| All 500 write the same fact: last card after the last write | 68 ms | 66 ms | 66 ms | 1 s |
+| `hall run`, whole decision, width 50 | 10.5 s | 10.3 s | 10.6 s | **9.9 s, missed** |
+| The same: time that the hall adds to each round | 118 ms | 113 ms | 121 ms | **100 ms, missed** |
+| The same: time that the hall adds to each start | 2.6 ms | 2.4 ms | 2.6 ms | 100 ms |
+| `hall run`, whole decision, width 16 | 26.6 s | 26.3 s | 26.1 s | 29.7 s |
+| The same: time that the hall adds to each round | 69 ms | 66 ms | 63 ms | 100 ms |
+| Memory of the process and the runner together | 40 MB | 41 MB | 41 MB | 500 MB |
+| Most open files of the runner | 359 | 360 | 359 | 400 |
+| Check of the saved talk with `hall verify` | 53 ms | 41 ms | 46 ms | 2 s |
+
+Each decision had 1,521 or 1,522 starts and came to its answer. In a fourth talk of each run, the runner was killed one time and the process two times. No act was lost, doubled or refused.
+
+**The missed goals:** at width 50 a decision takes 0.4 to 0.7 seconds more than the goal, and each round 13 to 21 ms more. The runner sends its calls in groups, but only one group at a time, and each group waits for the disk. In a run of 10.0 s with time stamps, the answers took 3.2 s, the cards 2.6 s and the count of the starts 1.1 s. One flush of the disk takes about 4.5 ms on this computer, and a group often needs two. The time of a run at width 50 forecasts the time at width 16 with a difference of 15% to 18%. The goal is 20%.
+
+Run it again:
+
+```
+cargo test --release --locked -p hall --test load five_hundred_seats_ -- --ignored --nocapture --test-threads=1
+```
+
 ## Kills and repeats
-On the same computer and date, with the debug build:
+On the same computer on 2026-12-25, with the debug build:
 
 - 100 kills of the process under load: 3,290 saved acts, none lost and none doubled. 50 kills came after the commit and before the answer.
 - 50 rounds with 200 ballots and four orders at the same time: 1,483 ballots saved, 8,517 refused. No old ballot counted.

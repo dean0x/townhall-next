@@ -1,7 +1,47 @@
 //! Text of others can not hide a sign or act on the terminal.
 #![allow(clippy::unwrap_used)]
 
-use hall_core::text::escape;
+use std::collections::BTreeMap;
+
+use hall_core::entry::{Author, EntryNo, SeatId};
+use hall_core::text::{OptionId, escape, print_brief};
+
+#[test]
+fn options_after_z_have_two_letters_and_keep_their_order() {
+    for (index, letters) in [
+        (0, "A"),
+        (25, "Z"),
+        (26, "AA"),
+        (39, "AN"),
+        (51, "AZ"),
+        (52, "BA"),
+        (701, "ZZ"),
+    ] {
+        let id = OptionId::new(index).unwrap();
+        assert_eq!(id.to_string(), letters);
+        assert_eq!(OptionId::parse(letters), Some(id));
+    }
+    assert_eq!(OptionId::new(702), None);
+    let all: Vec<_> = (0..702)
+        .map(|index| OptionId::new(index).unwrap())
+        .collect();
+    assert!(all.is_sorted_by(|a, b| a < b));
+}
+
+#[test]
+fn forty_options_never_use_the_template_word() {
+    assert!((0..40).all(|index| OptionId::new(index).unwrap().to_string() != "ID"));
+}
+
+#[test]
+fn an_option_is_only_one_or_two_capital_letters() {
+    for wrong in ["", "a", "1", "É", "Aa", "aA", "A1", " A", "A ", "AAA"] {
+        assert_eq!(OptionId::parse(wrong), None, "{wrong:?}");
+    }
+    let saved = toml::from_str::<BTreeMap<OptionId, i16>>("AA = 3\nZ = 2\nA = 1").unwrap();
+    assert!(saved.into_values().eq([1, 2, 3]));
+    assert!(toml::from_str::<BTreeMap<OptionId, i16>>("Aa = 1").is_err());
+}
 
 #[test]
 fn control_signs_and_line_breaks_show_as_codes() {
@@ -52,5 +92,58 @@ fn joiners_and_variation_selectors_need_visible_context() {
         ("1\u{fe0e}\u{fe0f}", "1\u{fe0e}\\u{fe0f}"),
     ] {
         assert_eq!(escape(text), wanted);
+    }
+}
+
+/// The text after the mark of a short view.
+fn brief(text: &str) -> String {
+    let seat = Author::Seat(SeatId::new(2).unwrap());
+    let line = print_brief(EntryNo::new(19).unwrap(), seat, text);
+    line.strip_prefix("e19 s2 | ").unwrap().to_owned()
+}
+
+#[test]
+fn a_short_text_is_one_line_of_at_most_a_hundred_signs() {
+    let full = "a".repeat(100);
+    for (text, shown) in [
+        ("One line.".into(), "One line.".into()),
+        ("One line.\nMore.".into(), "One line. [...]".into()),
+        ("One line.\n \n".into(), "One line.".into()),
+        ("\n  \nOne line.".into(), "One line.".into()),
+        (full.clone(), full.clone()),
+        (format!("{full}b"), format!("{full} [...]")),
+        // The size counts signs, not bytes.
+        ("é".repeat(100), "é".repeat(100)),
+        ("é".repeat(101), format!("{} [...]", "é".repeat(100))),
+        ("a\u{1b}[2Jb\r".into(), "a\\u{1b}[2Jb\\u{d}".into()),
+    ] {
+        assert_eq!(brief(&text), shown);
+    }
+}
+
+#[test]
+fn a_cut_splits_no_code_and_no_joined_sign() {
+    let start = |n| "a".repeat(n);
+    // The code has eight signs. It stands complete, or not at all.
+    let hidden = |n| brief(&format!("{}\u{202e}b", start(n)));
+    assert_eq!(hidden(91), format!("{}\\u{{202e}}b", start(91)));
+    assert_eq!(hidden(92), format!("{}\\u{{202e}} [...]", start(92)));
+    for n in 93..=99 {
+        assert_eq!(hidden(n), format!("{} [...]", start(n)));
+    }
+    // A joiner needs both of its signs, so none is left alone at the end.
+    for joined in ["👩🏽\u{200d}🚀", "1\u{fe0e}", "e\u{301}", "ب\u{200c}ت"] {
+        let size = joined.chars().count();
+        assert_eq!(
+            brief(&(start(100 - size) + joined)),
+            start(100 - size) + joined
+        );
+        for n in 101 - size..100 {
+            assert_eq!(
+                brief(&(start(n) + joined)),
+                format!("{} [...]", start(n)),
+                "{joined} after {n}"
+            );
+        }
     }
 }

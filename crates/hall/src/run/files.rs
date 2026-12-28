@@ -64,16 +64,33 @@ impl Count {
         })
     }
 
-    /// Save one more start. Return the new number, or nothing at the cap.
-    pub fn add(&mut self, cap: u64) -> Result<Option<u64>, Error> {
+    /// Save the starts of a group with one flush, but none above the cap. Return how many of them
+    /// are saved, and the new number.
+    pub fn add(&mut self, wanted: usize, cap: u64) -> Result<(usize, u64), Error> {
         self.hold()?;
         let result = self.read().and_then(|used| {
-            if used >= cap {
-                return Ok(None);
+            let left = usize::try_from(cap.saturating_sub(used)).unwrap_or(usize::MAX);
+            let saved = wanted.min(left);
+            if saved > 0 {
+                self.file
+                    .write_all(&vec![b'.'; saved])
+                    .and_then(|()| self.file.sync_all())
+                    .map_err(io(&self.path))?;
             }
-            self.file.write_all(b".").map_err(io(&self.path))?;
-            self.file.sync_all().map_err(io(&self.path))?;
-            Ok(Some(used + 1))
+            Ok((saved, used + saved as u64))
+        });
+        self.file.unlock().map_err(io(&self.path))?;
+        result
+    }
+
+    /// Take back saved starts that did not happen and can not happen any more.
+    pub fn take_back(&mut self, starts: usize) -> Result<(), Error> {
+        self.hold()?;
+        let result = self.read().and_then(|used| {
+            self.file
+                .set_len(used.saturating_sub(starts as u64))
+                .and_then(|()| self.file.sync_all())
+                .map_err(io(&self.path))
         });
         self.file.unlock().map_err(io(&self.path))?;
         result
