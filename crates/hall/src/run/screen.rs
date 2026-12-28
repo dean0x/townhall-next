@@ -246,38 +246,11 @@ impl Runner<'_> {
     }
 
     fn person_ruling(&self) -> Response {
-        #[derive(Deserialize)]
-        struct ResultEnd {
-            ready: bool,
-            outcome: Option<Outcome>,
-            next: String,
-        }
-        let call = Command::Result {
-            talk: self.talk.clone(),
-            json: true,
-            details: false,
-            same: Vec::new(),
-            person: false,
-        };
-        let reply = client::call_open(
-            self.home,
-            Request {
-                door: Source::Relay,
-                call,
-            },
-        );
-        let decision = (reply.exit == 0)
-            .then(|| parse::<ResultEnd>(reply).ok())
-            .flatten()
-            .filter(|end| end.ready && end.outcome.is_none());
-        let next = decision.map_or_else(
-            || format!("hall result {}", self.talk),
-            |end| escape(&end.next),
-        );
         Response::text(
             0,
             format!(
-                "\nThe agents are done. You decide. Run {next}.\nDetails: hall result {} --details\n",
+                "\nThe agents are done, and the question waits for your decision.\n\
+                 To decide, run: hall result {}. Its last lines name the command for your decision.\n",
                 self.talk
             ),
         )

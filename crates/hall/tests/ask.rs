@@ -449,7 +449,7 @@ fn ask_finishes_the_votes_and_leaves_the_decision_to_the_person() {
     assert_eq!(exit, 0, "{shown}");
     assert!(shown.starts_with("5 Claude agents go on with this question. They started 0 times, at most 60. Ctrl-C stops them.\n"), "{shown}");
     assert!(
-        shown.contains(&format!("You decide. Run hall rule {id}-o")),
+        shown.contains(&format!("\nThe agents are done, and the question waits for your decision.\nTo decide, run: hall result {id}. Its last lines name the command for your decision.\nThe agents started ")),
         "{shown}"
     );
     assert!(
