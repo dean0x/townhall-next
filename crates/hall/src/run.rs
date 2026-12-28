@@ -370,6 +370,8 @@ struct Runner<'a> {
     width: usize,
     retries: u16,
     stop: Arc<AtomicBool>,
+    /// The stop event has been read from the queue.
+    saw_stop: bool,
     /// The number of test agents that a stop ended.
     ended: usize,
     send: Sender<Event>,
@@ -561,6 +563,7 @@ fn prepare<'a>(
         width: options.width.unwrap_or(width).into(),
         retries: options.retries,
         stop: Arc::default(),
+        saw_stop: false,
         ended: 0,
         send,
         receive,
@@ -873,6 +876,7 @@ impl Runner<'_> {
                 waits = true;
                 continue;
             };
+            self.go_on()?;
             let reply = self.reach(|| Command::Silent {
                 talk: self.talk.clone(),
                 seat: name,
@@ -1229,17 +1233,23 @@ If too few other seats answered, hall silent ends the talk."
     }
 
     fn wait(&mut self) -> Step<()> {
-        let mut event = match self.receive.recv_timeout(ROUND) {
+        let event = match self.receive.recv_timeout(ROUND) {
             Ok(event) => event,
             Err(RecvTimeoutError::Timeout) => return Ok(()),
             Err(RecvTimeoutError::Disconnected) => {
                 return Err(Response::text(1, "The runner lost its agents."));
             }
         };
+        self.save_ended(event)?;
+        self.go_on()
+    }
+
+    fn save_ended(&mut self, mut event: Event) -> Step<()> {
         let mut group = Vec::new();
         // Each seat has at most one event, and there is one for a stop.
         for _ in 0..=self.seats.len() {
             let Event::Ended(i, report) = event else {
+                self.saw_stop = true;
                 self.stop.store(true, Ordering::Relaxed);
                 break;
             };
@@ -1250,8 +1260,7 @@ If too few other seats answered, hall silent ends the talk."
             event = next;
         }
         // The answers that came before a stop still go out.
-        self.say(group)?;
-        self.go_on()
+        self.say(group)
     }
 
     /// Take the end of an agent. Return its answer, if it goes to the hall.
@@ -1493,6 +1502,13 @@ If too few other seats answered, hall silent ends the talk."
 
     /// End all agents of this runner and wait until they are gone. Return their number.
     fn end_agents(&mut self) -> usize {
+        if self.is_stopped()
+            && !self.saw_stop
+            && let Ok(event) = self.receive.try_recv()
+        {
+            // The stop is already in the queue. Do not wait for reports that came after it.
+            drop(self.save_ended(event));
+        }
         let mut running = 0;
         for seat in &self.seats {
             if let Some(agent) = &seat.running {
