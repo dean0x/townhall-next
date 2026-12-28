@@ -7,8 +7,8 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use answers::{Words, answer, read};
-use hall_core::engine::{Control, Input, Planned, Refusal, Reply, Rule, Silent, Stop};
-use hall_core::entry::{Draft, EntryNo, SeatId};
+use hall_core::engine::{Control, GiveOrder, Input, Planned, Refusal, Reply, Rule, Silent, Stop};
+use hall_core::entry::{Door, Draft, EntryNo, SeatId};
 use hall_core::format::{Format, StepKind};
 use hall_core::talk::{MAIN, Outcome, Talk};
 use hall_core::text::{AnswerError, Fault, Join, OptionId};
@@ -1190,6 +1190,188 @@ fn a_late_text_of_a_discussion_stays_in_its_group() {
             let why = render(&play.talk, MAIN, viewer, Request::Why(None)).unwrap();
             assert!(why.text.contains("Quartz1End") && why.text.contains("Quartz2End"));
         }
+    }
+}
+
+fn late_collect_codes(play: &mut Play) -> (String, String) {
+    play.cast(2, "fact\nThe map shows a gate.");
+    play.cast(4, "fact\nThe river is low.");
+    play.cast(1, "pass");
+    let fact = play.code(1);
+    play.pass_due();
+    play.cast(2, "option\nGo north.");
+    play.cast(4, "option\nGo south.");
+    play.cast(1, "pass");
+    let option = play.code(1);
+    play.pass_due();
+    (fact, option)
+}
+
+fn score_due(play: &mut Play) {
+    for n in due(play) {
+        play.cast(n, "score A=8 B=2\nNorth is level.");
+    }
+}
+
+#[test]
+fn late_collect_texts_after_a_discussion_stay_in_their_group() {
+    let mut play = open_groups("decision", 6, 2);
+    let (fact, option) = late_collect_codes(&mut play);
+    score_due(&mut play);
+    assert_eq!(play.talk.current(MAIN).unwrap().0.step, 4);
+    play.cast(1, "objection --to A\nThe gate may be shut.");
+    let mut late = Vec::new();
+    for (code, kind, mark, at) in [
+        (fact, "fact", "Amber crossing", 71),
+        (option, "option", "Indigo detour", 83),
+    ] {
+        play.wall = at;
+        let Reply::Late(id) = play.say(&code, &format!("{kind}\n{mark}")) else {
+            panic!("Expected a late {kind}");
+        };
+        late.push((id, mark, at));
+    }
+
+    let check = |talk: &Talk, released| {
+        for (viewer, who) in [
+            (Viewer::Seat(seat(3)), "Own group"),
+            (Viewer::Seat(seat(2)), "Other group"),
+            (Viewer::Person, "Person"),
+            (Viewer::Lead, "Lead"),
+        ] {
+            let visible = released || viewer == Viewer::Seat(seat(3));
+            let why = render(talk, MAIN, viewer, Request::Why(None)).unwrap().text;
+            for &(id, mark, at) in &late {
+                assert_eq!(why.contains(mark), visible, "{who}: {mark}");
+                let why_one = render(talk, MAIN, viewer, Request::Why(Some(id)))
+                    .unwrap()
+                    .text;
+                assert_eq!(why_one.contains(mark), visible, "{who}: {mark}");
+                if released {
+                    assert!(why_one.contains(&format!("saved at Unix time {at}")));
+                }
+                let out = render(
+                    talk,
+                    MAIN,
+                    viewer,
+                    Request::ReadEntry(ReadEntry { id, word: WORD }),
+                )
+                .unwrap();
+                let can_read = visible && matches!(viewer, Viewer::Seat(_));
+                assert_eq!(out.text.contains(mark), can_read, "{who}: {mark}");
+                assert_eq!(out.page.is_some(), can_read, "{who}: {mark}");
+            }
+            // The objection is the third hidden text for viewers outside the group.
+            let count = "3 texts of the discussion are hidden until the last vote ends.";
+            assert_eq!(why.contains(count), !visible, "{who}");
+            assert_eq!(
+                why.contains("hidden until the last vote ends"),
+                !visible,
+                "{who}"
+            );
+            for (kind, text) in each_view(talk, viewer, &[]) {
+                if matches!(
+                    kind,
+                    ViewKind::CliCard
+                        | ViewKind::RelayCard
+                        | ViewKind::ReadPage
+                        | ViewKind::Due
+                        | ViewKind::DueJson
+                        | ViewKind::Watch
+                ) {
+                    for &(id, mark, _) in &late {
+                        assert!(!text.contains(mark), "{who} {kind:?}: {mark}");
+                        assert!(!holds(&text, &id.to_string()), "{who} {kind:?}: {id}");
+                    }
+                }
+            }
+        }
+    };
+    check(&replay(&play.talk), false);
+    for _ in 0..2 {
+        if play.talk.current(MAIN).unwrap().0.step == 4 {
+            play.pass_due();
+        }
+    }
+    score_due(&mut play);
+    check(&replay(&play.talk), true);
+}
+
+#[test]
+fn other_late_collect_texts_keep_their_public_history() {
+    for groups in [1, 2] {
+        let mut play = open_groups("decision", 6, groups);
+        let (fact, _) = late_collect_codes(&mut play);
+        if groups == 1 {
+            score_due(&mut play);
+        }
+        let Reply::Late(id) = play.say(&fact, "fact\nThe path crosses a bridge.") else {
+            panic!("Expected a late fact");
+        };
+        if groups == 2 {
+            score_due(&mut play);
+        }
+        let talk = replay(&play.talk);
+        let why = render(&talk, MAIN, Viewer::Person, Request::Why(Some(id))).unwrap();
+        assert!(why.text.contains("The path crosses a bridge."));
+        assert!(!why.text.contains("saved at Unix time"));
+    }
+}
+
+#[test]
+fn a_saved_page_does_not_let_another_group_name_a_late_fact() {
+    let mut play = open_groups("decision", 6, 2);
+    let (fact, _) = late_collect_codes(&mut play);
+    score_due(&mut play);
+    let Reply::Late(id) = play.say(&fact, "fact\nA second map shows the gate.") else {
+        panic!("Expected a late fact");
+    };
+    play.pass_due();
+    assert_eq!(play.talk.current(MAIN).unwrap().0.step, 5);
+    // A page saved by an older writer can have an entry that this seat can no longer read.
+    play.show(2, vec![id]);
+    play.show(3, vec![id]);
+    play.talk = replay(&play.talk);
+    let ballot = format!("score A=8 B=2 --because {id}\nThe gate is on the map.");
+    assert_eq!(
+        play.say(&play.code(2), &ballot),
+        Reply::Refused(Refusal::Answer(Fault::Because.into()))
+    );
+    assert!(matches!(play.say(&play.code(3), &ballot), Reply::Saved(_)));
+}
+
+#[test]
+fn a_fact_in_a_lead_order_goes_to_all_groups_at_once() {
+    let mut play = open_groups("decision", 6, 2);
+    late_collect_codes(&mut play);
+    score_due(&mut play);
+    let body = "The lead saw a bridge this morning.";
+    let reply = play.send(Input::Order(GiveOrder {
+        id: rid("lead-fact"),
+        track: MAIN,
+        actor: Control::Lead(Door::Relay),
+        text: body,
+        from: None,
+        retire: None,
+    }));
+    assert_eq!(reply.exit(), 0);
+    assert!(!play.talk.ballots_released(MAIN));
+    for n in [1, 2] {
+        let viewer = Viewer::Seat(seat(n));
+        let why = render(&play.talk, MAIN, viewer, Request::Why(None)).unwrap();
+        assert!(why.text.contains(body));
+        let card = Request::RelayCard(SeatCard {
+            seat: seat(n),
+            key: &KEY,
+            wait: false,
+            elapsed: Duration::ZERO,
+        });
+        assert!(
+            render(&play.talk, MAIN, viewer, card)
+                .unwrap()
+                .text
+                .contains(body)
+        );
     }
 }
 

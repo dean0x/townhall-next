@@ -293,13 +293,14 @@ mod seal {
     use crate::text::{self, OptionId};
     use std::collections::BTreeMap;
 
-    /// The texts of a discussion that `visible` keeps from this viewer.
+    /// The texts that the discussion keeps from this viewer.
     pub(super) fn hidden_texts(talk: &Talk, track: TrackId, viewer: Viewer) -> usize {
         let is_hidden = |entry: &&Saved| {
             let place = entry.row.place;
             matches!(entry.row.data.value, Payload::Say(Act::Text { .. }))
                 && place.track == track
-                && step(talk, place.step).is_some_and(|def| def.kind == StepKind::Discuss)
+                && (step(talk, place.step).is_some_and(|def| def.kind == StepKind::Discuss)
+                    || talk.late_collect_group(entry).is_some())
                 && visible(talk, track, viewer, entry).is_none()
         };
         talk.entries().filter(is_hidden).count()
@@ -332,6 +333,8 @@ mod seal {
                 // A pass in a vote stays sealed too.
                 if def.kind == StepKind::Vote || act.is_ballot() {
                     released() || (own(key.seat) && talk.run(track) == Some(place.run))
+                } else if talk.late_collect_group(entry).is_some() {
+                    is_member || released()
                 } else if def.kind == StepKind::Discuss && !is_member && !released() {
                     // A late text and a pass stay in the group too.
                     false
@@ -374,6 +377,9 @@ mod seal {
                     .filter_map(|(&option, score)| (score == best).then_some(option))
                     .collect(),
             )
+        }
+        pub(super) fn late_collect_time(self, talk: &Talk) -> Option<i64> {
+            talk.late_collect_group(self.0).map(|_| self.0.row.at)
         }
         pub(super) fn printed(self) -> Option<String> {
             Some(text::print(
@@ -619,6 +625,9 @@ impl<'a> View<'a> {
             " (does not count)"
         };
         let mut text = format!("{id} {}{state}", crate::text::escape(entry.kind()));
+        if let Some(at) = entry.late_collect_time(self.talk) {
+            write!(text, " [saved at Unix time {at}]")?;
+        }
         if let Some(line) = vote_line(entry) {
             write!(text, ": {line}")?;
         }

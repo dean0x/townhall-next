@@ -297,6 +297,8 @@ pub(crate) struct Track {
     pub used: Duration,
     pub run_used: Duration,
     pub laps: BTreeMap<(u16, u16), Arc<Lap>>,
+    /// The first discussion starts for all groups at once. Keep it across restarts.
+    first_discussion: Option<EntryNo>,
     pub present: Option<(u16, u16)>,
     pub result: Option<EntryNo>,
     stopped: bool,
@@ -482,6 +484,23 @@ impl Talk {
             .and_then(|n| n.checked_add(1))
             .and_then(EntryNo::new)
             .ok_or(ApplyError::Number)
+    }
+
+    /// The group of a late collect text sent after the discussion started.
+    pub(crate) fn late_collect_group(&self, entry: &Saved) -> Option<u16> {
+        let Action::Say {
+            key,
+            arrival: Arrival::Late,
+            ..
+        } = &entry.row.action
+        else {
+            return None;
+        };
+        let place = entry.row.place;
+        let first = self.tracks.get(&place.track)?.first_discussion?;
+        let roster = self.roster()?;
+        (first < entry.n && roster.groups > 1 && definition(self, place)?.kind == StepKind::Collect)
+            .then(|| roster.group(key.seat))
     }
 
     pub(crate) fn act_parts(&self, act: ActRef) -> impl Iterator<Item = &Saved> {
@@ -754,7 +773,12 @@ pub(crate) fn apply_saved(talk: &mut Talk, entry: Saved) -> Result<(), ApplyErro
         (A::Record { kind }, P::Start(plan)) if kind == "start" => {
             check_start(talk, row.place, plan)?;
             let key = (row.place.step, row.place.lap);
+            let discusses =
+                definition(talk, row.place).is_some_and(|def| def.kind == StepKind::Discuss);
             let track = talk.tracks.entry(id).or_default();
+            if discusses {
+                track.first_discussion.get_or_insert(n);
+            }
             track.laps.insert(
                 key,
                 Arc::new(Lap {

@@ -1658,7 +1658,14 @@ fn named(
         }
         Target::Entry(id) => id,
     };
-    let row = &talk.entry(id)?.row;
+    let entry = talk.entry(id)?;
+    let row = &entry.row;
+    if let Some(group) = talk.late_collect_group(entry)
+        && !talk.ballots_released(row.place.track)
+        && group != talk.roster()?.group(code.seat)
+    {
+        return None;
+    }
     let fits =
         matches!(&row.action, Action::Say { kind: k, .. } if k == kind) && talk.in_force(row.place);
     let given = if owed {
