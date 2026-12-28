@@ -1,19 +1,22 @@
-mod large;
 pub mod support;
 
 use std::time::Duration;
 
 use hall_core::engine::Input;
 use hall_core::entry::{Door, EntryNo, SeatId};
+use hall_core::format::Format;
 use hall_core::talk::{MAIN, Outcome, Payload, Talk};
 use hall_core::view::{CliCard, Output, ReadEntry, Request, SeatCard, Viewer, render};
-use large::up_to_500;
 use support::{KEY, Play, replay, seat};
 
 const NORTH: &str = "score A=8 B=2\nNorth is level.";
 const SHARED: &str = "The road is closed.";
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+fn builtin(name: &str) -> Format {
+    Format::builtin(name).unwrap_or_else(|err| panic!("Invalid format: {err:?}"))
+}
 
 fn seat_card(reader: SeatId) -> SeatCard<'static> {
     SeatCard {
@@ -301,7 +304,7 @@ fn an_old_seed_gives_the_same_deal() {
     let hashes = [(13, 1), (50, 1), (50, 3), (500, 1), (500, 3)].map(|(seats, groups)| {
         let options = ["North", "South"];
         let mut play =
-            Play::open_groups(up_to_500("decision"), (seats, groups), false, 7, &options);
+            Play::open_groups(builtin("decision"), (seats, groups), false, 7, &options);
         for n in 1..=seats {
             let road = n % 10;
             play.cast(n, &format!("fact\nMap {n} shows a gate.\n---\nfact\nRoad {road} is closed.\n---\nfact\nMap {n} shows a pond."));
@@ -343,7 +346,7 @@ fn one_shared_fact(name: &str, seats: u16, groups: u16) -> (Play, Vec<EntryNo>) 
     } else {
         &[]
     };
-    let mut play = Play::open_groups(up_to_500(name), (seats, groups), false, 3, options);
+    let mut play = Play::open_groups(builtin(name), (seats, groups), false, 3, options);
     let ids = (1..=seats)
         .map(|n| {
             play.cast(
@@ -445,7 +448,7 @@ fn an_answer_can_name_only_an_equal_fact_that_the_card_printed() -> TestResult {
 fn an_example_names_an_id_that_the_card_prints() -> TestResult {
     let mut cut = 0;
     for seed in 0..20 {
-        let mut play = Play::open_groups(up_to_500("forecast"), (5, 1), false, seed, &[]);
+        let mut play = Play::open_groups(builtin("forecast"), (5, 1), false, seed, &[]);
         for n in 1..=5 {
             play.cast(
                 n,

@@ -791,7 +791,7 @@ fn a_card_with_the_longest_texts_is_not_larger_than_the_checker_says() {
     for (source, seats, options) in [
         (DECISION, 50, &[][..]),
         (FORECAST, 7, &[]),
-        (FORECAST, 50, &[]),
+        (FORECAST, 170, &[]),
         (DEVIL, 14, &[]),
         (DEBATE, 12, &given),
         (RETRO, 20, &[]),
@@ -812,15 +812,20 @@ fn a_card_with_the_longest_texts_is_not_larger_than_the_checker_says() {
                     .entries()
                     .filter(|row| row.n.get() > 1 && Some(row.n) != first)
                     .filter_map(|row| Some((row, row.body.as_deref()?)));
-                // The checker counts 50 characters for a title, 12 for the mark of a line, and
-                // 3,000 for all that is no text of the step.
+                // The checker counts 50 characters for a title, 12 for the mark of a line (14 from
+                // 100 seats), and 3,000 for all that is no text of the step.
+                let mark = if seats < 100 { 12 } else { 14 };
                 let mut rest = card.chars().count();
                 largest = largest.max(rest);
                 for (row, body) in texts {
+                    // A large talk has many texts, and most of them are not on this card.
+                    if !card.contains(&format!("\n{} ", row.n)) {
+                        continue;
+                    }
                     let printed = print(row.n, row.author(), body);
                     if card.contains(&printed) {
                         let size = printed.chars().count();
-                        assert!(size <= body.chars().count() + 8 * 12, "{printed}");
+                        assert!(size <= body.chars().count() + 8 * mark, "{printed}");
                         rest = rest.saturating_sub(size + 50);
                     }
                 }

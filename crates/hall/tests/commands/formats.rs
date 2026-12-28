@@ -556,10 +556,10 @@ fn open_refuses_wrong_numbers_with_one_reason_and_saves_nothing() {
 #[test]
 fn format_lists_each_format_and_touches_nothing() {
     const LIST: &str = "\
-decision, 3 to 50 seats: Choose one option. Keep the reasons and the view against it.
+decision, 3 to 500 seats: Choose one option. Keep the reasons and the view against it.
 review, 3 to 14 seats: Find what is wrong with a work. The author answers. The reviewers say how heavy each finding is.
 devil, 3 to 14 seats: Try to break one proposal before it costs something. The owner answers each attack.
-forecast, 3 to 50 seats: Estimate one number. Keep the spread, and the reasons for the lowest and the highest number.
+forecast, 3 to 500 seats: Estimate one number. Keep the spread, and the reasons for the lowest and the highest number.
 cause, 3 to 50 seats: Find the most likely cause of a failure, and the test that can show it wrong.
 debate, 4 to 12 seats: Give each position a defender. Then see which position is the strongest. Write each position after --option.
 retro, 3 to 20 seats: Look back on finished work. Choose the changes for the next time.

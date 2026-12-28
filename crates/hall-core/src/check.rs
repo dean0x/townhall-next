@@ -20,8 +20,6 @@ const LEAST_IN_GROUP: u16 = 3;
 /// The largest card of `review`, with 78 texts of eight lines.
 const CARD_CHARS: usize = 46_000;
 const TITLE_CHARS: usize = 50;
-/// The mark at the start of each line of a text, for example `e1234 s13 | `.
-const MARK_CHARS: usize = 12;
 /// The question, the brief, the first vote of the seat and the answer form. Orders come on top.
 const FRAME_CHARS: usize = 3_000;
 
@@ -610,6 +608,11 @@ fn texts_of(format: &Format, index: usize, say: &Say, seats: u16, groups: u16) -
     )
 }
 
+/// The mark at the start of each line of a text, for example `e1234 s13 | ` or `e12345 s130 | `.
+fn mark_chars(seats: u16) -> usize {
+    if seats < 100 { 12 } else { 14 }
+}
+
 fn card_chars(format: &Format, step: &Step, seats: u16) -> Option<usize> {
     step.show
         .iter()
@@ -617,7 +620,7 @@ fn card_chars(format: &Format, step: &Step, seats: u16) -> Option<usize> {
         .try_fold(FRAME_CHARS, |sum, kind| {
             let (count, chars) = shown(format, kind, seats)?;
             Some(sum.saturating_add(
-                count.saturating_mul(chars + TITLE_CHARS + MOST_LINES * MARK_CHARS),
+                count.saturating_mul(chars + TITLE_CHARS + MOST_LINES * mark_chars(seats)),
             ))
         })
 }

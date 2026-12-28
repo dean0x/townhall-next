@@ -14,13 +14,13 @@ const REVIEW: &str = include_str!("../formats/review.toml");
 
 /// Each file with its name, its seats and its number of steps.
 const FILES: [(&str, &str, (u16, u16), usize); 7] = [
-    ("decision", DECISION, (3, 50), 6),
+    ("decision", DECISION, (3, 500), 6),
     ("review", REVIEW, (3, 14), 3),
     ("devil", include_str!("../formats/devil.toml"), (3, 14), 3),
     (
         "forecast",
         include_str!("../formats/forecast.toml"),
-        (3, 50),
+        (3, 500),
         4,
     ),
     ("cause", include_str!("../formats/cause.toml"), (3, 50), 5),
@@ -293,6 +293,7 @@ close = {{ when = "all", need = 1, limit = "5m", short = "stop" }}
             Problem::Discussion,
             DECISION,
             &[
+                ("[3, 500]", "[3, 50]"),
                 (discuss, "who = \"member\""),
                 ("max = 2, chars = 300", "max = 1, chars = 50"),
                 ("\"debts\", chars = 300", "\"debts\", chars = 50"),
@@ -330,6 +331,12 @@ close = {{ when = "all", need = 1, limit = "5m", short = "stop" }}
             Problem::CardTooLong,
             REVIEW,
             &[("chars = 400", "chars = 415")],
+        ),
+        // The mark has more signs if a talk has 100 seats or more.
+        (
+            Problem::CardTooLong,
+            DECISION,
+            &[("max = 3, chars = 300", "max = 3, chars = 600")],
         ),
         // The seal: no card and no answer names a vote.
         (
@@ -371,6 +378,11 @@ close = {{ when = "all", need = 1, limit = "5m", short = "stop" }}
         .collect();
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 
+    let long_facts = ("max = 3, chars = 300", "max = 3, chars = 600");
+    assert_eq!(
+        check(&changed(DECISION, &[long_facts, ("[3, 500]", "[3, 99]")])),
+        []
+    );
     // The same ruling at the end is right, and so is a step between two others.
     assert_eq!(
         check(&changed(
@@ -424,7 +436,7 @@ fn open_takes_only_numbers_that_fit_the_format() {
     let length = Format::parse(LENGTH).unwrap();
     let many = changed(SURVEY, &[("max = 2", "max = 7")]);
     let needy = changed(SURVEY, &[("need = 1", "need = 3")]);
-    let large = changed(DECISION, &[("[3, 50]", "[3, 5000]")]);
+    let large = changed(DECISION, &[("[3, 500]", "[3, 5000]")]);
     let no_deal = changed(ROUTES, &[("deal  = \"route\"\n", "")]);
     let at = |seats, options| numbers(seats, options);
     let width = |width| Numbers { width, ..at(3, 0) };
@@ -446,10 +458,10 @@ fn open_takes_only_numbers_that_fit_the_format() {
     };
     let seats = |low, high| Err(OpenFault::Seats { low, high });
     let cases: &[(&Format, Numbers, Result<(), OpenFault>)] = &[
-        (&decision, at(2, 0), seats(3, 50)),
+        (&decision, at(2, 0), seats(3, 500)),
         (&decision, at(3, 0), Ok(())),
-        (&decision, ruling(50, 12), Ok(())),
-        (&decision, at(51, 0), seats(3, 50)),
+        (&decision, ruling(500, 12), Ok(())),
+        (&decision, at(501, 0), seats(3, 500)),
         // The one warden is a seat too.
         (&survey, at(2, 0), seats(3, 7)),
         (&survey, at(3, 0), Ok(())),

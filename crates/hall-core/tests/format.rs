@@ -173,7 +173,7 @@ fn deferred_keys_and_values_have_the_version_error() {
 fn invalid_formats_fail_before_a_talk_can_use_them() {
     for (from, to) in [
         ("\"74h\"", "\"18446744073709551615h\""),
-        ("seats     = [3, 50]", "seats     = [50, 3]"),
+        ("seats     = [3, 500]", "seats     = [500, 3]"),
         ("who   = \"member:12\"", "who = \"missing:12\""),
         ("same  = \"first_vote\"", "same = \"last_vote\""),
         ("lap = 2", "lap = 3"),

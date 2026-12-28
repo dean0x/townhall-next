@@ -185,11 +185,11 @@ fn open_accepts_only_the_seat_width_and_option_limits() {
         TalkId::parse("t9m1").unwrap(),
         Format::builtin("decision").unwrap(),
     );
-    let seat_limits = OpenFault::Seats { low: 3, high: 50 };
+    let seat_limits = OpenFault::Seats { low: 3, high: 500 };
     let many = OpenFault::ManyOptions { seats: 3, most: 12 };
     for (seats, width, option_count, fault) in [
         (2, 1, 2, seat_limits),
-        (51, 1, 2, seat_limits),
+        (501, 1, 2, seat_limits),
         (3, 0, 2, OpenFault::Width),
         (3, 51, 2, OpenFault::Width),
         (3, 1, 13, many),
@@ -198,7 +198,7 @@ fn open_accepts_only_the_seat_width_and_option_limits() {
             p.send(Input::Open(open(seats, width, &OPTIONS[..option_count])))
         });
     }
-    for (seats, width) in [(3, 1), (50, 50)] {
+    for (seats, width) in [(3, 1), (500, 50)] {
         let mut play = template.clone();
         assert!(matches!(
             play.send(Input::Open(open(seats, width, &OPTIONS[..12]))),

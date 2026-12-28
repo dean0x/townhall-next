@@ -1,6 +1,5 @@
 #![allow(clippy::unwrap_used)]
 
-mod large;
 pub mod support;
 
 use hall_core::engine::{Control, Input, Refusal, Reply, Rule, Silent, Stop};
@@ -9,7 +8,6 @@ use hall_core::format::Format;
 use hall_core::talk::{self, MAIN, Order, Outcome, Payload, Shown};
 use hall_core::text::OptionId;
 use hall_core::view::{Receipt, Request, Viewer, render};
-use large::up_to_500;
 use support::{Play, replay, rid, seat};
 
 const BALLOT: &str = "score A=8 B=3\nNorth is level.";
@@ -355,7 +353,13 @@ fn a_seat_has_a_part_of_half_the_rows_of_the_talk() {
         (251, 199, 147),
         (500, 100, 75),
     ] {
-        let mut play = Play::open_in(up_to_500("decision"), seats, false, 1, &["North", "South"]);
+        let mut play = Play::open_in(
+            Format::builtin("decision").unwrap(),
+            seats,
+            false,
+            1,
+            &["North", "South"],
+        );
         for number in 1..=to_read {
             assert!(matches!(
                 show(&mut play, 1, page(number, false)),
@@ -399,7 +403,7 @@ fn a_seat_with_no_row_left_gets_only_a_page_that_it_has() {
 /// Each seat of a talk in the first vote is at its limit, and one of them did not vote.
 fn all_full(seats: u16, groups: u16, most: usize) -> Play {
     let options = ["North", "South"];
-    let format = up_to_500("decision");
+    let format = Format::builtin("decision").unwrap();
     let mut play = Play::open_groups(format, (seats, groups), true, 1, &options);
     for n in 1..=seats {
         play.cast(n, &format!("fact\nMap {n} shows a gate.\n---\nfact\nMap {n} shows a pond.\n---\nfact\nMap {n} shows a hill."));
@@ -552,7 +556,13 @@ fn each_format_ends_in_the_last_rows() {
 
 #[test]
 fn a_saved_talk_with_more_rows_for_a_seat_replays_and_goes_on() {
-    let mut play = Play::open_in(up_to_500("decision"), 500, false, 1, &["North", "South"]);
+    let mut play = Play::open_in(
+        Format::builtin("decision").unwrap(),
+        500,
+        false,
+        1,
+        &["North", "South"],
+    );
     fill_seat(&mut play, 1, 180);
     replay(&play.talk);
     let code = play.code(1);

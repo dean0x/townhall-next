@@ -2104,9 +2104,7 @@ const LARGE_KEY: [u8; 32] = [7; 32];
 
 impl Large {
     fn open(seats: u16, groups: u16) -> Self {
-        let source = Format::builtin("decision").unwrap();
-        let source = source.source().replacen("[3, 50]", "[3, 500]", 1);
-        let format = Format::parse(&source).unwrap();
+        let format = Format::builtin("decision").unwrap();
         let mut large = Self {
             talk: Talk::new(TalkId::parse("tbig").unwrap(), format),
             rows: Vec::new(),
