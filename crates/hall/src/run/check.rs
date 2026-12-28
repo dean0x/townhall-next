@@ -56,12 +56,9 @@ impl Runner<'_> {
         let empty = Work::empty(self.home).map_err(offline)?;
         let tested = self.codex_version(model, &empty.path)?;
         if tested != version {
-            return Err(Unchecked::End(Response::text(
-                1,
-                format!(
-                    "Codex {version} starts in the folder of the agents, but Codex {tested} starts in an empty folder. So the hall can not check Codex {version}. Run the same command with --no-codex."
-                ),
-            )));
+            return Err(Unchecked::End(self.not_passed(&format!(
+                "Codex {version} starts in the folder of the agents, but Codex {tested} starts in an empty folder. So the hall can not check Codex {version}."
+            ))));
         }
         if self.count_starts(1)? == 0 {
             return Ok(false);
@@ -75,6 +72,15 @@ impl Runner<'_> {
             .and_then(|()| file.sync_all())
             .map_err(|_| Response::text(5, "The hall could not save the Codex version."))?;
         Ok(true)
+    }
+
+    /// The end of a runner whose Codex must not start, with the step that works.
+    fn not_passed(&self, problem: &str) -> Response {
+        let text = match self.screen.claude_step() {
+            Some(step) => format!("{problem}\n{step}"),
+            None => format!("{problem} Run the same command with --no-codex."),
+        };
+        Response::text(1, text)
     }
 
     fn is_checked(&self, version: &str) -> Step<bool> {
@@ -165,7 +171,9 @@ impl Runner<'_> {
         if silent && report.result.is_ok_and(|answer| is_right(&answer)) {
             Ok(())
         } else {
-            Err(refused(name).into())
+            Err(self
+                .not_passed(&format!("{name} did not pass the check."))
+                .into())
         }
     }
 }
@@ -175,13 +183,6 @@ fn listen() -> std::io::Result<(TcpListener, u16)> {
     listener.set_nonblocking(true)?;
     let port = listener.local_addr()?.port();
     Ok((listener, port))
-}
-
-fn refused(name: &str) -> Response {
-    Response::text(
-        1,
-        format!("{name} did not pass the check. Run the same command with --no-codex."),
-    )
 }
 
 fn not_run(name: &str, reason: &str) -> Unchecked {

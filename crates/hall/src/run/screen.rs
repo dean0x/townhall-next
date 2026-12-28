@@ -15,8 +15,8 @@ pub(super) enum Screen {
         resumed: bool,
         /// What can pay, for each program of the talk.
         pays: Vec<Pays>,
-        /// The command named no program, and the hall took Codex.
-        chosen: bool,
+        /// Set if the command named no program and the hall took Codex: the repair of Claude Code.
+        claude_repair: Option<String>,
     },
 }
 
@@ -33,6 +33,20 @@ impl Screen {
         match self {
             Self::Run => None,
             Self::Ask { pays, .. } => Some(pays),
+        }
+    }
+
+    /// The step that works when the hall itself took Codex and Codex can not work. To run without
+    /// Codex, Claude Code must be ready first.
+    pub(super) fn claude_step(&self) -> Option<String> {
+        match self {
+            Self::Ask {
+                claude_repair: Some(repair),
+                ..
+            } => Some(format!(
+                "The hall took Codex, because Claude Code is not ready. To use Claude Code, do this first:\n{repair}\nThen run the same command again."
+            )),
+            _ => None,
         }
     }
 }
@@ -155,7 +169,7 @@ impl Runner<'_> {
             about,
             resumed,
             ref pays,
-            chosen,
+            ref claude_repair,
             ..
         } = self.screen
         else {
@@ -192,7 +206,7 @@ impl Runner<'_> {
             .filter(|_| words.is_none())
             .map(|pays| format!("{}\n", pays.line))
             .collect();
-        let folder = if chosen {
+        let folder = if claude_repair.is_some() {
             "Codex agents can read the files on this computer.".to_owned()
         } else if self
             .models

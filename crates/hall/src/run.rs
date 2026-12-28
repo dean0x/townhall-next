@@ -718,12 +718,11 @@ impl Runner<'_> {
             Ok(false) => return Err(self.at_cap()),
             Err(Unchecked::End(end)) => return Err(end),
             Err(Unchecked::Fault(reason) | Unchecked::Hang(reason)) => {
-                return Err(Response::text(
-                    1,
-                    format!(
-                        "{reason}\nRepair the program, then run the same command again. Or add --no-codex to it."
-                    ),
-                ));
+                let step = self.screen.claude_step().unwrap_or_else(|| {
+                    "Repair the program, then run the same command again. Or add --no-codex to it."
+                        .into()
+                });
+                return Err(Response::text(1, format!("{reason}\n{step}")));
             }
         }
         self.join()?;

@@ -33,7 +33,8 @@ pub struct Pays {
 type Found = Result<Pays, String>;
 
 /// Check each program that the talk starts. With `choose`, Codex takes the place of a Claude Code
-/// that is not ready, and the second value says so. An error ends `ask` before it opens a talk.
+/// that is not ready, and the second value is the repair of Claude Code. An error ends `ask` before
+/// it opens a talk.
 pub(super) fn ready(
     home: &Home,
     models: &mut Vec<(Program, String, u16)>,
@@ -41,12 +42,16 @@ pub(super) fn ready(
     person: bool,
     stop: &Arc<AtomicBool>,
     show: &mut dyn FnMut(&str),
-) -> Step<(Vec<Pays>, bool)> {
+) -> Step<(Vec<Pays>, Option<String>)> {
     let mut programs: Vec<_> = models.iter().map(|&(program, ..)| program).collect();
     programs.dedup();
     let mut found = check_all(home, &programs, person, stop, show)?;
-    let chosen = choose && found.iter().any(Result::is_err);
-    if chosen {
+    let claude_repair = found
+        .iter()
+        .find_map(|program| program.as_ref().err())
+        .filter(|_| choose)
+        .cloned();
+    if claude_repair.is_some() {
         let codex = check_all(home, &[Program::Codex], person, stop, show)?;
         if codex.iter().all(Result::is_ok) {
             let seats = models.iter().map(|(.., n)| n).sum();
@@ -68,9 +73,9 @@ pub(super) fn ready(
         }
     }
     if repairs.is_empty() {
-        return Ok((pays, chosen));
+        return Ok((pays, claude_repair));
     }
-    let (head, one) = if chosen {
+    let (head, one) = if claude_repair.is_some() {
         ("No agent program is ready.", "You need only one of them. ")
     } else {
         ("An agent program of this command is not ready.", "")

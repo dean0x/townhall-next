@@ -39,7 +39,7 @@ pub fn run(door: Source, mut ask: Ask, person: bool, show: &mut dyn FnMut(&str))
     if let Err(response) = watch(&signals.stop, &signals.send) {
         return response;
     }
-    let (pays, chosen) = match ready::ready(
+    let (pays, claude_repair) = match ready::ready(
         &home,
         &mut ask.models,
         ask.choose,
@@ -77,7 +77,7 @@ pub fn run(door: Source, mut ask: Ask, person: bool, show: &mut dyn FnMut(&str))
             about,
             resumed,
             pays,
-            chosen,
+            claude_repair,
         },
         signals,
         show,

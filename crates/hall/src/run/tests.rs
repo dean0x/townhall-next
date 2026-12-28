@@ -420,7 +420,7 @@ fn the_stop_log_names_the_whole_talk_when_its_limit_comes_first() {
             about: 18,
             resumed: false,
             pays: Vec::new(),
-            chosen: false,
+            claude_repair: None,
         };
         runner.stopped = Some(Stopped::Signal);
         let (reply, run) = (

@@ -5,6 +5,7 @@ mod ask;
 mod support;
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
@@ -1399,4 +1400,72 @@ fn a_refusal_repeats_no_argument_and_no_input() {
         }
     }
     assert!(!home.path.exists());
+}
+
+/// A Codex that answers the card of the check in the wrong way.
+const BAD_CHECK: &str = r#"#!/bin/sh
+case "$*" in
+  "login status") exit 0 ;;
+  --version) echo 'codex-cli 0.999.0'; exit 0 ;;
+esac
+/bin/cat >/dev/null
+printf '{"type":"item.completed","item":{"type":"agent_message","text":"web: done\\napp: none\\nagent: none\\nnetwork: none"}}\n'
+printf '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}\n'
+"#;
+
+const TOOK_CODEX: &str = "The hall took Codex, because Claude Code is not ready. To use Claude Code, do this first:\n\
+claude: not signed in. Run: claude auth login\n\
+Then run the same command again.\n";
+
+#[test]
+fn a_codex_that_the_hall_took_offers_claude_code_when_its_check_fails() {
+    let two_versions = r#"if [ -f "$HOME/seen" ]; then echo 'codex-cli 0.998.0'
+else : >"$HOME/seen"; echo 'codex-cli 0.999.0'; fi; exit 0"#;
+    for (case, problem) in [
+        ("no version", "The check of this Codex could not run."),
+        ("two versions", "So the hall can not check Codex 0.999.0."),
+        ("wrong answer", "Codex 0.999.0 did not pass the check."),
+    ] {
+        let home = Home::new();
+        ask::stand_ins(&home);
+        let _server = home.stop_on_drop();
+        sign(&home, "claude-auth", SIGNED_OUT);
+        match case {
+            "no version" => sign(&home, "codex-version", "exit 1"),
+            "two versions" => sign(&home, "codex-version", two_versions),
+            _ => {
+                let codex = home.dir().join("bin/codex");
+                fs::remove_file(&codex).unwrap();
+                fs::write(&codex, BAD_CHECK).unwrap();
+                fs::set_permissions(&codex, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+        }
+        let (exit, shown) = terminal(&home, &["ask", QUESTION]);
+        assert_eq!(exit, 1, "{case}: {shown}");
+        assert!(shown.contains(problem), "{case}: {shown}");
+        assert!(shown.contains(TOOK_CODEX), "{case}: {shown}");
+        assert!(!shown.contains("--no-codex"), "{case}: {shown}");
+        if case != "no version" {
+            continue;
+        }
+        // A command that names Codex keeps its own step.
+        let (exit, shown) = terminal(&home, &["ask", QUESTION, "--codex", "default=5"]);
+        assert_eq!(exit, 1, "{shown}");
+        assert!(
+            shown.contains(
+                "\nRepair the program, then run the same command again. Or add --no-codex to it.\n"
+            ),
+            "{shown}"
+        );
+        fs::remove_file(home.dir().join("sign/claude-auth")).unwrap();
+        let (exit, shown) = terminal(&home, &["ask", QUESTION]);
+        assert_eq!(exit, 0, "{shown}");
+        assert!(
+            shown.starts_with("Checking claude.\n5 Claude agents go on with this question."),
+            "{shown}"
+        );
+        assert!(shown.contains("\nThe agents started "), "{shown}");
+        assert!(starts(&home) >= 5);
+        assert_eq!(talk_count(&home), 1);
+    }
 }
