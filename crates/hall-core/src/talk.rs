@@ -19,6 +19,14 @@ pub const MAIN: TrackId = TrackId { panel: 0, grp: 0 };
 pub const SLOT: &str = "";
 pub(crate) const MOST_WIDTH: u16 = 50;
 pub(crate) const MOST_GROUPS: u16 = 3;
+/// The most rows of one talk, and the most bytes of one field of a row. The store takes no more.
+pub const MOST_ROWS: u32 = 100_000;
+pub const MOST_BYTES: usize = 1024 * 1024;
+/// The most rows of one seat. All seats together use at most half of the rows of the talk.
+const MOST_SEAT_ROWS: usize = 200;
+const ALL_SEAT_ROWS: usize = MOST_ROWS as usize / 2;
+/// Seats and orders leave these rows free, so each open round can close and a stop is saved.
+const LAST_ROWS: usize = 100;
 const CHUNK: usize = 64;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -456,6 +464,16 @@ impl Talk {
             .is_some_and(|plan| plan.eligible.contains(&seat))
             && !lap.latest.contains_key(&(seat, SLOT.into()))
             && !lap.silent.contains_key(&seat)
+    }
+
+    /// The most rows that one seat can use. It is a rule for a new row, never for a saved one.
+    pub(crate) fn seat_rows(&self) -> usize {
+        MOST_SEAT_ROWS.min(ALL_SEAT_ROWS / self.seats.len().max(1))
+    }
+
+    /// Whether only the rows for a close and a stop are left.
+    pub(crate) fn is_full(&self, more: usize) -> bool {
+        self.len + more > MOST_ROWS as usize - LAST_ROWS
     }
 
     pub(crate) fn next_no(&self) -> Result<EntryNo, ApplyError> {

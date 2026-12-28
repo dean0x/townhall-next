@@ -424,6 +424,7 @@ fn open_takes_only_numbers_that_fit_the_format() {
     let length = Format::parse(LENGTH).unwrap();
     let many = changed(SURVEY, &[("max = 2", "max = 7")]);
     let needy = changed(SURVEY, &[("need = 1", "need = 3")]);
+    let large = changed(DECISION, &[("[3, 50]", "[3, 5000]")]);
     let no_deal = changed(ROUTES, &[("deal  = \"route\"\n", "")]);
     let at = |seats, options| numbers(seats, options);
     let width = |width| Numbers { width, ..at(3, 0) };
@@ -487,6 +488,8 @@ fn open_takes_only_numbers_that_fit_the_format() {
             Err(OpenFault::ManyOptions { seats: 8, most: 4 }),
         ),
         (&no_deal, at(4, 12), Ok(())),
+        (&large, at(2_000, 0), Ok(())),
+        (&large, at(5_000, 0), Err(OpenFault::Rows { seats: 5_000 })),
         (
             &decision,
             equal(13, 1),
@@ -545,6 +548,10 @@ fn a_refusal_of_open_says_what_to_change() {
         (
             OpenFault::ManyOptions { seats: 5, most: 2 },
             "With 5 seats, this format takes at most 2 options. Run hall open again with fewer.",
+        ),
+        (
+            OpenFault::Rows { seats: 5_000 },
+            "With 5000 seats, a step of this talk can be too long to save. Run hall open again with fewer seats.",
         ),
         (
             OpenFault::Items {

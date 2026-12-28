@@ -17,7 +17,7 @@ use crate::format::{
 use crate::pick::{self, Fact};
 use crate::talk::{
     self, Act, ApplyError, Close, Deal, Debt, Lap, MAIN, OptionLine, Order, Outcome, Payload,
-    ResultData, Roster, SLOT, Saved, Shown, Start, Talk, record,
+    ResultData, Roster, SLOT, Saved, SeatLog, Shown, Start, Talk, record,
 };
 use crate::text::{
     self, Answer, AnswerError, AnswerInput, CheckedAnswer, Fault, Field, OptionId, Rest, Target,
@@ -150,7 +150,10 @@ pub enum Refusal {
     },
     NoRuling,
     NotDue,
+    /// The seat has no row left.
     Full,
+    /// The talk has no row left for a seat or an order.
+    TalkFull,
     Open,
 }
 
@@ -164,7 +167,7 @@ impl Refusal {
             | Self::NoSeat
             | Self::NoTalk => 2,
             Self::NewOrder { .. } => 4,
-            Self::Full => 5,
+            Self::Full | Self::TalkFull => 5,
             Self::Ended(Outcome::Stopped) => 6,
             _ => 3,
         }
@@ -508,6 +511,27 @@ impl Talk {
         self.result(track).is_some()
     }
 
+    /// Why a seat gets no new page. A page that it has already takes no new row, so it comes again.
+    pub fn refuse_page(&self, track: TrackId, seat: SeatId) -> Option<Refusal> {
+        let log = self.seats.get(&seat)?;
+        let refusal = self.refuse_rows(log, 1, self.seat_rows())?;
+        let place = self.lap(track)?.place;
+        let has_page = log
+            .shown
+            .iter()
+            .filter_map(|&n| self.entry(n))
+            .any(|shown| shown.row.place == place && shown.row.ord == self.order);
+        (!has_page).then_some(refusal)
+    }
+
+    fn refuse_rows(&self, log: &SeatLog, more: usize, most: usize) -> Option<Refusal> {
+        if log.rows + more > most {
+            Some(Refusal::Full)
+        } else {
+            self.is_full(more).then_some(Refusal::TalkFull)
+        }
+    }
+
     pub(crate) fn reopen_step(&self, track: TrackId) -> Option<&Step> {
         let number = match ended(self, track)? {
             Outcome::TooFew => self.lap(track)?.place.step,
@@ -818,6 +842,9 @@ impl Tx<'_> {
         }) {
             return Ok(Refusal::Form.into());
         }
+        if self.talk.is_full(1) {
+            return Ok(Refusal::TalkFull.into());
+        }
         let place = self.present(track)?;
         let n = self.push(
             place,
@@ -857,8 +884,11 @@ impl Tx<'_> {
         if shown.ids.len() > 200 || shown.ids.iter().any(|&id| self.talk.entry(id).is_none()) {
             return Ok(Refusal::Form.into());
         }
-        if log.rows >= if shown.act_card { 200 } else { 150 } {
-            return Ok(Refusal::Full.into());
+        // Pages to read stop earlier, so they never use the rows of an act and its card.
+        let most = self.talk.seat_rows();
+        let most = if shown.act_card { most } else { most / 4 * 3 };
+        if let Some(refusal) = self.talk.refuse_rows(log, 1, most) {
+            return Ok(refusal.into());
         }
         let n = self.push(
             place,
@@ -1052,8 +1082,12 @@ impl Tx<'_> {
             .iter()
             .map(|part| part.body.map_or(0, str::len))
             .sum::<usize>();
-        if log.rows + parts.len() > 200 || log.bytes + bytes > 1024 * 1024 {
+        if log.bytes + bytes > 1024 * 1024 {
             return Ok(Refusal::Full.into());
+        }
+        let most = self.talk.seat_rows();
+        if let Some(refusal) = self.talk.refuse_rows(log, parts.len(), most) {
+            return Ok(refusal.into());
         }
         let first = self.talk.next_no()?;
         for (n, part) in parts.into_iter().enumerate() {
@@ -1171,6 +1205,9 @@ impl Tx<'_> {
             if lines >= 12 || chars + printed_chars(body) > 1500 {
                 return Ok(Refusal::OrdersFull.into());
             }
+        }
+        if self.talk.is_full(1) {
+            return Ok(Refusal::TalkFull.into());
         }
         let voided = restart.map_or(0, |s| {
             track
@@ -1342,6 +1379,9 @@ impl Tx<'_> {
         }
         if !self.talk.can_be_silent(lap, input.seat) {
             return Ok(Refusal::NotDue.into());
+        }
+        if self.talk.is_full(1) {
+            return Ok(Refusal::TalkFull.into());
         }
         let n = self.push(
             place,

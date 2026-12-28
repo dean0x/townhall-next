@@ -27,6 +27,7 @@ pub const RULING: &str = "A ruling is the final decision. A person, or an agent 
 /// With many seats, one text can come hundreds of times. A page takes 200 entries.
 const MOST_EQUAL: usize = 3;
 const SEAT_FULL: &str = "Not saved. The seat has reached its limit.";
+const TALK_FULL: &str = "Not saved. The talk has reached its limit.";
 const RELAY_START: &str = "You are one seat in a group decision. Read all of this. Then give one answer.\nYou have no command to run. The program that started you sends your answer.\n\n";
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -1783,6 +1784,9 @@ impl View<'_> {
             Reply::Refused(Refusal::Full) if request.word.is_some() => {
                 format!("{SEAT_FULL}\nStop here.\n")
             }
+            Reply::Refused(Refusal::TalkFull) if request.word.is_some() => {
+                format!("{TALK_FULL}\nStop here.\n")
+            }
             Reply::Refused(error) => {
                 let (message, next) = match error {
                     Refusal::Answer(error) => (self.wrong_answer(error, false), next()?),
@@ -1805,6 +1809,8 @@ impl View<'_> {
                         format!("hall due {}", self.name())
                     }),
                     Refusal::Full => (SEAT_FULL.into(), format!("hall due {}", self.name())),
+                    Refusal::TalkFull if self.ended().is_some() => (TALK_FULL.into(), result()),
+                    Refusal::TalkFull => (TALK_FULL.into(), format!("hall stop {}", self.name())),
                     Refusal::Open => ("This talk is already open.".into(), format!("hall watch {}", self.name())),
                     Refusal::NewOrder { .. } | Refusal::Numbers(_) => return Err(ViewError::Row),
                 };

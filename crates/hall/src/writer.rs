@@ -1224,6 +1224,11 @@ impl Session {
             return Err(Error::Frozen);
         }
         let mut work = self.decide(active, Input::Limit(MAIN))?;
+        // A seat at its limit costs the one writer no card.
+        if let Some(refusal) = work.active.saved.talk.refuse_page(MAIN, seat) {
+            work.reply = Candidate::Act(refusal.into());
+            return Ok(work);
+        }
         let saved = &work.active.saved;
         let seat_word = word(saved.talk.id(), Some(seat), &saved.key);
         let end = format!("w{}", tag(&store::entropy().map_err(|_| Error::NotSaved)?));
