@@ -94,6 +94,13 @@ impl View<'_> {
         let plan = self.talk.start(lap).ok_or(ViewError::Row)?;
         let asked = u16::try_from(plan.eligible.len()).map_err(|_| ViewError::Row)?;
         let need = def.close.need.required(asked);
+        // Such a step ends a talk only if no agent answered.
+        if need == 0 {
+            let title = def.title();
+            return Ok(format!(
+                "No answer. None of the {asked} agents answered in {title}.\n"
+            ));
+        }
         let (n, verb) = if def.kind == StepKind::Vote {
             (close.counted.len(), "voted")
         } else {

@@ -385,6 +385,22 @@ fn a_person_sees_how_many_answers_were_necessary() {
 }
 
 #[test]
+fn a_person_reads_that_no_agent_answered_a_step_that_needs_no_answer() {
+    let question = "Where do we keep the log of the talks?";
+    let mut play = open("decision", 5, false, question, &LOG);
+    play.pass_due();
+    play.pass_due();
+    for n in 1..=5 {
+        play.cast(n, "score A=5 B=5 C=5\nI do not know yet.");
+    }
+    assert_eq!(step(&play), 4);
+    for n in 1..=5 {
+        silent(&mut play, n);
+    }
+    person_screen!(play, "no-answers");
+}
+
+#[test]
 fn a_person_sees_why_a_talk_stopped() {
     let play = stop(
         &decision(false),
