@@ -7,6 +7,7 @@ mod support;
 use std::fs;
 use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt;
+#[cfg(debug_assertions)]
 use std::os::unix::net::UnixDatagram;
 use std::process::{Command, Output, Stdio};
 use std::thread;
@@ -14,7 +15,9 @@ use std::time::{Duration, Instant};
 
 use rustix::process::{Pid, Signal, kill_process, test_kill_process};
 use serde_json::Value;
-use support::{Capture, Home, Process, text};
+#[cfg(debug_assertions)]
+use support::Process;
+use support::{Capture, Home, text};
 
 fn output(cmd: &mut Command) -> Output {
     Capture::start(cmd, Stdio::piped()).wait()
@@ -394,6 +397,7 @@ fn an_agent_reads_no_word_of_the_talk_of_a_terminal() {
 }
 
 /// Run this command against a process that holds at one stage of its first save.
+#[cfg(debug_assertions)]
 fn held(home: &Home, mut cmd: Command, stage: &str, at_stage: impl FnOnce()) -> (i32, String) {
     let path = home.dir().join("events");
     let events = UnixDatagram::bind(&path).unwrap_or_else(|error| panic!("{error}"));
@@ -433,6 +437,7 @@ fn held(home: &Home, mut cmd: Command, stage: &str, at_stage: impl FnOnce()) -> 
 }
 
 /// The command is gone before the answer comes.
+#[cfg(debug_assertions)]
 fn lose_answer(home: &Home) {
     let pid =
         fs::read_to_string(home.dir().join("ask.pid")).unwrap_or_else(|error| panic!("{error}"));
@@ -446,6 +451,7 @@ fn lose_answer(home: &Home) {
 }
 
 /// A folder in the place of the words file, so the process can not save the file.
+#[cfg(debug_assertions)]
 fn block_words(home: &Home) {
     let db = rusqlite::Connection::open(home.path.join("hall.db"))
         .unwrap_or_else(|error| panic!("{error}"));
@@ -456,8 +462,10 @@ fn block_words(home: &Home) {
         .unwrap_or_else(|error| panic!("{error}"));
 }
 
+#[cfg(debug_assertions)]
 const NOT_SAVED: &str = "The question was saved, but the hall could not save its words. Run the same hall ask command again";
 
+#[cfg(debug_assertions)]
 #[test]
 fn a_replay_gives_an_agent_no_word() {
     for (opener, lost) in [("terminal", true), ("terminal", false), ("agent", true)] {
@@ -494,6 +502,7 @@ fn a_replay_gives_an_agent_no_word() {
     }
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn a_repeat_of_a_lost_ask_whose_talk_ended_names_its_result_and_then_opens_a_new_one() {
     let home = Home::new();
@@ -524,6 +533,7 @@ fn a_repeat_of_a_lost_ask_whose_talk_ended_names_its_result_and_then_opens_a_new
     assert_eq!((talk_count(&home), starts(&home)), (2, 1));
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn an_agent_that_opened_a_talk_reads_its_word_also_if_the_words_file_failed() {
     let home = Home::new();
@@ -965,13 +975,16 @@ fn ask_with_dir_lets_claude_agents_work_in_that_folder() {
     }
 }
 
+#[cfg(debug_assertions)]
 const BOTH: [&str; 4] = ["--claude", "default=3", "--codex", "default=2"];
 
+#[cfg(debug_assertions)]
 fn switch(home: &Home, name: &str) {
     fs::write(home.dir().join("stub").join(name), "").unwrap_or_else(|error| panic!("{error}"));
 }
 
 /// The talk that a screen in the log form names.
+#[cfg(debug_assertions)]
 fn log_talk(shown: &str) -> &str {
     shown
         .split_once("\nTalk ")
@@ -980,6 +993,7 @@ fn log_talk(shown: &str) -> &str {
         .0
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn ask_goes_on_without_one_agent_of_five_and_the_result_says_that_it_is_absent() {
     let home = Home::new();
@@ -1007,6 +1021,7 @@ fn ask_goes_on_without_one_agent_of_five_and_the_result_says_that_it_is_absent()
     }
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn a_person_reads_one_line_for_an_agent_that_the_talk_goes_on_without() {
     let home = Home::new();
@@ -1028,6 +1043,7 @@ fn a_person_reads_one_line_for_an_agent_that_the_talk_goes_on_without() {
     assert!(shown.contains("4 of 5 agents voted."), "{shown}");
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn ask_goes_on_if_most_agents_answered_and_one_program_gave_nothing() {
     let home = Home::new();
@@ -1052,6 +1068,7 @@ fn ask_goes_on_if_most_agents_answered_and_one_program_gave_nothing() {
     }
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn ask_stops_if_three_of_five_agents_give_no_answer() {
     let home = Home::new();
@@ -1089,6 +1106,7 @@ Step 1 (facts) ends in "
     assert!(!shown.contains("can not work"), "{shown}");
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn ask_stops_at_exactly_half_and_the_named_commands_let_the_step_go_on() {
     let home = Home::new();
@@ -1124,6 +1142,7 @@ hall silent {talk} s4\nhall silent {talk} s5\nhall silent {talk} s6\n"
     assert_eq!(talk_count(&home), 1);
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn ask_keeps_its_own_text_if_another_seat_has_a_refused_answer() {
     let home = Home::new();
@@ -1146,6 +1165,7 @@ fn ask_keeps_its_own_text_if_another_seat_has_a_refused_answer() {
 }
 
 /// The text of a screen between two marks.
+#[cfg(debug_assertions)]
 fn between<'a>(shown: &'a str, start: &str, end: &str) -> &'a str {
     shown
         .split_once(end)
@@ -1155,6 +1175,7 @@ fn between<'a>(shown: &'a str, start: &str, end: &str) -> &'a str {
 }
 
 /// All objections are against one option, so only its author owes a reply in round 2.
+#[cfg(debug_assertions)]
 #[test]
 fn ask_goes_on_without_the_one_agent_that_owes_a_reply_in_a_later_round() {
     let home = Home::new();
@@ -1185,6 +1206,7 @@ fn ask_goes_on_without_the_one_agent_that_owes_a_reply_in_a_later_round() {
     assert!(details.contains(&line), "{details}");
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn a_person_reads_which_agent_a_later_round_goes_on_without() {
     let home = Home::new();
@@ -1203,6 +1225,7 @@ fn a_person_reads_which_agent_a_later_round_goes_on_without() {
 }
 
 /// Each agent objects to another option, so all five owe a reply in round 2.
+#[cfg(debug_assertions)]
 #[test]
 fn ask_stops_if_all_agents_give_no_answer_in_a_later_round() {
     let home = Home::new();
@@ -1231,6 +1254,7 @@ hall silent {talk} s1\n"
 }
 
 /// Two of four agents owe a reply. That is half of the talk, and two agents were not asked.
+#[cfg(debug_assertions)]
 #[test]
 fn ask_stops_at_half_of_all_agents_in_a_later_round_and_names_the_way_out() {
     let home = Home::new();
@@ -1262,6 +1286,7 @@ The hall goes on by itself only if fewer than half of all agents gave none.\n",
     assert_eq!(talk_count(&home), 1);
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn run_still_ends_if_one_agent_of_five_gives_no_answer() {
     let home = Home::new();
@@ -1284,6 +1309,7 @@ fn run_still_ends_if_one_agent_of_five_gives_no_answer() {
     assert!(!shown.contains("goes on with"), "{shown}");
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn a_program_limit_marks_the_program_text_and_names_the_step_limit() {
     let report = format!(
