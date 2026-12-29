@@ -71,6 +71,19 @@ Run it again:
 cargo test --release --locked -p hall --test load five_hundred_seats_ -- --ignored --nocapture --test-threads=1
 ```
 
+## `hall why` after orders
+Date: 2026-12-28. Engine only: no disk, no socket, no process and no model. Release build. The load average of the computer was 4.7 at the start.
+
+The talks are a `decision` with two options and facts of about 125 characters. An order from the facts makes the agents start again from there, and `hall why` still shows the old texts. Each time is for one render of the text for a person, from 20 renders.
+
+| Seats and facts for each seat | State of the talk | Saved rows | Text | Middle | Slowest |
+|---|---|---|---|---|---|
+| 50, 3 facts | 3 orders, ended | 1,758 | 138,532 bytes | 1.4 ms | 1.6 ms |
+| 500, 1 fact | 12 orders, ended | 39,500 | 2,520,060 bytes | 25 ms | 26 ms |
+| 500, 3 facts | no order, one vote open | 4,040 | 225,679 bytes | 2.2 ms | 2.3 ms |
+| 500, 3 facts | 3 orders, ended | 16,158 | 1,410,650 bytes | 13 ms | 15 ms |
+| 500, 3 facts | 9 orders, ended | 40,386 | 3,611,952 bytes | 34 ms | 35 ms |
+
 ## Kills and repeats
 On the same computer on 2026-12-25, with the debug build:
 
@@ -98,7 +111,7 @@ After run 1, two texts changed: the answer to a saved entry, and the end of a wa
 
 **Run 2:** 19 of 20 agents came to the end of their talk. 14 of them passed in the first vote, and this is the reason for the missed goal. Why they passed is not proved. One agent stopped in step 2: it wrote a second command after its answer, and its permission rule refused the call. Three talks ended with too few votes, and one had an answer.
 
-The number of whole parts is an open point for the next milestone.
+Both runs used older code. They are not a measure of the present program.
 
 ## One real decision
 Date: 2026-12-26. The owner asked a real question. The question and the result are private.
@@ -107,3 +120,10 @@ Date: 2026-12-26. The owner asked a real question. The question and the result a
 - 49 of at most 84 starts, about 90 seconds. All six rounds ended.
 - 9 tries were refused, 7 of them from Haiku. One seat of Haiku gave no answer in one step.
 - The Codex agent held the lock of its seat in each of its 6 starts, and the lock was free after each one. A script looked at the lock about once each second.
+
+## One real review
+Date: 2026-12-28. The agents reviewed the README and the guide of this program.
+
+- 5 seats of Claude Code (Opus): 4 reviewers and 1 author.
+- 11 of at most 18 starts. All 4 reviewers voted, and the talk ended with an answer.
+- All 4 reviewers wrote the same finding, so the result showed it 4 times. After this run, `review` got the way to name such texts as one.
