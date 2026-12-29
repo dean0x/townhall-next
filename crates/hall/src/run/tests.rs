@@ -9,6 +9,10 @@ use super::*;
 use crate::wire;
 
 fn with_runner(test: impl FnOnce(&mut Runner<'_>)) {
+    with_shown_runner(&mut |_| (), test);
+}
+
+fn with_shown_runner(show: &mut dyn FnMut(&str), test: impl FnOnce(&mut Runner<'_>)) {
     let dir = tempfile::tempdir().unwrap();
     fs::set_permissions(dir.path(), Permissions::from_mode(0o700)).unwrap();
     let home = Home::new(dir.path(), rustix::process::geteuid().as_raw()).unwrap();
@@ -52,7 +56,7 @@ fn with_runner(test: impl FnOnce(&mut Runner<'_>)) {
         details: false,
         screen: Screen::Run,
         stopped: None,
-        show: &mut |_| (),
+        show,
     };
     test(&mut runner);
 }
@@ -430,18 +434,22 @@ fn a_person_sees_no_late_line_in_a_step_that_asks_only_one_agent() {
     assert_eq!(at(65), None);
 }
 
+fn ask_screen(person: bool) -> Screen {
+    Screen::Ask {
+        person,
+        format: "decision".into(),
+        purpose: "Choose one option.".into(),
+        about: 18,
+        resumed: false,
+        pays: Vec::new(),
+        claude_repair: None,
+    }
+}
+
 #[test]
 fn the_stop_log_names_the_whole_talk_when_its_limit_comes_first() {
     with_runner(|runner| {
-        runner.screen = Screen::Ask {
-            person: false,
-            format: "decision".into(),
-            purpose: "Choose one option.".into(),
-            about: 18,
-            resumed: false,
-            pays: Vec::new(),
-            claude_repair: None,
-        };
+        runner.screen = ask_screen(false);
         runner.stopped = Some(Stopped::Signal);
         let (reply, run) = (
             |_: &Command| {
@@ -463,4 +471,57 @@ fn the_stop_log_names_the_whole_talk_when_its_limit_comes_first() {
         let calls = with_hall(runner, reply, run);
         assert!(matches!(calls.as_slice(), [Command::Due { .. }]));
     });
+}
+
+#[test]
+fn a_person_reads_that_the_answers_are_saved_if_the_hall_gives_no_time() {
+    with_runner(|runner| {
+        runner.screen = ask_screen(true);
+        runner.stopped = Some(Stopped::Programs(vec![Program::Claude]));
+        let calls = with_hall(
+            runner,
+            |_| Response::text(1, "No time."),
+            |runner| {
+                let mut response = Response::text(1, "Stopped.");
+                runner.finish_ask(&mut response, &Ok(0));
+                assert_eq!(
+                    response.text,
+                    "Stopped.\n\
+                     The answers so far are saved. Run the same command to go on.\n\
+                     The agents started 0 times, at most 36. No tokens reported. \
+                     Claude Code gives no price."
+                );
+            },
+        );
+        assert!(matches!(calls.as_slice(), [Command::Due { .. }]));
+    });
+}
+
+#[test]
+fn a_person_reads_that_starts_can_be_absent_from_the_totals() {
+    with_runner(|runner| {
+        runner.screen = ask_screen(true);
+        let mut response = Response::text(1, "Stopped.");
+        runner.finish_ask(&mut response, &Err(Error::NoHome));
+        assert_eq!(
+            response.text,
+            "Stopped.\n\
+             The agents started 0 times, at most 36. No tokens reported. \
+             Starts can be absent from these totals. Claude Code gives no price."
+        );
+    });
+}
+
+#[test]
+fn the_log_says_why_starts_can_be_absent_from_the_totals() {
+    let mut shown = String::new();
+    with_shown_runner(&mut |text| shown.push_str(text), |runner| {
+        runner.screen = ask_screen(false);
+        let mut response = Response::text(1, "Stopped.");
+        runner.finish_ask(&mut response, &Err(Error::NoHome));
+    });
+    assert!(
+        shown.ends_with("\nStarts can be absent from these totals. Set HOME or HALL_HOME first."),
+        "{shown}"
+    );
 }

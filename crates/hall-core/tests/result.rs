@@ -376,6 +376,15 @@ fn a_person_sees_how_many_votes_were_necessary() {
 }
 
 #[test]
+fn a_person_sees_how_many_answers_were_necessary() {
+    let mut play = open("decision", 5, false, "Where do we keep the log?", &LOG);
+    play.cast(1, "fact\nThe first test passed.");
+    silent(&mut play, 2);
+    play.send_at(Input::Limit(MAIN), 4 * 60 * 60);
+    person_screen!(play, "few-answers");
+}
+
+#[test]
 fn a_person_sees_why_a_talk_stopped() {
     let play = stop(
         &decision(false),
@@ -487,6 +496,7 @@ fn a_decision_with_no_option_says_what_is_missing() {
     }
     assert_eq!(outcome(&play), Some(Outcome::TooFew));
     screen!(play, "decision-too-few");
+    person_screen!(play, "few-options");
 }
 
 #[test]
