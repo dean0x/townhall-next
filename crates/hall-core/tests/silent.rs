@@ -265,6 +265,25 @@ fn a_second_round_with_only_silent_seats_goes_on_to_the_last_vote() {
 }
 
 #[test]
+fn the_result_for_a_person_names_an_agent_with_no_answer_in_a_later_round() {
+    let mut play = objections();
+    play.cast(1, "objection --to A\nThe slope is steep.");
+    play.cast(2, "pass");
+    // The count of voters shows a seat of the first round, so no line names it.
+    silent(&mut play, 3);
+    assert_eq!(at(&play), (4, 2));
+    let n = due(&play)[0];
+    silent(&mut play, n);
+    // The vote does not wait for seat 3, so it closes after the other two.
+    play.cast(1, NORTH);
+    play.cast(2, NORTH);
+    let text = show(&play, Request::ResultPerson(()));
+    let line = format!("\nAgent {n} gave no answer in objections, round 2 of 2.\nDetails: ");
+    assert!(text.contains(&line), "{text}");
+    assert_eq!(text.matches("gave no answer").count(), 1, "{text}");
+}
+
+#[test]
 fn an_act_for_a_seat_that_owes_no_answer_is_refused() {
     let mut play = Play::open(3, false, 1);
     play.cast(1, "pass");

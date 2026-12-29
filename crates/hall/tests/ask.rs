@@ -1118,6 +1118,123 @@ fn ask_keeps_its_own_text_if_another_seat_has_a_refused_answer() {
     assert!(!shown.contains("without these seats"), "{shown}");
 }
 
+/// The text of a screen between two marks.
+fn between<'a>(shown: &'a str, start: &str, end: &str) -> &'a str {
+    shown
+        .split_once(end)
+        .and_then(|(head, _)| head.rsplit_once(start))
+        .unwrap_or_else(|| panic!("No {start:?} and {end:?}: {shown}"))
+        .1
+}
+
+/// All objections are against one option, so only its author owes a reply in round 2.
+#[test]
+fn ask_goes_on_without_the_one_agent_that_owes_a_reply_in_a_later_round() {
+    let home = Home::new();
+    ask::stand_ins(&home);
+    let _server = home.stop_on_drop();
+    switch(&home, "fail-reply");
+    let (exit, shown) = agent(&home, &["ask", QUESTION, FIVE[0], FIVE[1]]);
+    assert_eq!(exit, 0, "{shown}");
+    let seat = between(
+        &shown,
+        "\n",
+        " gave no answer after 3 tries. This round goes on without it.\n",
+    );
+    let number = seat.trim_start_matches('s');
+    assert!(!shown.contains("No agent of"), "{shown}");
+    assert!(!shown.contains("of 1 agent"), "{shown}");
+
+    let (exit, result) = terminal(&home, &["result", log_talk(&shown)]);
+    assert_eq!(exit, 0, "{result}");
+    assert!(result.contains("5 of 5 agents voted."), "{result}");
+    let line = format!("\nAgent {number} gave no answer in objections, round 2 of 2.\n");
+    assert!(result.contains(&line), "{result}");
+    let (exit, details) = terminal(&home, &["result", log_talk(&shown), "--details"]);
+    assert_eq!(exit, 0, "{details}");
+    let line = format!(
+        "No answer in step 4 (objections, round 2 of 2): {seat}. The lead saved this for {seat}.\n"
+    );
+    assert!(details.contains(&line), "{details}");
+}
+
+#[test]
+fn a_person_reads_which_agent_a_later_round_goes_on_without() {
+    let home = Home::new();
+    ask::stand_ins(&home);
+    let _server = home.stop_on_drop();
+    switch(&home, "fail-reply");
+    let (exit, shown) = terminal(&home, &["ask", QUESTION]);
+    assert_eq!(exit, 0, "{shown}");
+    let number = between(
+        &shown,
+        "\nAgent ",
+        " gave no answer in objections, round 2 of 2.\n",
+    );
+    let line = format!("\nThis round goes on without Agent {number}.\n");
+    assert!(shown.contains(&line), "{shown}");
+}
+
+/// Each agent objects to another option, so all five owe a reply in round 2.
+#[test]
+fn ask_stops_if_all_agents_give_no_answer_in_a_later_round() {
+    let home = Home::new();
+    ask::stand_ins(&home);
+    let _server = home.stop_on_drop();
+    switch(&home, "fail-reply");
+    fs::write(home.dir().join("stub/spread"), "ABCDE").unwrap();
+    let count = "5 of 5 agents gave no answer in this round. \
+The hall goes on by itself only if fewer than half of all agents gave none.\n";
+    let (exit, shown) = agent(&home, &["ask", QUESTION, FIVE[0], FIVE[1]]);
+    assert_eq!(exit, 1, "{shown}");
+    let talk = log_talk(&shown);
+    assert!(
+        shown.contains(&format!(
+            "\nNo agent of claude could work: s1, s2, s3, s4, s5.\n{count}{talk} is open, and nothing saved is lost.\n\
+To let this round go on without these agents, run these commands, then run the same command again:\n\
+hall silent {talk} s1\n"
+        )),
+        "{shown}"
+    );
+    assert!(!shown.contains("goes on without it"), "{shown}");
+
+    let (exit, shown) = terminal(&home, &["ask", QUESTION]);
+    assert_eq!(exit, 1, "{shown}");
+    assert!(shown.contains(&format!("\n{count}")), "{shown}");
+}
+
+/// Two of four agents owe a reply. That is half of the talk, and two agents were not asked.
+#[test]
+fn ask_stops_at_half_of_all_agents_in_a_later_round_and_names_the_way_out() {
+    let home = Home::new();
+    ask::stand_ins(&home);
+    let _server = home.stop_on_drop();
+    switch(&home, "fail-reply");
+    fs::write(home.dir().join("stub/spread"), "ABAB").unwrap();
+    let args = ["ask", QUESTION, "--claude", "default=4"];
+    let (exit, shown) = agent(&home, &args);
+    assert_eq!(exit, 1, "{shown}");
+    let talk = log_talk(&shown);
+    let seats = between(
+        &shown,
+        "\nNo answer after 3 tries: ",
+        ".\n2 of 4 agents gave no answer in this round. \
+The hall goes on by itself only if fewer than half of all agents gave none.\n",
+    );
+    assert!(!shown.contains("No agent of"), "{shown}");
+    let seats: Vec<_> = seats.split(", ").collect();
+    assert_eq!(seats.len(), 2, "{shown}");
+    for seat in seats {
+        let line = format!("\nhall silent {talk} {seat}\n");
+        assert!(shown.contains(&line), "{shown}");
+        let (exit, saved) = terminal(&home, &["silent", talk, seat]);
+        assert_eq!(exit, 0, "{saved}");
+    }
+    let (exit, shown) = terminal(&home, &args);
+    assert_eq!(exit, 0, "{shown}");
+    assert_eq!(talk_count(&home), 1);
+}
+
 #[test]
 fn run_still_ends_if_one_agent_of_five_gives_no_answer() {
     let home = Home::new();

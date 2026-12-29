@@ -228,6 +228,22 @@ impl Due {
         let asked = self.asked?;
         Some((asked.checked_sub(self.seats.len())?, asked))
     }
+
+    /// A second round exists only in a discussion. It asks only the agents that still owe a reply.
+    fn is_later_round(&self) -> bool {
+        self.lap > 1
+    }
+
+    /// Whether `ask` can go on without the agents that gave no answer. In a later round each agent
+    /// of the talk counts, because one that was not asked is not absent.
+    fn can_go_on(&self, all: usize) -> bool {
+        if self.is_later_round() {
+            self.seats.len() * 2 < all
+        } else {
+            self.answered()
+                .is_some_and(|(answered, asked)| answered * 2 > asked)
+        }
+    }
 }
 
 /// Why a try failed.
@@ -963,7 +979,7 @@ impl Runner<'_> {
     /// Tell the hall which seats give no answer for this act, so that the step does not wait for
     /// them. Return true if a call went out. If a program is out of order and the step waits for
     /// it, this is the end of the runner, but only after the other seats had their time. `ask`
-    /// goes on without such a seat if more than half of the asked agents answered.
+    /// goes on without such a seat if enough agents answered.
     fn say_silent(&mut self, due: &Due) -> Step<bool> {
         let at = At {
             run: due.run,
@@ -975,10 +991,8 @@ impl Runner<'_> {
             (Program::Claude, self.health(Program::Claude, due)?),
             (Program::Codex, self.health(Program::Codex, due)?),
         ];
-        let most = due
-            .answered()
-            .is_some_and(|(answered, asked)| answered * 2 > asked);
-        let goes_on = due.asked.filter(|_| self.screen.is_ask() && most);
+        let can_go_on = self.screen.is_ask() && due.can_go_on(self.all);
+        let goes_on = due.asked.filter(|_| can_go_on);
         let mut sent = false;
         let mut waits = false;
         for &name in &due.seats {
@@ -1017,7 +1031,7 @@ impl Runner<'_> {
             self.seats[index(name)].told = true;
             sent = true;
             if let Some(asked) = goes_on.filter(|_| broken && reply.exit == 0) {
-                self.say_goes_on(index(name), asked);
+                self.say_goes_on(index(name), asked, due.is_later_round());
             }
         }
         let early = programs

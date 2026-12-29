@@ -337,33 +337,43 @@ impl Runner<'_> {
     }
 
     /// Say that the step does not wait for a seat whose program failed each try.
-    pub(super) fn say_goes_on(&mut self, i: usize, asked: usize) {
+    pub(super) fn say_goes_on(&mut self, i: usize, asked: usize, is_later_round: bool) {
         if !self.gets_line(i) {
             return;
         }
         let told = self.seats.iter().filter(|seat| seat.told).count();
         let left = asked.saturating_sub(told);
         let name = self.agent_name(i);
+        // A later round asks only a part of the agents, so its line has no numbers.
         let line = if self.screen.person() {
-            format!("This step goes on without {name}, with {left} of {asked} agents.")
+            if is_later_round {
+                format!("This round goes on without {name}.")
+            } else {
+                format!("This step goes on without {name}, with {left} of {asked} agents.")
+            }
         } else {
             let tries = self.seats[i].tries;
-            format!(
-                "{name} gave no answer after {tries} tries. This step goes on with {left} of {asked} agents."
-            )
+            let rest = if is_later_round {
+                "This round goes on without it.".to_owned()
+            } else {
+                format!("This step goes on with {left} of {asked} agents.")
+            };
+            format!("{name} gave no answer after {tries} tries. {rest}")
         };
         (self.show)(&line);
     }
 
-    /// The end of `ask` if the step waits for a program that does not work, and half or fewer of
-    /// the asked agents answered.
+    /// The end of `ask` if the step waits for a program that does not work, and too few agents
+    /// answered for `ask` to go on.
     pub(super) fn ask_stop(&mut self, due: &Due, broken: &[(Program, &[SeatId])]) -> Response {
         let Some((answered, asked)) = due.answered() else {
             return Response::text(5, crate::wire::INCOMPATIBLE);
         };
-        // A due seat was asked and did not answer.
+        let later = due.is_later_round();
+        // A due seat was asked and did not answer. A later round asks only a part of the agents,
+        // so there no answer at all says nothing about the other agents of a program.
         let gave_none = |program| {
-            answered == 0
+            (!later && answered == 0)
                 || self
                     .seats
                     .iter()
@@ -390,7 +400,13 @@ impl Runner<'_> {
                 text.push_str(&format!("No answer after {tries} tries: {seats}.\n"));
             }
         }
-        if answered > 0 {
+        if later {
+            text.push_str(&format!(
+                "{} of {} agents gave no answer in this round. The hall goes on by itself only if fewer than half of all agents gave none.\n",
+                due.seats.len(),
+                self.all
+            ));
+        } else if answered > 0 {
             text.push_str(&format!(
                 "{answered} of {asked} agents answered this step. The hall goes on by itself only if more than half answer.\n"
             ));
@@ -401,16 +417,22 @@ impl Runner<'_> {
                 self.talk
             ));
         }
-        // No step needs more than two answers or half of them, so here `hall silent` ends no talk.
-        if answered >= 2 && answered * 2 >= asked {
+        // `hall silent` ends no talk in a later round. No other step needs more than two answers or
+        // half of them.
+        if later || (answered >= 2 && answered * 2 >= asked) {
             let (is_many, commands) = self.silent_commands(broken);
             let run = if is_many {
                 "run this command for each of them"
             } else {
                 "run these commands"
             };
+            let goes_on = if later {
+                "round go on without these agents"
+            } else {
+                "step go on without the others"
+            };
             text.push_str(&format!(
-                "To let this step go on without the others, {run}, then run the same command again:\n{commands}"
+                "To let this {goes_on}, {run}, then run the same command again:\n{commands}"
             ));
             if !person {
                 text.push_str(

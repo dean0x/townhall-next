@@ -77,6 +77,7 @@ impl View<'_> {
                 }
             },
         };
+        body.push_str(&person_missed(&data.no_answer));
         writeln!(body, "Details: hall result {} --details", data.talk)?;
         body.insert_str(0, note.text());
         Ok(body)
@@ -294,4 +295,16 @@ impl View<'_> {
             note,
         )
     }
+}
+
+/// A later round asks only some agents, so the count of voters does not show who gave no answer.
+fn person_missed(no_answer: &[NoAnswer]) -> String {
+    let rounds = no_answer.iter().filter(|row| row.lap > 1);
+    rounds
+        .map(|row| {
+            let agents: Vec<_> = row.seats.iter().map(|seat| seat.get()).collect();
+            let noun = by_count(agents.len(), "Agent", "Agents");
+            format!("{noun} {} gave no answer in {}.\n", few(&agents), row.name)
+        })
+        .collect()
 }

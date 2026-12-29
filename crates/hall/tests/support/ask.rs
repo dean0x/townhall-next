@@ -65,8 +65,20 @@ pub fn stand_ins(home: &Home) {
           printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"junk"}'
           exit 0
         fi
+        if [ -f "$HOME/stub/fail-reply" ]; then
+          case $lines in *$'\n'answer\ *) exit 3 ;; esac
+        fi
         id=${lines#*"#,
     ).replace(
+        "while IFS= read -r line; do",
+        r#"option=A
+        if [ -f "$HOME/stub/spread" ]; then
+          letters=$(<"$HOME/stub/spread")
+          option=${letters:$((${seat#s} - 1)):1}
+        fi
+        while IFS= read -r line; do"#,
+    ).replace("line=${line/OPTION/A}", "line=${line/OPTION/$option}")
+    .replace(
         "add \"${line//NUMBER/3}\" 1",
         r#"if [ -f "$HOME/stub/draw" ]; then line=${line/B=NUMBER/B=9}; fi
         if [ -f "$HOME/stub/fail-last" ]; then

@@ -120,7 +120,8 @@ Add `--groups 2` or `--groups 3` to `hall open` for a decision, a forecast or a 
 - If an agent session started the runner in the background and sends it a signal to end, its agents end too. The hall stays open.
 - When a seat has no try left and no process of it lives, the runner saves `silent` for it, and the step goes on.
 - If no agent of a program could work, for example because of a sign-in, a limit or the network, the runner saves no `silent` for its seats. It ends, and the talk stays open. Repair the program, then run the same command again.
-- `hall ask` goes on if more than half of the asked agents of the step answered. Then it saves `silent` also for a seat whose program could not work, and says so in one line. With half or fewer, it ends.
+- `hall ask` goes on if more than half of the asked agents of the step answered. From round 2 of a discussion, the hall asks only the agents that still owe an answer. There, `hall ask` goes on if fewer than half of all agents of the talk gave no answer in the round.
+- To go on, `hall ask` saves `silent` also for a seat whose program could not work, and says so in one line. Else it ends.
 - `--width` is the number of agents that work at the same time, at most 50. Without it, the width of the talk counts.
 - `--starts` is the cap for the talk, over all runs. `--no-codex` gives the seats of Codex to the models of Claude Code.
 - The hall ends a Codex agent when it reports a tool that the hall does not know, but Codex does not report each tool that it runs inside its own tool `exec`.
@@ -187,7 +188,7 @@ In the vote of a `review`, reviewers can name findings that say the same in othe
 | `Not known if saved` | Type the same command again. A repeat is safe, but do it before an upgrade |
 | `The runner reached its cap of starts` | Type the command that the line shows |
 | `No agent of codex could work` | Repair the program or its sign-in, then type the same command again |
-| `2 of 5 agents answered this step.` | Repair the program or its sign-in, then type the same command again. If the screen also names `hall silent`, you can run those commands first |
+| `2 of 5 agents answered this step.` or `3 of 5 agents gave no answer in this round.` | Repair the program or its sign-in, then type the same command again. If the screen also names `hall silent`, you can run those commands first |
 | The runner says a seat has reached its limit of rows | Let the other seats continue. Open a new talk if you need an answer from that seat |
 | `Run hall serve.` | The process in the background ended. Run `hall serve`, then your command again |
 | `Another version of hall still runs in the background.` | Wait one minute and run the command again, or run `hall serve --stop` in a terminal |
