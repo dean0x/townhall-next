@@ -221,3 +221,115 @@ fn an_unknown_system_gets_one_line() {
         );
     }
 }
+
+/// A copy of the files that `scripts/pack.sh` reads, with a stand-in for each program.
+fn source_tree(home: &Home) -> PathBuf {
+    let tree = home.dir().join("tree");
+    if tree.exists() {
+        done(fs::remove_dir_all(&tree));
+    }
+    for file in [
+        "Cargo.toml",
+        "LICENSE",
+        "README.md",
+        "npm/bin/hall",
+        "npm/files.txt",
+        "npm/package.json",
+        "scripts/pack.sh",
+    ] {
+        let copy = tree.join(file);
+        folder(copy.parent().map(Path::to_path_buf).unwrap_or_default());
+        done(fs::copy(Path::new(REPO).join(file), copy));
+    }
+    for (_, _, system) in SYSTEMS {
+        done(fs::write(
+            folder(tree.join("programs").join(system)).join("hall"),
+            "program",
+        ));
+    }
+    folder(tree.join("out"));
+    tree
+}
+
+fn replace(file: PathBuf, from: &str, to: &str) {
+    let text = done(fs::read_to_string(&file));
+    assert!(text.contains(from), "{from}");
+    done(fs::write(file, text.replacen(from, to, 1)));
+}
+
+/// The pack of this tree with the real `npm`, which gets no file outside the home of the test.
+fn pack(home: &Home, tree: &Path) -> (Option<i32>, String) {
+    let dir = home.dir();
+    let mut command = Command::new("/bin/sh");
+    command
+        .args(["scripts/pack.sh", "programs", "out"])
+        .env_clear()
+        // A computer with no npm or jq fails this test at the first pack.
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", &dir)
+        .env("TMPDIR", folder(dir.join("tmp")))
+        .env("npm_config_cache", dir.join("cache"))
+        .current_dir(tree);
+    Runner::new(&mut command, &dir).end()
+}
+
+fn packed(tree: &Path) -> Vec<String> {
+    done(fs::read_dir(tree.join("out")))
+        .map(|entry| done(entry).file_name().to_string_lossy().into_owned())
+        .collect()
+}
+
+#[test]
+fn the_pack_refuses_each_wrong_input_and_leaves_no_packed_file() {
+    type Change = fn(&Path);
+    let cases: [(Change, &str); 6] = [
+        (
+            |tree| done(fs::remove_file(tree.join("programs/linux-arm64/hall"))),
+            "no program for linux-arm64: put it at programs/linux-arm64/hall",
+        ),
+        (
+            |tree| done(fs::write(tree.join("npm/bin/extra"), "")),
+            "the pack differs from npm/files.txt: expected 'no more', packed '0644 bin/extra'",
+        ),
+        (
+            |tree| replace(tree.join("npm/files.txt"), "0755 bin/linux-x64/hall\n", ""),
+            "the pack differs from npm/files.txt: expected 'no more', \
+             packed '0755 bin/linux-x64/hall'",
+        ),
+        (
+            |tree| {
+                let scripts = "{\n  \"scripts\": { \"postinstall\": \"true\" },";
+                replace(tree.join("npm/package.json"), "{", scripts);
+            },
+            "npm/package.json must have no script and no dependency",
+        ),
+        (
+            |tree| {
+                let dependency = "{\n  \"dependencies\": { \"left-pad\": \"1.3.0\" },";
+                replace(tree.join("npm/package.json"), "{", dependency);
+            },
+            "npm/package.json must have no script and no dependency",
+        ),
+        (
+            |tree| replace(tree.join("Cargo.toml"), "\nversion = ", "\nrelease = "),
+            "no version in [workspace.package] of Cargo.toml",
+        ),
+    ];
+    let home = Home::new();
+
+    // The tree with no change packs, so each refusal below comes from its own change.
+    let tree = source_tree(&home);
+    let (exit, shown) = pack(&home, &tree);
+    assert_eq!(exit, Some(0), "{shown}");
+    assert_eq!(packed(&tree).len(), 1, "{shown}");
+
+    for (change, refusal) in cases {
+        let tree = source_tree(&home);
+        change(&tree);
+        assert_eq!(
+            pack(&home, &tree),
+            (Some(1), format!("pack.sh: {refusal}\n"))
+        );
+        assert_eq!(packed(&tree), Vec::<String>::new(), "{refusal}");
+    }
+}
