@@ -1,0 +1,8 @@
+0644 LICENSE
+0644 README.md
+0755 bin/darwin-arm64/hall
+0755 bin/darwin-x64/hall
+0755 bin/hall
+0755 bin/linux-arm64/hall
+0755 bin/linux-x64/hall
+0644 package.json
