@@ -756,6 +756,7 @@ fn a_process_without_saved_inputs_starts_nothing() {
 
     let home = Home::new();
     ask::stand_ins(&home);
+    let _server = home.stop_on_drop();
     let listener = listen(&home);
     let run = Capture::start(
         &mut ask::terminal(&home, &["ask", QUESTION, "--json"]),
@@ -1536,6 +1537,7 @@ Or, to use Codex, add --codex default=5 to the same command. Codex agents can re
 fn with_no_program_ready_ask_opens_nothing_and_names_each_repair() {
     let home = Home::new();
     ask::stand_ins(&home);
+    let _server = home.stop_on_drop();
     sign(&home, "claude-auth", SIGNED_OUT);
     absent(&home, "codex");
     let repairs = "claude: not signed in. Run: claude auth login\n\
@@ -1561,6 +1563,7 @@ You need only one of them. Then run the same command again.\n"
 
     let home = Home::new();
     ask::stand_ins(&home);
+    let _server = home.stop_on_drop();
     absent(&home, "claude");
     sign(&home, "codex-login", "exit 1");
     let (exit, shown) = terminal(&home, &["ask", QUESTION, "--details"]);
@@ -1797,6 +1800,7 @@ fn a_signal_while_the_talk_opens_ends_with_stopped_not_with_the_fault() {
             scope.spawn(move || {
                 let home = Home::new();
                 ask::stand_ins(&home);
+                let _server = home.stop_on_drop();
                 let listener = listen(&home);
                 let mut args = vec!["ask", QUESTION];
                 args.extend(flags);
@@ -2256,6 +2260,7 @@ A Codex agent can read all your files, also your AGENTS.md. OpenAI and the other
 fn a_refusal_repeats_no_argument_and_no_input() {
     let home = Home::new();
     ask::stand_ins(&home);
+    let _server = home.stop_on_drop();
     sign(&home, "claude-auth", SIGNED_OUT);
     sign(&home, "codex-login", "exit 1");
     let input = home.dir().join("question");
