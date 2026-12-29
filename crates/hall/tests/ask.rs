@@ -5,9 +5,11 @@ mod ask;
 mod support;
 
 use std::fs;
+use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixDatagram;
 use std::process::{Command, Output, Stdio};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use rustix::process::{Pid, Signal, kill_process, test_kill_process};
@@ -1756,6 +1758,40 @@ fn a_signal_during_the_check_opens_no_talk_and_ends_its_program() {
         assert!(!home.path.exists(), "no home and no talk");
         assert_eq!(starts(&home), 0);
     }
+}
+
+#[test]
+fn a_signal_while_the_talk_opens_ends_with_stopped_not_with_the_fault() {
+    thread::scope(|scope| {
+        for (flags, line) in [
+            (&[][..], "Stopped."),
+            (
+                &["--details"][..],
+                "Stopped. Nothing saved is lost. Run the same command again.",
+            ),
+        ] {
+            scope.spawn(move || {
+                let home = Home::new();
+                ask::stand_ins(&home);
+                let listener = listen(&home);
+                let mut args = vec!["ask", QUESTION];
+                args.extend(flags);
+                let run = Capture::start(&mut ask::terminal(&home, &args), Stdio::piped());
+                let mut socket = accept_within(&listener);
+                let starter = fs::read_to_string(home.dir().join("ask.pid")).unwrap();
+                let starter = Pid::from_raw(starter.trim().parse().unwrap()).unwrap();
+                kill_process(starter, Signal::INT).unwrap();
+                // The client asks again for some seconds before it gives up, so it takes the
+                // signal long before the fault.
+                socket.write_all(b"not a greeting\n").unwrap();
+                let out = run.wait();
+                let shown = text(&out.stdout).replace('\r', "");
+                assert_eq!(out.status.code(), Some(1), "{shown}");
+                assert_eq!(shown, format!("Checking claude.\n{line}\n"));
+                assert_eq!(starts(&home), 0);
+            });
+        }
+    });
 }
 
 const KEY: &str = "invented-key-4815162342";

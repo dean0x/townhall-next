@@ -2,6 +2,8 @@
 
 pub(super) mod ready;
 
+use std::sync::atomic::Ordering;
+
 use hall_core::engine::{normal_form, planned_starts};
 use hall_core::entry::{SeatId, TalkId};
 use hall_core::format::Format;
@@ -73,7 +75,20 @@ pub fn run(
         new_word,
     } = match prepare(&home, door, &ask, person, show) {
         Ok(found) => found,
-        Err(response) => return response,
+        // A signal can end the start of the process, and that is no fault. The open can have
+        // reached the process, so the text does not say that no talk opened.
+        Err(mut response) => {
+            if signals.stop.load(Ordering::Relaxed) {
+                response.exit = 1;
+                response.text = if person {
+                    "Stopped."
+                } else {
+                    "Stopped. Nothing saved is lost. Run the same command again."
+                }
+                .into();
+            }
+            return response;
+        }
     };
     let Ok(format) = Format::builtin(&ask.format) else {
         return need_talk();
