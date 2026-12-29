@@ -6,7 +6,7 @@ You ask one question. Five AI agents answer it together, with your own Claude Co
 
 ## One run
 
-The question, the texts of the agents and the numbers are invented. The other lines are the words that `hall` shows.
+The install command works from version 0.4.0 on. The question, the texts of the agents and the numbers are invented. The lines with no `$` and no `>` are the words of `hall`.
 
 ```text
 $ npm install -g @dean0x/townhall
