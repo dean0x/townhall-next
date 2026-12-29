@@ -2,7 +2,10 @@
 
 mod support;
 
-use std::io::{BufRead, BufReader, Write};
+#[cfg(debug_assertions)]
+use std::io::BufReader;
+use std::io::{BufRead, Write};
+#[cfg(debug_assertions)]
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
 

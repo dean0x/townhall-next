@@ -11,7 +11,9 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink};
 use std::os::unix::net::UnixDatagram;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::process::{Command, Output, Stdio};
+#[cfg(debug_assertions)]
+use std::process::Stdio;
+use std::process::{Command, Output};
 use std::time::Duration;
 #[cfg(debug_assertions)]
 use std::time::Instant;
