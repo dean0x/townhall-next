@@ -4,7 +4,7 @@ mod support;
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -288,7 +288,15 @@ fn the_pack_refuses_each_wrong_input_and_leaves_no_packed_file() {
             "no program for linux-arm64: put it at programs/linux-arm64/hall",
         ),
         (
-            |tree| done(fs::write(tree.join("npm/bin/extra"), "")),
+            |tree| {
+                let extra = tree.join("npm/bin/extra");
+                done(fs::write(&extra, ""));
+                // The umask of the computer must not change the mode in the refusal.
+                done(fs::set_permissions(
+                    extra,
+                    fs::Permissions::from_mode(0o644),
+                ));
+            },
             "the pack differs from npm/files.txt: expected 'no more', packed '0644 bin/extra'",
         ),
         (
