@@ -45,7 +45,11 @@ pub fn stand_ins(home: &Home) {
           *"score "*)
             if [ -f "$HOME/stub/hold-score" ]; then
               touch "$HOME/stub/$$/ready"
-              sleep 15
+              held=0
+              until [ -f "$HOME/stub/go" ] || [ "$held" -ge 150 ]; do
+                sleep 0.1
+                held=$((held + 1))
+              done
             fi
             if [ -f "$HOME/stub/fail-score" ]; then
               cat "$HOME/stub/fail-score"

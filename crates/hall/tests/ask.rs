@@ -1002,6 +1002,67 @@ fn a_draw_and_too_few_votes_end_with_totals_but_only_too_few_suggests_a_new_talk
     }
 }
 
+/// The agents that `stub/hold-score` holds at their vote.
+fn waiting_agents(home: &Home) -> Vec<Pid> {
+    fs::read_dir(home.dir().join("stub"))
+        .unwrap_or_else(|error| panic!("{error}"))
+        .flatten()
+        .filter(|entry| entry.path().join("ready").is_file())
+        .filter_map(|entry| Pid::from_raw(entry.file_name().to_str()?.parse().ok()?))
+        .collect()
+}
+
+#[test]
+fn a_talk_goes_on_when_its_program_file_is_replaced_and_gone() {
+    let home = Home::new();
+    ask::stand_ins(&home);
+    let _server = home.stop_on_drop();
+    let dir = home.dir();
+    // Copies stand for the installed program and its update, so the build output stays.
+    let program = dir.join("hall");
+    let update = dir.join("update");
+    for path in [&program, &update] {
+        fs::copy(env!("CARGO_BIN_EXE_hall"), path).unwrap_or_else(|error| panic!("{error}"));
+    }
+    fs::write(dir.join("stub/hold-score"), "").unwrap_or_else(|error| panic!("{error}"));
+    let mut command = Command::new(&program);
+    ask::environment(&home, &mut command);
+    command
+        .args(["ask", QUESTION, FIVE[0], FIVE[1]])
+        .env("AI_AGENT", "")
+        .env("HALL_TEST_AGENT_MS", "25000");
+    let run = Capture::start(&mut command, Stdio::piped());
+    assert!(support::wait_within(
+        Duration::from_secs(10),
+        || waiting_agents(&home).len() == 5
+    ));
+    let server = home.server_pid();
+    assert!(server.is_some());
+
+    fs::rename(&update, &program).unwrap_or_else(|error| panic!("{error}"));
+    fs::remove_file(&program).unwrap_or_else(|error| panic!("{error}"));
+    fs::write(dir.join("stub/go"), "").unwrap_or_else(|error| panic!("{error}"));
+
+    let out = run.wait();
+    let shown = text(&out.stdout);
+    assert_eq!(out.status.code(), Some(0), "{shown}");
+    assert_eq!(home.server_pid(), server);
+    let talk = shown
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("Talk ")?
+                .split_once(',')
+                .map(|(id, _)| id)
+        })
+        .unwrap_or_else(|| panic!("{shown}"));
+    let result = home.run(&["result", talk]);
+    assert!(result.status.success(), "{}", text(&result.stderr));
+    assert!(
+        shown.ends_with(text(&result.stdout)),
+        "the runner did not end with the saved result:\n{shown}"
+    );
+}
+
 #[test]
 fn signals_end_the_agents_and_name_the_time_to_go_on() {
     for signal in [Signal::INT, Signal::TERM, Signal::HUP] {
@@ -1018,18 +1079,11 @@ fn signals_end_the_agents_and_name_the_time_to_go_on() {
             ask::terminal(&home, &args).env("HALL_TEST_AGENT_MS", "25000"),
             Stdio::piped(),
         );
-        let ready = || -> Vec<Pid> {
-            fs::read_dir(dir.join("stub"))
-                .unwrap()
-                .flatten()
-                .filter(|entry| entry.path().join("ready").is_file())
-                .filter_map(|entry| Pid::from_raw(entry.file_name().to_str()?.parse().ok()?))
-                .collect()
-        };
-        assert!(support::wait_within(Duration::from_secs(10), || ready()
-            .len()
-            == 5));
-        let agents = ready();
+        assert!(support::wait_within(
+            Duration::from_secs(10),
+            || waiting_agents(&home).len() == 5
+        ));
+        let agents = waiting_agents(&home);
         let starter = fs::read_to_string(dir.join("ask.pid")).unwrap();
         kill_process(
             Pid::from_raw(starter.trim().parse().unwrap()).unwrap(),
