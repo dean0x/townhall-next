@@ -595,6 +595,69 @@ fn a_run_by_hand_checks_what_needs_no_tag_and_says_what_it_leaves() {
     );
 }
 
+/// The answer of GitHub for an environment with these protection rules.
+fn environment(rules: &str) -> String {
+    format!("{{\"name\":\"release\",\"protection_rules\":[{rules}]}}")
+}
+
+#[test]
+fn a_release_needs_an_environment_with_a_required_reviewer() {
+    const NONE: &str = "the environment release has no required reviewer: add one in Settings";
+    const ODD: &str = "gh gave an answer that is not an environment: check the environment release";
+    const FAILED: &str = "gh could not read the environment release: if it is absent, make it";
+    const BRANCHES: &str = "{\"type\":\"branch_policy\"}";
+    let reviewed = environment(&format!(
+        "{BRANCHES},{{\"type\":\"required_reviewers\",\"reviewers\":[{{\"type\":\"User\"}}]}}"
+    ));
+    let release = Release::new("1.2.3");
+    release.set("environment", Some(&reviewed));
+    assert_eq!(release.run(&["approval"], &[]), (Some(0), String::new()));
+    assert_eq!(
+        release.calls(),
+        ["gh api repos/dean0x/townhall/environments/release"]
+    );
+
+    let no_reviewer = [
+        environment(""),
+        environment(BRANCHES),
+        environment("{\"type\":\"required_reviewers\",\"reviewers\":[]}"),
+    ];
+    let bad = [
+        String::new(),
+        "not json".to_owned(),
+        format!("{reviewed} {{}}"),
+        "[]".to_owned(),
+        "{\"name\":\"release\"}".to_owned(),
+        "{\"protection_rules\":{}}".to_owned(),
+        environment("{}"),
+        environment("{\"type\":\"required_reviewers\"}"),
+        environment("{\"type\":\"required_reviewers\",\"reviewers\":true}"),
+    ];
+    for (answers, fault) in [(&no_reviewer[..], NONE), (&bad[..], ODD)] {
+        for answer in answers {
+            release.set("environment", Some(answer));
+            refused(release.run(&["approval"], &[]), fault);
+        }
+    }
+
+    // A call that fails stops the run, with no text and with a text that would pass.
+    for answer in [None, Some(reviewed.as_str())] {
+        release.set("environment", answer);
+        release.set("refused", Some(""));
+        refused(release.run(&["approval"], &[]), FAILED);
+    }
+    // No environment: GitHub answers 404.
+    release.set(
+        "environment",
+        Some("{\"message\":\"Not Found\",\"status\":\"404\"}"),
+    );
+    refused(release.run(&["approval"], &[]), FAILED);
+
+    let workflow = done(fs::read_to_string(Path::new(REPO).join(RELEASE)));
+    let step = "        run: scripts/check-release.sh approval";
+    assert!(job(&workflow, "guard").iter().any(|line| line == step));
+}
+
 #[test]
 fn a_changed_missing_or_extra_release_file_stops_each_job() {
     const CHANGED: &str = "hall-1.2.3-x86_64-apple-darwin.tar.gz changed after the build";

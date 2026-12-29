@@ -19,6 +19,11 @@ case "${0##*/} $1 ${2-}" in
       */actions/workflows/ci.yml/runs\?*) answer runs ;;
       */commits/refs/tags/*) answer tag ;;
       */releases\?*) answer releases ;;
+      */environments/release)
+        answer environment
+        # With the file `refused`, the call fails after its text, as gh does for an error.
+        [ ! -f "$STATE/refused" ]
+        ;;
       *) exit 2 ;;
     esac
     ;;
