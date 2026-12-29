@@ -1,6 +1,6 @@
 #!/bin/sh
-# Stand-ins for the tests of the npm launcher. The name of the link selects the part: the
-# program of a system, `uname` or `readlink`.
+# Stand-ins for the tests of the npm package. The name of the link selects the part: the
+# program of a system, `uname`, `readlink` or `npm`.
 set -eu
 case ${0##*/} in
   uname)
@@ -8,6 +8,12 @@ case ${0##*/} in
       -s) echo "$SYSTEM" ;;
       -m) echo "$MACHINE" ;;
     esac
+    ;;
+  npm)
+    # Only `npm pack`: make the file in the asked folder, and give the text of PACKED.
+    while [ "$1" != --pack-destination ]; do shift; done
+    : >"$2/dean0x-townhall-0.0.0.tgz"
+    cat "$PACKED"
     ;;
   readlink)
     # Name the link itself until the count in HOPS is used up, then the file behind it.

@@ -333,3 +333,53 @@ fn the_pack_refuses_each_wrong_input_and_leaves_no_packed_file() {
         assert_eq!(packed(&tree), Vec::<String>::new(), "{refusal}");
     }
 }
+
+#[test]
+fn the_pack_reads_the_list_of_npm_10_11_and_12() {
+    let home = Home::new();
+    let tools = folder(home.dir().join("tools"));
+    done(symlink(STAND_IN, tools.join("npm")));
+    let list = done(fs::read_to_string(Path::new(REPO).join("npm/files.txt")));
+    let files: Vec<String> = list
+        .lines()
+        .filter_map(|line| line.split_once(' '))
+        .map(|(mode, name)| {
+            let mode = u32::from_str_radix(mode, 8).unwrap_or_else(|error| panic!("{error}"));
+            format!(r#"{{"path":"{name}","mode":{mode}}}"#)
+        })
+        .collect();
+    let package = format!(
+        r#"{{"filename":"dean0x-townhall-0.0.0.tgz","files":[{}]}}"#,
+        files.join(",")
+    );
+    // npm 10 and 11 give an array, npm 12 an object with the name of the package as the key.
+    for (before, after) in [("[", "]"), (r#"{"@dean0x/townhall":"#, "}")] {
+        let form = format!("{before}{package}{after}");
+        for (json, exit) in [
+            (form.clone(), 0),
+            (form.replacen(r#""mode":493"#, r#""mode":420"#, 1), 1),
+        ] {
+            let tree = source_tree(&home);
+            let answer = home.dir().join("packed.json");
+            done(fs::write(&answer, json));
+            let mut command = Command::new("/bin/sh");
+            command
+                .args(["scripts/pack.sh", "programs", "out"])
+                .env_clear()
+                .env(
+                    "PATH",
+                    format!(
+                        "{}:{}",
+                        tools.display(),
+                        std::env::var_os("PATH").unwrap_or_default().display()
+                    ),
+                )
+                .env("TMPDIR", folder(home.dir().join("tmp")))
+                .env("PACKED", &answer)
+                .current_dir(&tree);
+            let (code, shown) = Runner::new(&mut command, &home.dir()).end();
+            assert_eq!(code, Some(exit), "{before}: {shown}");
+            assert_eq!(packed(&tree).len(), usize::from(exit == 0), "{shown}");
+        }
+    }
+}

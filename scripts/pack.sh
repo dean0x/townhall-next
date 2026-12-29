@@ -55,9 +55,10 @@ if ! (cd -- "$package" && npm_config_cache="$stage/cache" npm pack --json --offl
   fail "npm pack failed"
 fi
 
-# Each line is a mode and a name, as in npm/files.txt. npm gives the mode as a number.
+# Each line is a mode and a name, as in npm/files.txt. npm gives the mode as a number. npm 10 and
+# 11 give an array with the one package, npm 12 an object with it, so `[.[]][0]` finds it in both.
 jq -r 'def octal: if . < 8 then tostring else (. / 8 | floor | octal) + (. % 8 | tostring) end;
-  .[0].files[] | "0\(.mode | octal) \(.path)"' "$stage/pack.json" | LC_ALL=C sort >"$stage/got"
+  [.[]][0].files[] | "0\(.mode | octal) \(.path)"' "$stage/pack.json" | LC_ALL=C sort >"$stage/got"
 LC_ALL=C sort -- "$root/npm/files.txt" >"$stage/want"
 if ! cmp -s "$stage/want" "$stage/got"; then
   expected=$(LC_ALL=C comm -23 "$stage/want" "$stage/got" | head -n 1)
@@ -65,6 +66,6 @@ if ! cmp -s "$stage/want" "$stage/got"; then
   fail "the pack differs from npm/files.txt: expected '${expected:-no more}', packed '${packed:-no more}'"
 fi
 
-file=$(jq -r '.[0].filename' "$stage/pack.json")
+file=$(jq -r '[.[]][0].filename' "$stage/pack.json")
 mv -- "$stage/packed/$file" "$output/$file"
 printf '%s\n' "$output/$file"
