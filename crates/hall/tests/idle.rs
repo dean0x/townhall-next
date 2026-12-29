@@ -734,15 +734,80 @@ fn ask_names_the_saved_result_if_the_process_ends_during_the_codex_check() {
     let (exit, shown) = run.end_within(Duration::from_secs(12));
     assert_eq!(exit, Some(5), "{shown}");
     let id = talk["talk"].as_str().unwrap();
-    assert_eq!(
-        shown.lines().last(),
-        Some(format!("Run hall result {id}.").as_str()),
+    assert!(
+        shown
+            .replace('\r', "")
+            .ends_with(&format!("\n{}\n", process_ended(id))),
         "{shown}"
     );
     assert!(home.server_pid().is_none());
     let result = home.run(&["result", id]);
     assert!(result.status.success(), "{}", text(&result.stderr));
     assert!(text(&result.stdout).contains("TOO_FEW"));
+}
+
+#[test]
+fn ask_says_how_to_go_on_if_the_process_stops_while_the_talk_is_open() {
+    let home = Home::new();
+    let _server = home.stop_on_drop();
+    ask::stand_ins(&home);
+    let dir = home.dir();
+    std::fs::write(dir.join("stub/hold-score"), "").unwrap();
+    let args = ["ask", "Where is the key?", "--claude", "default=5"];
+    let ask_again = || {
+        let mut command = ask::terminal(&home, &args);
+        command.env("HALL_TEST_AGENT_MS", "12000");
+        command
+    };
+    let run = support::Runner::new(&mut ask_again(), &dir);
+    let held = || {
+        std::fs::read_dir(dir.join("stub"))
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.path().join("ready").is_file())
+            .count()
+    };
+    assert!(
+        wait_within(Duration::from_secs(10), || held() == 5),
+        "{}",
+        run.text()
+    );
+    let stop = support::output(&mut ask::terminal(&home, &["serve", "--stop"]));
+    assert!(stop.status.success(), "{}", text(&stop.stdout));
+    let (exit, shown) = run.end_within(Duration::from_secs(12));
+    assert_eq!(exit, Some(5), "{shown}");
+    let db = rusqlite::Connection::open(home.path.join("hall.db")).unwrap();
+    let id: String = db
+        .query_row("SELECT id FROM talk", [], |row| row.get(0))
+        .unwrap();
+    drop(db);
+    assert!(
+        shown
+            .replace('\r', "")
+            .contains(&format!("\n{}\n", process_ended(&id))),
+        "{shown}"
+    );
+
+    let result = home.run(&["result", &id]);
+    assert_eq!(
+        text(&result.stderr),
+        format!("No result yet. Run hall watch {id}.\n")
+    );
+    std::fs::write(dir.join("stub/go"), "").unwrap();
+    let out = support::output(&mut ask_again());
+    assert!(out.status.success(), "{}", text(&out.stdout));
+    let talks: i64 = rusqlite::Connection::open(home.path.join("hall.db"))
+        .unwrap()
+        .query_row("SELECT count(*) FROM talk", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(talks, 1);
+}
+
+fn process_ended(talk: &str) -> String {
+    format!(
+        "The process in the background ended. Nothing saved is lost.\n\
+         Run hall result {talk}. If it shows no result yet, run the same command again to go on."
+    )
 }
 
 #[test]

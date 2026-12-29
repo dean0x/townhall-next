@@ -144,9 +144,14 @@ impl Runner<'_> {
     }
 
     pub(super) fn ask_missing(&self) -> Option<String> {
-        self.screen
-            .is_ask()
-            .then(|| format!("Run hall result {}.", self.talk))
+        // The runner can not ask if the talk ended, so the text is true in both cases.
+        self.screen.is_ask().then(|| {
+            format!(
+                "The process in the background ended. Nothing saved is lost.\n\
+                 Run hall result {}. If it shows no result yet, run the same command again to go on.",
+                self.talk
+            )
+        })
     }
 
     pub(super) fn due_command(&self) -> Command {
