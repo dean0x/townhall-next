@@ -279,7 +279,8 @@ impl View<'_> {
             return Ok(format!("No agent prefers another {item}.\n"));
         };
         let n = voted.checked_sub(agree).ok_or(ViewError::Row)?;
-        let prefers = by_count(n, "agent prefers", "agents prefer");
+        let agents = counted(voted, "agent");
+        let prefer = by_count(n, "prefers", "prefer");
         let choice = if n > against.ballots.len() {
             format!("other {item}s, for example this")
         } else {
@@ -288,7 +289,7 @@ impl View<'_> {
         self.person_item(
             data,
             against.option,
-            &format!("{n} of {voted} {prefers} {choice}"),
+            &format!("{n} of {agents} {prefer} {choice}"),
             false,
             note,
         )

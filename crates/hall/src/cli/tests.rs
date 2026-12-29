@@ -218,7 +218,7 @@ fn a_result_is_short_until_the_line_asks_for_the_details() {
     assert_eq!(details("result tabcd"), (false, false));
     assert_eq!(details("result tabcd --details"), (true, false));
     assert_eq!(details("result --details tabcd --json"), (true, true));
-    assert!(help().contains("\nhall result shows the result for one minute. Add --details for all points and full texts. hall why shows each entry.\n"));
+    assert!(help().contains("\nhall result shows a result to read in one minute. Add --details for all points and full texts. hall why shows each entry.\n"));
 }
 
 #[test]

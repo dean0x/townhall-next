@@ -339,6 +339,17 @@ fn a_person_sees_if_the_best_average_is_the_first_choice_of_no_agent() {
 }
 
 #[test]
+fn a_person_reads_one_agent_of_the_five_agents_with_another_choice() {
+    let mut play = decision(false);
+    play.cast(1, "score A=9 B=1 C=0");
+    for n in 2..=5 {
+        play.cast(n, "score A=0 B=8 C=0");
+    }
+    let text = show(&play, Request::ResultPerson(()));
+    assert!(text.contains("\n1 of 5 agents prefers another option:\n"));
+}
+
+#[test]
 fn a_person_sees_the_whole_answer_and_its_reasons() {
     let mut play = decision(false);
     last_vote(&mut play);
