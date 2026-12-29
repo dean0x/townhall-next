@@ -493,6 +493,36 @@ fn a_replay_gives_an_agent_no_word() {
 }
 
 #[test]
+fn a_repeat_of_a_lost_ask_whose_talk_ended_names_its_result_and_then_opens_a_new_one() {
+    let home = Home::new();
+    ask::stand_ins(&home);
+    let _server = home.stop_on_drop();
+    let args = ["ask", QUESTION, "--starts", "1"];
+    let (exit, shown) = held(&home, ask::terminal(&home, &args), "before_answer", || {
+        lose_answer(&home)
+    });
+    assert_ne!(exit, 0, "{shown}");
+    let db = rusqlite::Connection::open(home.path.join("hall.db")).unwrap();
+    let talk: String = db
+        .query_row("SELECT id FROM talk", [], |row| row.get(0))
+        .unwrap();
+    drop(db);
+    assert_eq!(terminal(&home, &["stop", &talk]).0, 0);
+    let (exit, shown) = terminal(&home, &args);
+    assert_eq!(exit, 3, "{shown}");
+    assert_eq!(
+        shown,
+        format!(
+            "Checking claude.\n{talk} ended. Run hall result {talk}. For a new talk, run the same command again.\n"
+        )
+    );
+    assert_eq!((talk_count(&home), starts(&home)), (1, 0));
+    let (exit, shown) = terminal(&home, &args);
+    assert_eq!(exit, 1, "{shown}");
+    assert_eq!((talk_count(&home), starts(&home)), (2, 1));
+}
+
+#[test]
 fn an_agent_that_opened_a_talk_reads_its_word_also_if_the_words_file_failed() {
     let home = Home::new();
     ask::stand_ins(&home);

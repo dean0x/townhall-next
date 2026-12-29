@@ -313,16 +313,21 @@ fn resume(
     if reply.exit == 0 && reply.data.is_none() && waits_for_ruling(home, door, talk) {
         return Err(ruling(talk, person));
     }
-    if word.is_some() {
-        if reply.exit == 3 {
-            return Err(Response::text(
-                3,
-                format!("{talk} ended. Run hall result {talk}. For a new talk, leave out --lead."),
-            ));
-        }
-        if reply.exit != 0 {
-            return Err(reply);
-        }
+    // Without a word this is the repeat of an open whose answer was lost, or a talk that ended a
+    // moment ago.
+    if reply.exit == 3 {
+        let new = if word.is_some() {
+            "leave out --lead"
+        } else {
+            "run the same command again"
+        };
+        return Err(Response::text(
+            3,
+            format!("{talk} ended. Run hall result {talk}. For a new talk, {new}."),
+        ));
+    }
+    if word.is_some() && reply.exit != 0 {
+        return Err(reply);
     }
     let saved: Inputs = reply
         .data
