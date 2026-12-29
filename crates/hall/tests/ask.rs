@@ -2269,7 +2269,11 @@ else : >"$HOME/seen"; echo 'codex-cli 0.999.0'; fi; exit 0"#;
         let _server = home.stop_on_drop();
         sign(&home, "claude-auth", SIGNED_OUT);
         match case {
-            "no version" => sign(&home, "codex-version", "exit 1"),
+            "no version" => sign(
+                &home,
+                "codex-version",
+                "echo 'No version here.' >&2; exit 1",
+            ),
             "two versions" => sign(&home, "codex-version", two_versions),
             _ => {
                 let codex = home.dir().join("bin/codex");
@@ -2286,6 +2290,10 @@ else : >"$HOME/seen"; echo 'codex-cli 0.999.0'; fi; exit 0"#;
         if case != "no version" {
             continue;
         }
+        assert!(
+            shown.contains("Its program reports:\n> No version here.\n"),
+            "{shown}"
+        );
         // A command that names Codex keeps its own step.
         let (exit, shown) = terminal(&home, &["ask", QUESTION, "--codex", "default=5"]);
         assert_eq!(exit, 1, "{shown}");

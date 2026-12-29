@@ -106,6 +106,7 @@ impl Runner<'_> {
             return Err(not_run(UNKNOWN, NO_START));
         };
         if let Some((_, reason)) = fault(&report) {
+            let reason = self.quoted_fault(&report, &reason);
             let why = if matches!(report.result, Err(Failure::Time)) {
                 Unchecked::Hang
             } else {
