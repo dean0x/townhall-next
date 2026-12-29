@@ -247,11 +247,29 @@ impl Commits {
         loop {
             match self.next().as_str() {
                 "queued" => open = true,
-                "before_commit" if open => return,
+                "before_commit" if open || self.is_queued_late() => return,
                 "before_commit" => self.release(),
                 _ => (),
             }
         }
+    }
+
+    /// The writer can hold at the commit of a call before the word `queued` of this call comes.
+    /// It holds for 3 s.
+    fn is_queued_late(&self) -> bool {
+        let end = Instant::now() + Duration::from_secs(1);
+        let mut queued = false;
+        while !queued {
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            self.sink.set_read_timeout(Some(left)).unwrap();
+            let mut event = [0; 64];
+            queued = matches!(self.sink.recv(&mut event), Ok(size) if &event[..size] == b"queued");
+        }
+        self.sink.set_read_timeout(Some(support::WAIT)).unwrap();
+        queued
     }
 
     /// Let each commit go on until this is true.
