@@ -411,6 +411,26 @@ fn a_person_sees_one_late_agent_and_only_counts_the_previous_round() {
 }
 
 #[test]
+fn a_person_sees_no_late_line_in_a_step_that_asks_only_one_agent() {
+    let due = serde_json::from_value::<Due>(json!({
+        "run":0,"step":1,"lap":1,"name":"answers","kind":"discuss","asked":1,
+        "holding":[2],"seats":[2],"ruling":false,"order":0,"next":"",
+        "last_closed":null,"no_answer":[]
+    }))
+    .unwrap();
+    let mut progress = Progress::default();
+    let start = Instant::now();
+    let mut at = |seconds| {
+        progress
+            .person_news(&due, start + Duration::from_secs(seconds))
+            .unwrap_or_else(|error| panic!("{}", error.text))
+    };
+    assert_eq!(at(0).as_deref(), Some("The agents discuss answers."));
+    assert_eq!(at(30), None);
+    assert_eq!(at(65), None);
+}
+
+#[test]
 fn the_stop_log_names_the_whole_talk_when_its_limit_comes_first() {
     with_runner(|runner| {
         runner.screen = Screen::Ask {

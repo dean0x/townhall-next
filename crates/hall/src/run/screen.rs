@@ -72,6 +72,7 @@ impl Progress {
         let act = (due.run, due.step, due.lap);
         if let Some(shown) = self.shown.filter(|_| self.act == act) {
             if let [seat] = due.holding.as_slice()
+                && due.holding.len() < self.asked
                 && !self.said_late
                 && now.saturating_duration_since(shown) >= LONG_STEP
             {
