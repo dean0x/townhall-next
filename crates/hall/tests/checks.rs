@@ -1,8 +1,9 @@
-//! The check of the workflows and the public texts, on scratch copies of the files that it reads.
+//! The scripts that the workflows run: what each check refuses.
 
 mod support;
 
 use std::fs;
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -213,6 +214,47 @@ fn the_workflow_check_drops_no_pass_in_silence() {
             "check-workflows.sh: the line of the report link is gone, so remove its pass from this \
              script: SECURITY.md\n"
                 .to_owned()
+        )
+    );
+}
+
+#[test]
+fn the_install_check_refuses_another_package_before_it_starts() {
+    const USE: &str = "check-install.sh: use: scripts/check-install.sh <packed file, or \
+                       @dean0x/townhall@VERSION>\n";
+    let home = Home::new();
+    // With no npm in the path, a script that goes on by a fault can install nothing.
+    let tools = home.dir().join("tools");
+    done(fs::create_dir(&tools));
+    for tool in ["basename", "dirname", "grep"] {
+        done(symlink(format!("/usr/bin/{tool}"), tools.join(tool)));
+    }
+    let run = |arguments: &[&str]| {
+        let mut command = Command::new("/bin/sh");
+        command
+            .arg(Path::new(REPO).join("scripts/check-install.sh"))
+            .args(arguments)
+            .env_clear()
+            .env("PATH", &tools)
+            .current_dir(home.dir());
+        Runner::new(&mut command, &home.dir()).end()
+    };
+    for arguments in [
+        &[][..],
+        &["townhall@1.0.0"],
+        &["@dean0x/townhall"],
+        &["@dean0x/townhall@latest"],
+        &["@dean0x/townhall@1.0.0 --foreground-scripts"],
+        &["@dean0x/townhall@1.0.0\n@other/name@1.0.0"],
+        &["@dean0x/townhall@1.0.0", "more"],
+    ] {
+        assert_eq!(run(arguments), (Some(1), USE.to_owned()), "{arguments:?}");
+    }
+    assert_eq!(
+        run(&["gone.tgz"]),
+        (
+            Some(1),
+            "check-install.sh: no such packed file: gone.tgz\n".to_owned()
         )
     );
 }
