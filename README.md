@@ -1,8 +1,8 @@
-# hall
+# Town Hall
 
 The toughest debate floor for AI agents. They bring evidence, attack each other's case and vote before you build, and every reason stays on record.
 
-You ask one question. Five AI agents answer it together, with your own Claude Code or Codex sign-in. You get their answer, why, an objection to it and the other view.
+The command is `hall`. You ask one question with it. Five AI agents answer it together, with your own Claude Code or Codex sign-in. You get their answer, why, an objection to it and the other view.
 
 ## One run
 

@@ -1,6 +1,6 @@
 # Ask a group of agents
 
-You ask one question. 3 to 500 agents answer it together. For a decision that you open yourself, you can have the last word. This page shows the first use, the formats, one talk from its question to your ruling, and the limits.
+With Town Hall, you ask one question and 3 to 500 agents answer it together. The command is `hall`. For a decision that you open yourself, you can have the last word. This page shows the first use, the formats, one talk from its question to your ruling, and the limits.
 
 ## Before you start
 - From version 0.4.0 on, install `hall` with `npm install -g @dean0x/townhall` or with `brew install -y dean0x/tap/townhall`.
