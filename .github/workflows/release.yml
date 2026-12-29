@@ -1,0 +1,149 @@
+name: Release
+
+# A push of a tag vX.Y.Z releases from dean0x/townhall, after two approvals. A run by hand tries
+# the jobs that write nothing. scripts/check-release.sh makes each decision. This file name and
+# the environment of `publish` are part of the trusted publisher on npm.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  guard:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      version: ${{ steps.guard.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Check what this run may do
+        id: guard
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          version=$(scripts/check-release.sh guard)
+          echo "version=$version" >>"$GITHUB_OUTPUT"
+
+  build:
+    needs: guard
+    permissions:
+      contents: read
+    uses: ./.github/workflows/build.yml
+
+  check:
+    needs: [guard, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: npm-package
+          path: release
+      - name: Check the list of files and their sums
+        env:
+          VERSION: ${{ needs.guard.outputs.version }}
+          SUMS: ${{ needs.build.outputs.sums }}
+        run: scripts/check-release.sh files release "$VERSION"
+
+  # It runs no code of this repository. It signs the sums that the build job gave.
+  attest:
+    needs: [guard, build, check]
+    if: github.event_name == 'push' && github.repository == 'dean0x/townhall' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      id-token: write
+      attestations: write
+    steps:
+      - name: Write the sums of the build
+        env:
+          SUMS: ${{ needs.build.outputs.sums }}
+        run: printf '%s\n' "$SUMS" >"$RUNNER_TEMP/sums"
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: ${{ runner.temp }}/sums
+
+  release:
+    needs: [guard, build, attest]
+    if: github.event_name == 'push' && github.repository == 'dean0x/townhall' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: release
+    permissions:
+      contents: write
+      attestations: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: npm-package
+          path: release
+      - name: Make the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.guard.outputs.version }}
+          SUMS: ${{ needs.build.outputs.sums }}
+        run: scripts/check-release.sh release release "$VERSION"
+
+  # No token of npm: npm takes the identity of this job.
+  publish:
+    needs: [guard, build, release]
+    if: github.event_name == 'push' && github.repository == 'dean0x/townhall' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+      attestations: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: npm-package
+          path: release
+      - name: Publish the npm package
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.guard.outputs.version }}
+          SUMS: ${{ needs.build.outputs.sums }}
+        run: scripts/check-release.sh publish release "$VERSION"
+
+  install:
+    needs: [guard, publish]
+    if: github.event_name == 'push' && github.repository == 'dean0x/townhall' && startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: read
+    uses: ./.github/workflows/install.yml
+    with:
+      package: "@dean0x/townhall@${{ needs.guard.outputs.version }}"
+
+  # A run by hand installs the package that this run built.
+  try-install:
+    needs: check
+    if: github.event_name == 'workflow_dispatch'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/install.yml

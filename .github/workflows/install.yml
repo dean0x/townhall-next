@@ -26,7 +26,7 @@ jobs:
       matrix:
         runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-latest, macos-15-intel]
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 15
+    timeout-minutes: 20
     env:
       PACKAGE: ${{ inputs.package }}
     steps:
@@ -42,7 +42,8 @@ jobs:
         with:
           name: npm-package
           path: npm-package
-      # A run by hand names a published version only. The script checks the form of the name.
+      # A run by hand names a published version only. The scripts check the form of the name. A
+      # version that was published a moment ago can be absent from npm for some time.
       - name: Install and use the package
         shell: bash
         run: |
@@ -51,5 +52,7 @@ jobs:
           elif [[ $PACKAGE == *.tgz ]]; then
             echo "Give a published version, as @dean0x/townhall@0.4.0."
             exit 1
+          else
+            scripts/check-release.sh wait "$PACKAGE"
           fi
           scripts/check-install.sh "$PACKAGE"

@@ -131,3 +131,5 @@ jobs:
           name: npm-package
           path: release
           if-no-files-found: error
+          # A release job can start again for 30 days, and needs these same files.
+          retention-days: 30
