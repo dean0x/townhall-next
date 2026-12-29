@@ -23,6 +23,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Check the workflows and the public texts
+        run: scripts/check-workflows.sh
       - name: Install the toolchain of rust-toolchain.toml
         run: rustup toolchain install
       # Only main saves, so a pull request can not fill or change the cache of others.
