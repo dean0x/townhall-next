@@ -2,11 +2,13 @@
 # The decisions of a release: what a run may do, what its files are, and what exists already.
 #
 # Use: scripts/check-release.sh guard
+#      scripts/check-release.sh approval
 #      scripts/check-release.sh files FOLDER VERSION
 #      scripts/check-release.sh release FOLDER VERSION
 #      scripts/check-release.sh publish FOLDER VERSION
 #      scripts/check-release.sh wait @dean0x/townhall@VERSION
-# `guard` prints the version of this commit. `files`, `release` and `publish` take the sums of
+# `guard` prints the version of this commit. `approval` stops if the environment `release` has no
+# required reviewer. `files`, `release` and `publish` take the sums of
 # the build from SUMS. Only `release` and `publish` write, and only for a pushed tag.
 # It needs git, gh, npm, jq, openssl and shasum.
 set -eu
@@ -96,6 +98,21 @@ guard() {
     *) fail "ci of this commit on main is not green: a run failed, or is not done" ;;
   esac
   printf '%s\n' "$version"
+}
+
+# GitHub makes an environment that a job names and that is absent, with no rule. Then `release`
+# and `publish` would write with no approval. The token of the run needs `actions: read`.
+approval() {
+  settings="in Settings > Environments of $repository, then start this job again"
+  found=$(gh api "repos/$repository/environments/release") ||
+    fail "gh could not read the environment release: if it is absent, make it with a required reviewer $settings"
+  state=$(answer "$found" '.protection_rules
+    | if type == "array" and all(.[]; .type | type == "string") then . else error("no list") end
+    | [.[] | select(.type == "required_reviewers") | .reviewers
+      | if type == "array" then .[] else error("no list") end]
+    | if length > 0 then "set" else "none" end') ||
+    fail "gh gave an answer that is not an environment: check the environment release and its required reviewer $settings"
+  [ "$state" = set ] || fail "the environment release has no required reviewer: add one $settings"
 }
 
 # The folder has exactly the release files, with the bytes that the build summed.
@@ -241,9 +258,10 @@ wait_for_npm() {
 
 case "${1:-} $#" in
   'guard 1') guard ;;
+  'approval 1') approval ;;
   'files 3') files "$2" "$3" ;;
   'release 3') release "$2" "$3" ;;
   'publish 3') publish "$2" "$3" ;;
   'wait 2') wait_for_npm "$2" ;;
-  *) fail "use: scripts/check-release.sh guard | files|release|publish FOLDER VERSION | wait $package@VERSION" ;;
+  *) fail "use: scripts/check-release.sh guard | approval | files|release|publish FOLDER VERSION | wait $package@VERSION" ;;
 esac

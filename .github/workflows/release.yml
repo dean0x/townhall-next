@@ -32,6 +32,11 @@ jobs:
         run: |
           version=$(scripts/check-release.sh guard)
           echo "version=$version" >>"$GITHUB_OUTPUT"
+      - name: Check that the release waits for an approval
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/check-release.sh approval
 
   build:
     needs: guard
