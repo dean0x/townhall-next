@@ -850,8 +850,12 @@ impl Runner<'_> {
             } else {
                 ""
             };
+            // A command that named no program has no Codex to leave out.
+            let without = self.screen.claude_step().unwrap_or_else(|| {
+                "To run without Codex, add --no-codex to the same command.".into()
+            });
             text.push_str(&format!(
-                "\nA Codex agent can read each file that your user can read{more}. What it reads can go to OpenAI and to the other agents.\nYour private AGENTS.md reaches it.\nTo run without Codex, add --no-codex to the same command."
+                "\nA Codex agent can read each file that your user can read{more}. What it reads can go to OpenAI and to the other agents.\nYour private AGENTS.md reaches it.\n{without}"
             ));
         }
     }

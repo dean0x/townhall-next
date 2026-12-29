@@ -780,7 +780,7 @@ fn a_full_review_fits_on_its_cards() {
     // A text can have eight lines, and each line has its mark.
     let size = card.chars().count();
     assert!(size > 40_000 && size < 46_000, "{size}");
-    assert!(card.contains(SAME_LINES), "{card}");
+    assert!(card.contains(&same_lines("A=C")), "{card}");
     play.cast(13, &filled(&card, "Each one needs a source."));
 }
 
@@ -854,9 +854,16 @@ fn a_card_with_the_longest_texts_is_not_larger_than_the_checker_says() {
     }
 }
 
-const SAME_LINES: &str = "If two findings say the same in other words, add --same A=C to the line with the numbers. Give them the same number.
+/// The two lines of the vote card, with these letters in the example.
+fn same_lines(example: &str) -> String {
+    format!(
+        "If two findings say the same in other words, add --same {example} to the line with the numbers. Give them the same number.
 Findings with a different cause or a different place are not the same.
-";
+"
+    )
+}
+
+const TWO_FINDINGS: &str = "finding\nPage 2 has no source.\n---\nfinding\nPage 3 has no date.";
 
 /// The card of the first reviewer at the vote: the one for an agent with no command, and the one
 /// with commands.
@@ -864,29 +871,48 @@ fn vote_cards(play: &mut Play) -> [String; 2] {
     [read(play, 1), pages(play, 1).concat()]
 }
 
+/// A talk in which the first reviewer wrote these findings and all reviewers vote next.
+fn at_vote(source: &str, findings: &str) -> Play {
+    let mut play = play(source, 4, &[]);
+    play.cast(1, findings);
+    while at(&play).0 < 3 {
+        for n in due(&play) {
+            play.cast(n, "pass");
+        }
+    }
+    play
+}
+
 #[test]
 fn only_a_vote_that_takes_the_same_findings_asks_for_them() {
-    let at_vote = |source, findings: &str| {
-        let mut play = play(source, 4, &[]);
-        play.cast(1, findings);
-        while at(&play).0 < 3 {
-            for n in due(&play) {
-                play.cast(n, "pass");
-            }
-        }
-        play
-    };
-    let two = "finding\nPage 2 has no source.\n---\nfinding\nPage 3 has no date.";
     let mut review = at_vote(REVIEW, "finding\nPage 2 has no source.");
     for card in vote_cards(&mut review) {
         assert!(!card.contains("--same"), "{card}");
     }
     let without = REVIEW.replace(", same = true", "");
-    let mut old = at_vote(&without, two);
-    let mut new = at_vote(REVIEW, two);
+    let mut old = at_vote(&without, TWO_FINDINGS);
+    let mut new = at_vote(REVIEW, TWO_FINDINGS);
     for (old, new) in vote_cards(&mut old).into_iter().zip(vote_cards(&mut new)) {
-        assert_eq!(new.matches(SAME_LINES).count(), 1, "{new}");
+        let lines = same_lines("A=B");
+        assert_eq!(new.matches(&lines).count(), 1, "{new}");
         // The two lines are all that the key adds.
-        assert!(new.replace(SAME_LINES, "") == old, "{new}\n{old}");
+        assert!(new.replace(&lines, "") == old, "{new}\n{old}");
     }
+}
+
+#[test]
+fn the_example_of_the_same_findings_has_letters_of_its_card() {
+    let three = format!("{TWO_FINDINGS}\n---\nfinding\nPage 4 has no author.");
+    for (findings, example) in [(three.as_str(), "A=C"), (TWO_FINDINGS, "A=B")] {
+        for card in vote_cards(&mut at_vote(REVIEW, findings)) {
+            assert_eq!(card.matches(&same_lines(example)).count(), 1, "{card}");
+        }
+    }
+    // The hall takes the example of the card with two findings, as the card gives it.
+    let mut review = at_vote(REVIEW, TWO_FINDINGS);
+    let card = read(&mut review, 1);
+    let (_, rest) = card.split_once("add --same ").unwrap();
+    let (example, _) = rest.split_once(' ').unwrap();
+    let vote = filled(&card, "Both are small.");
+    review.cast(1, &vote.replacen('\n', &format!(" --same {example}\n"), 1));
 }

@@ -1517,11 +1517,18 @@ fn template(view: &View<'_>, card: &Card<'_>, def: &Step) -> Result<Template, Vi
         Form::Score {
             on, reason, same, ..
         } => {
-            // One item has no other one to be the same as.
-            if *same && card.plan.options.len() > 1 {
+            // The example names two letters of this card. One item has no other one to be the
+            // same as.
+            let options = &card.plan.options;
+            if *same
+                && let Some(first) = options.first()
+                && let Some(other) = options.get(2).or_else(|| options.get(1))
+            {
                 writeln!(
                     hint,
-                    "If two {on}s say the same in other words, add --same A=C to the line with the numbers. Give them the same number.\n{}s with a different cause or a different place are not the same.",
+                    "If two {on}s say the same in other words, add --same {}={} to the line with the numbers. Give them the same number.\n{}s with a different cause or a different place are not the same.",
+                    first.label,
+                    other.label,
                     capital(on)
                 )?;
             }

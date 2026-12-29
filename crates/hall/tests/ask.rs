@@ -1808,6 +1808,25 @@ claude: not signed in. Run: claude auth login\n\
 Then run the same command again.\n";
 
 #[test]
+fn the_log_of_a_codex_that_the_hall_took_names_the_step_for_claude_code() {
+    let without = "To run without Codex, add --no-codex to the same command.";
+    for (flags, took) in [(&[][..], true), (&["--codex", "default=5"][..], false)] {
+        let home = Home::new();
+        ask::stand_ins(&home);
+        let _server = home.stop_on_drop();
+        sign(&home, "claude-auth", SIGNED_OUT);
+        let args = [&["ask", QUESTION, "--details", "--starts", "1"][..], flags].concat();
+        let (exit, shown) = terminal(&home, &args);
+        assert_eq!(exit, 1, "{shown}");
+        let last = if took { TOOK_CODEX } else { without };
+        let wanted = format!("\nYour private AGENTS.md reaches it.\n{last}");
+        assert!(shown.contains(&wanted), "{shown}");
+        assert_eq!(shown.contains("--no-codex"), !took, "{shown}");
+        assert_eq!(shown.contains("The hall took Codex"), took, "{shown}");
+    }
+}
+
+#[test]
 fn a_codex_that_the_hall_took_offers_claude_code_when_its_check_fails() {
     let two_versions = r#"if [ -f "$HOME/seen" ]; then echo 'codex-cli 0.998.0'
 else : >"$HOME/seen"; echo 'codex-cli 0.999.0'; fi; exit 0"#;
