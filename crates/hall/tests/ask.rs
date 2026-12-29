@@ -938,6 +938,208 @@ fn the_log_shows_the_real_cap_and_the_folder_choice() {
     assert_eq!(starts(&home), 1);
 }
 
+const BOTH: [&str; 4] = ["--claude", "default=3", "--codex", "default=2"];
+
+fn switch(home: &Home, name: &str) {
+    fs::write(home.dir().join("stub").join(name), "").unwrap_or_else(|error| panic!("{error}"));
+}
+
+/// The talk that a screen in the log form names.
+fn log_talk(shown: &str) -> &str {
+    shown
+        .split_once("\nTalk ")
+        .and_then(|(_, rest)| rest.split_once(','))
+        .unwrap_or_else(|| panic!("No talk: {shown}"))
+        .0
+}
+
+#[test]
+fn ask_goes_on_without_one_agent_of_five_and_the_result_says_that_it_is_absent() {
+    let home = Home::new();
+    ask::stand_ins(&home);
+    let _server = home.stop_on_drop();
+    switch(&home, "fail-s2");
+    let (exit, shown) = agent(&home, &["ask", QUESTION, FIVE[0], FIVE[1]]);
+    assert_eq!(exit, 0, "{shown}");
+    assert!(
+        shown
+            .contains("\ns2 gave no answer after 3 tries. This step goes on with 4 of 5 agents.\n"),
+        "{shown}"
+    );
+    assert!(!shown.contains("No agent of"), "{shown}");
+    let (exit, result) = terminal(&home, &["result", log_talk(&shown)]);
+    assert_eq!(exit, 0, "{result}");
+    assert!(result.contains("4 of 5 agents voted."), "{result}");
+    let (exit, details) = terminal(&home, &["result", log_talk(&shown), "--details"]);
+    assert_eq!(exit, 0, "{details}");
+    for line in [
+        "No answer in step 1 (facts): s2. The lead saved this for s2.\n",
+        "No answer in step 5 (last vote): s2.\n",
+    ] {
+        assert!(details.contains(line), "{details}");
+    }
+}
+
+#[test]
+fn a_person_reads_one_line_for_an_agent_that_the_talk_goes_on_without() {
+    let home = Home::new();
+    ask::stand_ins(&home);
+    let _server = home.stop_on_drop();
+    switch(&home, "fail-s2");
+    let (exit, shown) = terminal(&home, &["ask", QUESTION]);
+    assert_eq!(exit, 0, "{shown}");
+    assert!(
+        shown.contains("\nThis step goes on without Agent 2, with 4 of 5 agents.\n"),
+        "{shown}"
+    );
+    assert_eq!(
+        shown.matches("Agent 2 gave no answer").count(),
+        1,
+        "{shown}"
+    );
+    assert!(shown.contains("4 of 5 answered. "), "{shown}");
+    assert!(shown.contains("4 of 5 agents voted."), "{shown}");
+}
+
+#[test]
+fn ask_goes_on_if_most_agents_answered_and_one_program_gave_nothing() {
+    let home = Home::new();
+    ask::stand_ins(&home);
+    let _server = home.stop_on_drop();
+    switch(&home, "fail-s4");
+    switch(&home, "fail-s5");
+    let mut args = vec!["ask", QUESTION];
+    args.extend(BOTH);
+    let (exit, shown) = agent(&home, &args);
+    assert_eq!(exit, 0, "{shown}");
+    // Either seat can fail its last try first.
+    for seat in ["s4", "s5"] {
+        let line = format!("\n{seat} gave no answer after 3 tries. This step goes on with ");
+        assert!(shown.contains(&line), "{shown}");
+    }
+    for left in ["4 of 5 agents.\n", "3 of 5 agents.\n"] {
+        assert!(
+            shown.contains(&format!("This step goes on with {left}")),
+            "{shown}"
+        );
+    }
+}
+
+#[test]
+fn ask_stops_if_three_of_five_agents_give_no_answer() {
+    let home = Home::new();
+    ask::stand_ins(&home);
+    let _server = home.stop_on_drop();
+    for name in ["fail-s3", "fail-s4", "fail-s5"] {
+        switch(&home, name);
+    }
+    let (exit, shown) = agent(&home, &["ask", QUESTION, FIVE[0], FIVE[1]]);
+    assert_eq!(exit, 1, "{shown}");
+    let talk = log_talk(&shown);
+    assert!(
+        shown.contains(&format!(
+            "\nNo answer after 3 tries: s3, s4, s5.\n\
+2 of 5 agents answered this step. The hall goes on by itself only if more than half answer.\n\
+{talk} is open, and nothing saved is lost.\n\
+Step 1 (facts) ends in "
+        )),
+        "{shown}"
+    );
+    assert!(!shown.contains("No agent of"), "{shown}");
+    assert!(!shown.contains("hall silent"), "{shown}");
+    assert!(!shown.contains("goes on with"), "{shown}");
+
+    let (exit, shown) = terminal(&home, &["ask", QUESTION]);
+    assert_eq!(exit, 1, "{shown}");
+    assert!(
+        shown.contains("\n2 of 5 agents answered this step. The hall goes on by itself only if more than half answer.\nThe answers so far count for the next "),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("\nAfter that, the question can start from zero.\n"),
+        "{shown}"
+    );
+    assert!(!shown.contains("can not work"), "{shown}");
+}
+
+#[test]
+fn ask_stops_at_exactly_half_and_the_named_commands_let_the_step_go_on() {
+    let home = Home::new();
+    ask::stand_ins(&home);
+    let _server = home.stop_on_drop();
+    let broken = ["s4", "s5", "s6"];
+    for seat in broken {
+        switch(&home, &format!("fail-{seat}"));
+    }
+    let args = ["ask", QUESTION, "--claude", "default=6"];
+    let (exit, shown) = terminal(&home, &args);
+    assert_eq!(exit, 1, "{shown}");
+    let talk = shown
+        .split_once("\nhall silent ")
+        .and_then(|(_, rest)| rest.split_once(' '))
+        .unwrap_or_else(|| panic!("No command: {shown}"))
+        .0;
+    assert!(
+        shown.contains(&format!(
+            "\n3 of 6 agents answered this step. The hall goes on by itself only if more than half answer.\n\
+To let this step go on without the others, run these commands, then run the same command again:\n\
+hall silent {talk} s4\nhall silent {talk} s5\nhall silent {talk} s6\n"
+        )),
+        "{shown}"
+    );
+    for seat in broken {
+        let (exit, saved) = terminal(&home, &["silent", talk, seat]);
+        assert_eq!(exit, 0, "{saved}");
+        fs::remove_file(home.dir().join(format!("stub/fail-{seat}"))).unwrap();
+    }
+    let (exit, shown) = terminal(&home, &args);
+    assert_eq!(exit, 0, "{shown}");
+    assert_eq!(talk_count(&home), 1);
+}
+
+#[test]
+fn ask_keeps_its_own_text_if_another_seat_has_a_refused_answer() {
+    let home = Home::new();
+    ask::stand_ins(&home);
+    let _server = home.stop_on_drop();
+    switch(&home, "junk-s3");
+    switch(&home, "fail-s4");
+    switch(&home, "fail-s5");
+    let mut args = vec!["ask", QUESTION];
+    args.extend(BOTH);
+    let (exit, shown) = agent(&home, &args);
+    assert_eq!(exit, 1, "{shown}");
+    assert!(
+        shown
+            .contains("\nNo agent of codex could work: s4, s5.\n2 of 5 agents answered this step."),
+        "{shown}"
+    );
+    assert!(!shown.contains("No agent of claude"), "{shown}");
+    assert!(!shown.contains("without these seats"), "{shown}");
+}
+
+#[test]
+fn run_still_ends_if_one_agent_of_five_gives_no_answer() {
+    let home = Home::new();
+    ask::stand_ins(&home);
+    let _server = home.stop_on_drop();
+    let id = open_for_ruling(&home, QUESTION);
+    switch(&home, "fail-s2");
+    let (exit, shown) = terminal(&home, &["run", &id, "--claude", "default=5"]);
+    assert_eq!(exit, 1, "{shown}");
+    assert!(
+        shown.contains(&format!(
+            "\nNo agent of claude could work: s2.\n{id} is open, and nothing saved is lost.\n"
+        )),
+        "{shown}"
+    );
+    assert!(
+        shown.contains(&format!("\nhall silent {id} s2\n")),
+        "{shown}"
+    );
+    assert!(!shown.contains("goes on with"), "{shown}");
+}
+
 #[test]
 fn a_program_limit_marks_the_program_text_and_names_the_step_limit() {
     let report = format!(

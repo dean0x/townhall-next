@@ -53,6 +53,7 @@ impl Screen {
 
 pub(super) enum Stopped {
     Signal,
+    /// The programs of which no asked agent answered. It can be none.
     Programs(Vec<Program>),
 }
 
@@ -335,15 +336,90 @@ impl Runner<'_> {
             .collect()
     }
 
-    pub(super) fn broken_log(&self, broken: &[(Program, &[SeatId])]) -> Response {
-        Response::text(
-            1,
+    /// Say that the step does not wait for a seat whose program failed each try.
+    pub(super) fn say_goes_on(&mut self, i: usize, asked: usize) {
+        if !self.gets_line(i) {
+            return;
+        }
+        let told = self.seats.iter().filter(|seat| seat.told).count();
+        let left = asked.saturating_sub(told);
+        let name = self.agent_name(i);
+        let line = if self.screen.person() {
+            format!("This step goes on without {name}, with {left} of {asked} agents.")
+        } else {
+            let tries = self.seats[i].tries;
             format!(
-                "{}{} is open, and nothing saved is lost.",
-                Self::broken_lines(broken),
+                "{name} gave no answer after {tries} tries. This step goes on with {left} of {asked} agents."
+            )
+        };
+        (self.show)(&line);
+    }
+
+    /// The end of `ask` if the step waits for a program that does not work, and half or fewer of
+    /// the asked agents answered.
+    pub(super) fn ask_stop(&mut self, due: &Due, broken: &[(Program, &[SeatId])]) -> Response {
+        let Some((answered, asked)) = due.answered() else {
+            return Response::text(5, crate::wire::INCOMPATIBLE);
+        };
+        // A due seat was asked and did not answer.
+        let gave_none = |program| {
+            answered == 0
+                || self
+                    .seats
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, seat)| self.models[seat.model].tool.program == program)
+                    .all(|(i, _)| seat_at(i).is_some_and(|name| due.seats.contains(&name)))
+        };
+        let person = self.screen.person();
+        let mut text = String::new();
+        let mut down = Vec::new();
+        for &(program, seats) in broken {
+            let none = gave_none(program);
+            if none {
+                down.push(program);
+            }
+            if person {
+                continue;
+            }
+            if none {
+                text.push_str(&Self::broken_lines(&[(program, seats)]));
+            } else {
+                let tries = self.retries + 1;
+                let seats = seat_list(seats);
+                text.push_str(&format!("No answer after {tries} tries: {seats}.\n"));
+            }
+        }
+        if answered > 0 {
+            text.push_str(&format!(
+                "{answered} of {asked} agents answered this step. The hall goes on by itself only if more than half answer.\n"
+            ));
+        }
+        if !person {
+            text.push_str(&format!(
+                "{} is open, and nothing saved is lost.\n",
                 self.talk
-            ),
-        )
+            ));
+        }
+        // No step needs more than two answers or half of them, so here `hall silent` ends no talk.
+        if answered >= 2 && answered * 2 >= asked {
+            let (is_many, commands) = self.silent_commands(broken);
+            let run = if is_many {
+                "run this command for each of them"
+            } else {
+                "run these commands"
+            };
+            text.push_str(&format!(
+                "To let this step go on without the others, {run}, then run the same command again:\n{commands}"
+            ));
+            if !person {
+                text.push_str(
+                    "Without a terminal, add --lead and the lead word to each hall silent.",
+                );
+            }
+        }
+        self.stopped = Some(Stopped::Programs(down));
+        Response::text(1, text.trim_end())
     }
 
     pub(super) fn finish_ask(&mut self, response: &mut Response, missing: &Result<u64, Error>) {
@@ -405,14 +481,14 @@ impl Runner<'_> {
             ));
         }
         let next = match stop {
-            Stopped::Signal => "After that, the question can start from zero.".to_owned(),
-            Stopped::Programs(programs) => {
+            Stopped::Programs(programs) if !programs.is_empty() => {
                 let names: Vec<_> = programs.iter().map(|program| program.name()).collect();
                 format!(
                     "If {} can not work again until then, the question can start from zero.",
                     names.join(" and ")
                 )
             }
+            _ => "After that, the question can start from zero.".to_owned(),
         };
         Some(format!(
             "The answers so far count for the next {min} min. Run the same command in this time to go on.\n{next}"

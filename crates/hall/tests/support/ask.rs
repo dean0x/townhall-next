@@ -59,6 +59,14 @@ pub fn stand_ins(home: &Home) {
         esac
         seat=${lines%%"#,
     ).replace(
+        "id=${lines#*",
+        r#"[ ! -f "$HOME/stub/fail-$seat" ] || exit 3
+        if [ -f "$HOME/stub/junk-$seat" ]; then
+          printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"junk"}'
+          exit 0
+        fi
+        id=${lines#*"#,
+    ).replace(
         "add \"${line//NUMBER/3}\" 1",
         r#"if [ -f "$HOME/stub/draw" ]; then line=${line/B=NUMBER/B=9}; fi
         if [ -f "$HOME/stub/fail-last" ]; then

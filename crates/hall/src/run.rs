@@ -222,6 +222,14 @@ struct Due {
     outcome: Option<Outcome>,
 }
 
+impl Due {
+    /// The asked agents of this step that answered, and the number that it asked.
+    fn answered(&self) -> Option<(usize, usize)> {
+        let asked = self.asked?;
+        Some((asked.checked_sub(self.seats.len())?, asked))
+    }
+}
+
 /// Why a try failed.
 enum Cause {
     /// The program did not start, or it ended with an error.
@@ -954,7 +962,8 @@ impl Runner<'_> {
 
     /// Tell the hall which seats give no answer for this act, so that the step does not wait for
     /// them. Return true if a call went out. If a program is out of order and the step waits for
-    /// it, this is the end of the runner, but only after the other seats had their time.
+    /// it, this is the end of the runner, but only after the other seats had their time. `ask`
+    /// goes on without such a seat if more than half of the asked agents answered.
     fn say_silent(&mut self, due: &Due) -> Step<bool> {
         let at = At {
             run: due.run,
@@ -966,6 +975,10 @@ impl Runner<'_> {
             (Program::Claude, self.health(Program::Claude, due)?),
             (Program::Codex, self.health(Program::Codex, due)?),
         ];
+        let most = due
+            .answered()
+            .is_some_and(|(answered, asked)| answered * 2 > asked);
+        let goes_on = due.asked.filter(|_| self.screen.is_ask() && most);
         let mut sent = false;
         let mut waits = false;
         for &name in &due.seats {
@@ -979,7 +992,8 @@ impl Runner<'_> {
             let works = programs
                 .iter()
                 .any(|(other, health)| *other == program && matches!(health, Health::Works));
-            if !seat.barred && seat.is_broken(self.retries) && !works {
+            let broken = !seat.barred && seat.is_broken(self.retries) && !works;
+            if broken && goes_on.is_none() {
                 continue;
             }
             let Some(lock) = self.lock_ended(name, due)? else {
@@ -1002,6 +1016,9 @@ impl Runner<'_> {
             }
             self.seats[index(name)].told = true;
             sent = true;
+            if let Some(asked) = goes_on.filter(|_| broken && reply.exit == 0) {
+                self.say_goes_on(index(name), asked);
+            }
         }
         let early = programs
             .iter()
@@ -1018,20 +1035,8 @@ impl Runner<'_> {
             .collect();
         let holds = |seat: &SeatId| due.holding.contains(seat);
         if broken.iter().any(|(_, seats)| seats.iter().any(holds)) {
-            if self.screen.is_ask()
-                && due
-                    .seats
-                    .iter()
-                    .all(|seat| broken.iter().any(|(_, names)| names.contains(seat)))
-            {
-                self.stopped = Some(Stopped::Programs(
-                    broken.iter().map(|&(program, _)| program).collect(),
-                ));
-                return Err(if self.screen.person() {
-                    Response::text(1, "")
-                } else {
-                    self.broken_log(&broken)
-                });
+            if self.screen.is_ask() {
+                return Err(self.ask_stop(due, &broken));
             }
             return Err(self.out_of_order(&broken));
         }
@@ -1073,21 +1078,13 @@ impl Runner<'_> {
 
     fn out_of_order(&self, broken: &[(Program, &[SeatId])]) -> Response {
         let talk = &self.talk;
-        let mut seats: Vec<_> = broken
-            .iter()
-            .flat_map(|&(_, seats)| seats.iter().copied())
-            .collect();
         let text = Self::broken_lines(broken);
-        let run = if seats.len() > FEW {
-            seats.truncate(1);
+        let (is_many, commands) = self.silent_commands(broken);
+        let run = if is_many {
             "Run this command in a terminal for each of them"
         } else {
             "Run these commands in a terminal"
         };
-        let commands: String = seats
-            .iter()
-            .map(|seat| format!("hall silent {talk} {seat}\n"))
-            .collect();
         Response::text(
             1,
             format!(
@@ -1098,6 +1095,24 @@ Or let the step go on without these seats. {run}, then run the same command agai
 If too few other seats answered, hall silent ends the talk."
             ),
         )
+    }
+
+    /// One `hall silent` for each of these seats. For many seats, only the first one and true.
+    fn silent_commands(&self, broken: &[(Program, &[SeatId])]) -> (bool, String) {
+        let talk = &self.talk;
+        let mut seats: Vec<_> = broken
+            .iter()
+            .flat_map(|&(_, seats)| seats.iter().copied())
+            .collect();
+        let is_many = seats.len() > FEW;
+        if is_many {
+            seats.truncate(1);
+        }
+        let commands = seats
+            .iter()
+            .map(|seat| format!("hall silent {talk} {seat}\n"))
+            .collect();
+        (is_many, commands)
     }
 
     /// Start agents for due seats. Return false if the cap stopped one of them.
