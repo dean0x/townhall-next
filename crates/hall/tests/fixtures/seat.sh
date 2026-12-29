@@ -26,6 +26,13 @@ wait_for() {
   done
 }
 
+# The sign-in check of `hall ask` finds both programs ready. Its calls are no starts.
+case "$name $*" in
+  "claude --version") echo '2.1.301 (Claude Code)'; exit ;;
+  "claude auth status") echo '{"loggedIn":true,"authMethod":"claude.ai"}'; exit ;;
+  "codex login status") exit ;;
+esac
+
 if [ "$#" = 1 ] && [ "$1" = --version ]; then
   # The file slow has the number of calls that do not wait.
   if [ -e "$stub/slow" ]; then

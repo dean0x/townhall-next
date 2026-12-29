@@ -197,16 +197,12 @@ fn a_client_waits_for_a_place_in_a_full_queue() {
         checked(listener.accept());
         listener
     });
-    let call = Command::Next {
-        word: String::new(),
-        wait: false,
-    };
-    assert!(checked(initial(&home, &call, false)).is_some());
+    assert!(checked(initial(&home, false, false)).is_some());
 
     // After the end of the process its socket refuses each client, so the wait has a limit.
     drop(checked(accepts.join()));
     let start = Instant::now();
-    assert!(checked(initial(&home, &call, false)).is_none());
+    assert!(checked(initial(&home, false, false)).is_none());
     assert!(start.elapsed() < Duration::from_secs(3));
 }
 
@@ -274,7 +270,13 @@ fn an_open_keeps_its_id_until_an_answer_confirms_the_save() {
 }
 
 #[test]
-fn an_older_process_gets_no_request() {
+fn a_process_with_another_protocol_gets_no_request() {
+    for protocol in [2, 4] {
+        check_protocol_refusal(protocol);
+    }
+}
+
+fn check_protocol_refusal(protocol: u32) {
     let (_dir, home) = home();
     checked(runtime()).block_on(async {
         let listener = checked(UnixListener::bind(home.dir().join("hall.sock")));
@@ -293,7 +295,7 @@ fn an_older_process_gets_no_request() {
         });
         let work = async {
             let (mut peer, _) = checked(listener.accept().await);
-            let greeting = serde_json::json!({"protocol":2,"version":"0.1.0"});
+            let greeting = serde_json::json!({"protocol":protocol,"version":"0.1.0"});
             checked(wire::write(&mut peer, &greeting).await);
             let mut sent = Vec::new();
             checked(peer.read_to_end(&mut sent).await);
@@ -304,7 +306,9 @@ fn an_older_process_gets_no_request() {
         assert_eq!(answer.exit, 5);
         assert_eq!(
             answer.text,
-            "The hall uses a different protocol. Run hall serve --stop. Then run the same command again."
+            "Another version of hall still runs in the background. It ends one minute after its last work.\n\
+             An open question is work too. Wait, then run the same command again.\n\
+             Or run hall serve --stop in your own terminal. It saves each open question, and you can go on with it later."
         );
     });
 }
@@ -354,6 +358,40 @@ fn stop_uses_the_stable_hello_with_a_new_greeting() {
 }
 
 #[test]
+fn serve_tries_again_if_the_first_peer_closes_without_a_greeting() {
+    let (_dir, home) = home();
+    checked(runtime()).block_on(async {
+        let listener = checked(UnixListener::bind(home.dir().join("hall.sock")));
+        let mut client = tokio::task::spawn_blocking(move || greet(&home));
+        checked(
+            timeout(Duration::from_secs(4), async {
+                let (mut first, _) = checked(listener.accept().await);
+                checked(first.shutdown().await);
+                let mut sent = Vec::new();
+                checked(first.read_to_end(&mut sent).await);
+                assert!(sent.is_empty());
+                let (mut second, _) = tokio::select! {
+                    peer = listener.accept() => checked(peer),
+                    _ = &mut client => panic!("Serve ended before the second greeting."),
+                };
+                checked(
+                    wire::write(
+                        &mut second,
+                        &serde_json::json!({"protocol":3,"version":"new"}),
+                    )
+                    .await,
+                );
+                let mut hello = String::new();
+                checked(BufReader::new(second).read_line(&mut hello).await);
+                assert_eq!(hello, "{\"protocol\":3}\n");
+                assert_eq!(checked(checked(client.await)).version, "new");
+            })
+            .await,
+        );
+    });
+}
+
+#[test]
 fn a_peer_that_closed_before_the_greeting_counts_as_lost_contact() {
     let (_dir, home) = home();
     checked(runtime()).block_on(async {
@@ -369,6 +407,7 @@ fn a_peer_that_closed_before_the_greeting_counts_as_lost_contact() {
             bytes: b"",
             command: &command,
             start: false,
+            apart: false,
         };
         assert!(
             checked(
@@ -548,6 +587,54 @@ fn an_open_keeps_its_request_file_when_the_words_file_is_missing() {
             })
             .await,
         );
+    });
+}
+
+#[test]
+fn an_agent_command_sends_the_request_id_that_a_terminal_command_kept() {
+    let (_dir, home) = home();
+    let path = home.dir().to_path_buf();
+    checked(runtime()).block_on(async {
+        let listener = checked(UnixListener::bind(path.join("hall.sock")));
+        let mut ids = Vec::new();
+        // The first answer says that the words file was not saved.
+        for (door, saved) in [(Source::Terminal, false), (Source::Agent, true)] {
+            let home = checked(Home::new(&path, geteuid().as_raw()));
+            let call = Command::Open {
+                id: String::new(),
+                format: "decision".into(),
+                question: "Which room?".into(),
+                options: Vec::new(),
+                seats: 3,
+                width: None,
+                groups: None,
+                ruling: false,
+                stay: false,
+                again: false,
+                families: Vec::new(),
+            };
+            let worker = tokio::task::spawn_blocking(move || {
+                super::call(&home, Request { door, call }, |_| Ok(()))
+            });
+            let id = checked(
+                timeout(Duration::from_secs(4), async {
+                    let (peer, _) = checked(listener.accept().await);
+                    let (mut peer, sent) = read_call(peer).await;
+                    let decoded: Request = checked(serde_json::from_slice(&sent));
+                    let Command::Open { id, .. } = decoded.call else {
+                        panic!("No open call");
+                    };
+                    let mut response = Response::text(0, "Opened tabcd.");
+                    response.data = Some(serde_json::json!({"words_saved": saved}));
+                    checked(wire::write(peer.get_mut(), &response).await);
+                    checked(worker.await);
+                    id
+                })
+                .await,
+            );
+            ids.push(id);
+        }
+        assert_eq!(ids[0], ids[1]);
     });
 }
 

@@ -1,12 +1,14 @@
 //! Views of a talk. The adapter authenticates the viewer before it calls render.
 
+mod person;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write};
 use std::time::Duration;
 
 use serde::Serialize;
 
-use crate::count::{self, Ballot, JoinedLine, Spread, Tally};
+use crate::count::{self, Agreed, Ballot, JoinedLine, Spread, Tally};
 use crate::engine::{Card, NoAnswer, Refusal, Reply};
 use crate::entry::{Action, Arrival, Author, EntryNo, Place, SeatId, TrackId};
 use crate::format::{Count, Form, Format, ResultList, Role, Say, Scope, Step, StepKind, Use};
@@ -69,6 +71,11 @@ pub enum ResultForm {
     Json,
 }
 
+enum ResultView {
+    Log(ResultForm),
+    Person,
+}
+
 /// A result that a reader sees with some options as one. The joins change no saved count.
 pub struct Same<'a> {
     pub joins: &'a [Join],
@@ -90,7 +97,7 @@ macro_rules! views {
 views! {
     CliCard(CliCard<'a>), RelayCard(SeatCard<'a>), ReadPage(CliCard<'a>), ReadEntry(ReadEntry<'a>),
     Receipt(Receipt<'a>), RelayReceipt(Reply), Due(()), DueJson(()), Watch(Duration), Result(()), ResultDetails(()),
-    ResultJson(()), ResultSame(Same<'a>), Why(Option<EntryNo>),
+    ResultJson(()), ResultPerson(()), ResultSame(Same<'a>), Why(Option<EntryNo>),
 }
 
 pub struct Output {
@@ -143,6 +150,23 @@ pub struct OptionText {
     pub option: OptionId,
     pub entry: EntryNo,
     pub text: String,
+    /// Agents of a joined text, in the order of the entries.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub authors: Vec<SeatId>,
+}
+
+impl OptionText {
+    fn author_line(&self) -> String {
+        author_line(&self.authors)
+    }
+}
+
+fn author_line(authors: &[SeatId]) -> String {
+    if authors.is_empty() {
+        String::new()
+    } else {
+        format!(" (agents: {})", list(authors, ", "))
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -151,6 +175,18 @@ pub struct ObjectionText {
     /// The option that the objection is against, if it has one.
     pub option: Option<OptionId>,
     pub text: String,
+}
+
+/// Items that the votes of a saved count name as the same. The hall saves none of this.
+#[derive(Debug, Serialize)]
+pub struct SameData {
+    pub options: Vec<OptionId>,
+    /// Each agent that wrote one of the texts, in the order of the entries.
+    pub authors: Vec<SeatId>,
+    /// The ballots that name the pair with the fewest of them.
+    pub votes: usize,
+    /// Each ballot counts with the most points that it gives to one of the letters.
+    pub sum: i64,
 }
 
 #[derive(Debug, Serialize)]
@@ -166,6 +202,9 @@ pub struct ResultData {
     pub ruling: Option<(EntryNo, Option<OptionId>)>,
     pub ruling_reason: Option<String>,
     pub against_text: Option<String>,
+    /// Agents of a joined fact that the view against names.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub against_authors: Vec<SeatId>,
     /// A reason for the lowest number, if the numbers differ.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lowest_text: Option<String>,
@@ -184,6 +223,9 @@ pub struct ResultData {
     /// The count of a view with joins. Each other field has the saved count.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub joined: Option<Vec<JoinedLine>>,
+    /// The joins that the voters name. A result with none has no such field.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub same: Vec<SameData>,
     pub next: String,
 }
 
@@ -269,9 +311,10 @@ pub fn render(
             view.due(matches!(request, Request::DueJson(())))
         }
         Request::Watch(elapsed) => view.watch(elapsed),
-        Request::Result(()) => view.result(ResultForm::Short),
-        Request::ResultDetails(()) => view.result(ResultForm::Details),
-        Request::ResultJson(()) => view.result(ResultForm::Json),
+        Request::Result(()) => view.result(ResultView::Log(ResultForm::Short)),
+        Request::ResultDetails(()) => view.result(ResultView::Log(ResultForm::Details)),
+        Request::ResultJson(()) => view.result(ResultView::Log(ResultForm::Json)),
+        Request::ResultPerson(()) => view.result(ResultView::Person),
         Request::ResultSame(same) => view.same(&same),
         Request::Why(id) => view.why(id),
     }
@@ -290,7 +333,7 @@ mod seal {
     };
     use crate::entry::Author;
     use crate::talk::{Act, ResultData};
-    use crate::text::{self, OptionId};
+    use crate::text::{self, Join, OptionId};
     use std::collections::BTreeMap;
 
     /// The texts that the discussion keeps from this viewer.
@@ -388,10 +431,24 @@ mod seal {
                 self.0.body.as_deref()?,
             ))
         }
+        /// The same line with the seats that all wrote this text.
+        pub(super) fn brief_of(self, seats: &[SeatId]) -> Option<String> {
+            let body = self.0.body.as_deref()?;
+            let seats: Vec<_> = seats.iter().map(ToString::to_string).collect();
+            Some(format!(
+                "{} {} | {}",
+                self.id(),
+                seats.join(", "),
+                text::brief(body)
+            ))
+        }
         /// The first line, cut to the length of a short view.
         pub(super) fn brief(self) -> Option<String> {
             let body = self.0.body.as_deref()?;
             Some(text::print_brief(self.id(), self.0.author(), body))
+        }
+        pub(super) fn person_rows(self, whole: bool) -> Option<(String, Author)> {
+            Some((text::rows(self.0.body.as_deref()?, whole), self.0.author()))
         }
         pub(super) fn has_text(self) -> bool {
             self.0
@@ -401,8 +458,17 @@ mod seal {
         }
         pub(super) fn score(self) -> Option<(&'a BTreeMap<OptionId, i16>, &'a [EntryNo])> {
             match &self.0.row.data.value {
-                Payload::Say(Act::Score { scores, because }) => Some((scores, because)),
+                Payload::Say(Act::Score {
+                    scores, because, ..
+                }) => Some((scores, because)),
                 _ => None,
+            }
+        }
+        /// The groups of options that a vote names as the same.
+        pub(super) fn same(self) -> &'a [Join] {
+            match &self.0.row.data.value {
+                Payload::Say(Act::Score { same, .. }) => same,
+                _ => &[],
             }
         }
         pub(super) fn number(self) -> Option<(u64, &'a [EntryNo])> {
@@ -519,6 +585,10 @@ fn vote_line(entry: Visible<'_>) -> Option<String> {
         let scores = scores.iter().map(|(id, value)| format!("{id}={value}"));
         (list(scores, " "), because)
     };
+    if !entry.same().is_empty() {
+        line.push_str(", same ");
+        line.push_str(&list(entry.same(), ","));
+    }
     if !because.is_empty() {
         line.push_str(", because ");
         line.push_str(&list(because, ", "));
@@ -798,6 +868,16 @@ impl<'a> View<'a> {
                 )
         })
     }
+}
+
+/// One line of a count of each item by itself.
+struct Line<'a> {
+    /// One letter, or the letters that are the same with = between them.
+    letters: String,
+    /// The option whose text the line shows.
+    shown: OptionId,
+    sum: i64,
+    same: Option<&'a SameData>,
 }
 
 struct Block {
@@ -1187,15 +1267,7 @@ impl View<'_> {
         };
         let has_own = roster.seats.len() <= ALL_FACTS_UP_TO;
         let priority: BTreeSet<_> = deal.named.iter().chain(&deal.common).collect();
-        let groups: Vec<_> = self
-            .talk
-            .tracks
-            .get(&self.track)
-            .into_iter()
-            .flat_map(|t| t.laps.values())
-            .filter_map(|lap| self.talk.closed(lap))
-            .flat_map(|close| &close.joined)
-            .collect();
+        let groups: Vec<_> = self.joined_groups().collect();
         let of_kind = |id: &EntryNo| self.entry(*id).filter(|entry| entry.kind() == kind);
         let mut seen = BTreeSet::new();
         let mut facts = Vec::new();
@@ -1442,10 +1514,29 @@ fn template(view: &View<'_>, card: &Card<'_>, def: &Step) -> Result<Template, Vi
         }
     }
     let (head, body) = match &rule.form {
-        Form::Score { reason, .. } => (
-            format!("{} {}{cite}", rule.kind, numbers(card.plan)),
-            format!("your reason, at most {reason} characters\n"),
-        ),
+        Form::Score {
+            on, reason, same, ..
+        } => {
+            // The example names two letters of this card. One item has no other one to be the
+            // same as.
+            let options = &card.plan.options;
+            if *same
+                && let Some(first) = options.first()
+                && let Some(other) = options.get(2).or_else(|| options.get(1))
+            {
+                writeln!(
+                    hint,
+                    "If two {on}s say the same in other words, add --same {}={} to the line with the numbers. Give them the same number.\n{}s with a different cause or a different place are not the same.",
+                    first.label,
+                    other.label,
+                    capital(on)
+                )?;
+            }
+            (
+                format!("{} {}{cite}", rule.kind, numbers(card.plan)),
+                format!("your reason, at most {reason} characters\n"),
+            )
+        }
         Form::Number { reason } => {
             let digits = "Write only digits, with no comma, point or unit.";
             hint.insert_str(0, &format!("{} {digits}\n", number_range()));
@@ -2001,9 +2092,47 @@ impl View<'_> {
         })
     }
 
+    fn joined_groups(&self) -> impl Iterator<Item = &Vec<EntryNo>> {
+        self.talk
+            .tracks
+            .get(&self.track)
+            .into_iter()
+            .flat_map(|track| track.laps.values())
+            .filter_map(|lap| self.talk.closed(lap))
+            .flat_map(|close| &close.joined)
+    }
+
+    fn joined_authors(&self, group: &[EntryNo]) -> Vec<SeatId> {
+        let mut entries = group.to_vec();
+        entries.sort_unstable();
+        let visible = entries.into_iter().filter_map(|id| self.entry(id));
+        let mut visible = visible.peekable();
+        let Some(first) = visible.next().filter(|_| visible.peek().is_some()) else {
+            return Vec::new();
+        };
+        let mut seen = BTreeSet::new();
+        [first]
+            .into_iter()
+            .chain(visible)
+            .filter_map(Visible::seat)
+            .filter(|seat| seen.insert(*seat))
+            .collect()
+    }
+
+    fn authors_of(&self, id: EntryNo) -> Vec<SeatId> {
+        self.joined_groups()
+            .find(|group| group.len() > 1 && group.contains(&id))
+            .map_or_else(Vec::new, |group| self.joined_authors(group))
+    }
+
     /// The options that a viewer can see, best first by the newest vote with ballots.
     fn options(&self, votes: [Option<&Tally>; 2]) -> Result<Vec<OptionText>, ViewError> {
         let (_, plan) = self.talk.current(self.track).ok_or(ViewError::Row)?;
+        let groups: BTreeMap<_, _> = self
+            .joined_groups()
+            .filter(|group| group.len() > 1)
+            .filter_map(|group| Some((*group.first()?, group)))
+            .collect();
         let mut options: Vec<_> = plan
             .options
             .iter()
@@ -2012,6 +2141,9 @@ impl View<'_> {
                     option: line.label,
                     entry: line.entry,
                     text: self.entry(line.entry)?.printed()?,
+                    authors: groups
+                        .get(&line.entry)
+                        .map_or_else(Vec::new, |group| self.joined_authors(group)),
                 })
             })
             .collect();
@@ -2132,7 +2264,13 @@ impl View<'_> {
             let best = best_first(newest([data.first.as_ref(), data.last.as_ref()]));
             writeln!(text, "\n{item}S{best}")?;
             for line in &data.options {
-                writeln!(text, "{item} {}\n{}", line.option, line.text)?;
+                writeln!(
+                    text,
+                    "{item} {}{}\n{}",
+                    line.option,
+                    line.author_line(),
+                    line.text
+                )?;
             }
         }
         if format.result().lists.contains(&ResultList::Against)
@@ -2144,7 +2282,10 @@ impl View<'_> {
                 .map(|because| &because.kind);
             let why = match (against.fact.zip(named), &data.against_text) {
                 (Some((_, kind)), Some(body)) => {
-                    format!("The ballots that prefer it name this {kind} most often:\n{body}")
+                    let authors = author_line(&data.against_authors);
+                    format!(
+                        "The ballots that prefer it name this {kind} most often{authors}:\n{body}"
+                    )
                 }
                 (Some((id, _)), None) => {
                     format!("The ballots that prefer it name {id} most often.")
@@ -2200,8 +2341,7 @@ impl View<'_> {
     /// The number of ballots that give no item more points than this one.
     fn agree(&self, tally: &Tally, best: OptionId) -> Result<usize, ViewError> {
         let votes = self.counted_votes(tally)?;
-        let agrees = |vote: &&Visible<'_>| vote.top().is_some_and(|top| top.contains(&best));
-        Ok(votes.values().filter(agrees).count())
+        Ok(agreeing(votes.values().copied(), best).count())
     }
 
     /// The text that the view against names most, or a reason of one of its ballots.
@@ -2241,11 +2381,11 @@ impl View<'_> {
         Ok([printed(spread.lowest)?, printed(spread.highest)?])
     }
 
-    fn result(&self, form: ResultForm) -> Result<Output, ViewError> {
+    fn result(&self, form: ResultView) -> Result<Output, ViewError> {
         let Some(saved) = self.saved_result() else {
             let next = format!("hall watch {}", self.name());
             let mut out = output(3, format!("No result yet. Run {next}.\n"));
-            if form == ResultForm::Json {
+            if matches!(form, ResultView::Log(ResultForm::Json)) {
                 out.data = Some(Data::Result(Box::new(ResultData {
                     talk: self.name().into(),
                     run: self.run()?,
@@ -2257,6 +2397,7 @@ impl View<'_> {
                     ruling: None,
                     ruling_reason: None,
                     against_text: None,
+                    against_authors: Vec::new(),
                     lowest_text: None,
                     highest_text: None,
                     open_objections: Vec::new(),
@@ -2265,19 +2406,22 @@ impl View<'_> {
                     no_answer: self.talk.no_answers(self.track),
                     groups: None,
                     joined: None,
+                    same: Vec::new(),
                     next,
                 })));
             }
             return Ok(out);
         };
         let data = self.result_data(saved)?;
-        let text = if form == ResultForm::Short {
-            self.short(&data)?
-        } else {
-            self.details(saved, &data)?
+        let text = match form {
+            ResultView::Log(ResultForm::Short) => self.short(&data)?,
+            ResultView::Person => self.person(&data)?,
+            ResultView::Log(ResultForm::Details | ResultForm::Json) => {
+                self.details(saved, &data)?
+            }
         };
         let mut out = output(0, text);
-        if form == ResultForm::Json {
+        if matches!(form, ResultView::Log(ResultForm::Json)) {
             out.data = Some(Data::Result(Box::new(data)));
         }
         Ok(out)
@@ -2286,7 +2430,7 @@ impl View<'_> {
     /// The saved result, with the joined count above it. The two never mix, so no command, no line
     /// and no field of the saved result can follow the joined count.
     fn same(&self, same: &Same<'_>) -> Result<Output, ViewError> {
-        let mut out = self.result(same.form)?;
+        let mut out = self.result(ResultView::Log(same.form))?;
         // Before the release the answer is the same for each letter.
         let Some(saved) = self.saved_result() else {
             return Ok(out);
@@ -2457,6 +2601,18 @@ impl View<'_> {
             .ruling
             .filter(|(id, _)| self.entry(*id).is_some() && self.in_force(*id));
         let [lowest_text, highest_text] = self.end_reasons(last)?;
+        let against_text = last
+            .and_then(|last| self.against(last))
+            .and_then(Visible::printed);
+        let against_authors = last
+            .and_then(|last| last.against.as_ref()?.fact)
+            .filter(|_| against_text.is_some())
+            .map_or_else(Vec::new, |id| self.authors_of(id));
+        let has_count = !matches!(saved.outcome, Some(Outcome::TooFew | Outcome::Stopped));
+        let same = match last.filter(|_| has_count) {
+            Some(last) => self.same_items(last)?,
+            None => Vec::new(),
+        };
         Ok(ResultData {
             talk: self.name().into(),
             run: self.run()?,
@@ -2469,9 +2625,8 @@ impl View<'_> {
             ruling_reason: ruling
                 .and_then(|(id, _)| self.entry(id))
                 .and_then(Visible::printed),
-            against_text: last
-                .and_then(|last| self.against(last))
-                .and_then(Visible::printed),
+            against_text,
+            against_authors,
             lowest_text,
             highest_text,
             open_objections: open_objection_texts.iter().map(|line| line.entry).collect(),
@@ -2480,6 +2635,7 @@ impl View<'_> {
             no_answer: self.talk.no_answers(self.track),
             groups: self.groups(last)?,
             joined: None,
+            same,
             next: if saved.outcome.is_none() {
                 format!("hall rule {}-o{} {choice}", self.name(), self.run()?)
             } else {
@@ -2487,6 +2643,53 @@ impl View<'_> {
                     .unwrap_or_else(|| format!("hall why {}", self.name()))
             },
         })
+    }
+
+    /// The items that the ballots of this count name as the same, best first. Only the ballots of
+    /// the saved count have a voice.
+    fn same_items(&self, last: &Tally) -> Result<Vec<SameData>, ViewError> {
+        let votes = self.counted_votes(last)?;
+        let same: Vec<_> = votes.values().map(|vote| vote.same()).collect();
+        let agreed = count::agreed(&same);
+        if agreed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ballots: Vec<_> = votes
+            .values()
+            .filter_map(|vote| Some(vote.score()?.0))
+            .collect();
+        let joins: Vec<_> = agreed.iter().map(|group| group.join.clone()).collect();
+        let options = last.points.iter().map(|points| points.option);
+        count::join(options, &ballots, &joins)
+            .into_iter()
+            .filter(|line| line.options.len() > 1)
+            .map(|line| {
+                let is_line = |group: &&Agreed| group.join.options() == line.options;
+                Ok(SameData {
+                    votes: agreed.iter().find(is_line).ok_or(ViewError::Row)?.ballots,
+                    authors: self.writers(&line.options)?,
+                    options: line.options,
+                    sum: line.sum,
+                })
+            })
+            .collect()
+    }
+
+    /// Each agent that wrote one of the texts of these options, and of each text equal to one.
+    fn writers(&self, options: &[OptionId]) -> Result<Vec<SeatId>, ViewError> {
+        let (_, plan) = self.talk.current(self.track).ok_or(ViewError::Row)?;
+        let entries: Vec<_> = plan
+            .options
+            .iter()
+            .filter(|line| options.contains(&line.label))
+            .flat_map(|line| {
+                let equal = self
+                    .joined_groups()
+                    .find(|group| group.contains(&line.entry));
+                equal.map_or_else(|| vec![line.entry], Clone::clone)
+            })
+            .collect();
+        Ok(self.joined_authors(&entries))
     }
 
     /// Count the ballots of the last vote again for each group.
@@ -2581,6 +2784,18 @@ impl View<'_> {
             }
         }
         text.push_str(&self.summary(last, data)?);
+        if !data.same.is_empty() {
+            let votes = last.map_or(0, |tally| tally.counted.len());
+            text.push('\n');
+            for item in &data.same {
+                writeln!(
+                    text,
+                    "{}: {} of {votes} votes say that these are the same.",
+                    list(&item.options, "="),
+                    item.votes
+                )?;
+            }
+        }
         if first.is_some() || last.is_some() {
             text.push('\n');
             print_votes(&mut text, self.talk.format(), [first, last])?;
@@ -2627,15 +2842,24 @@ impl View<'_> {
         let open = self.talk.entries().find(is_open).ok_or(ViewError::Row)?;
         text.push_str(&self.quote("Question", open.n)?);
         if let Some(outcome @ (Outcome::TooFew | Outcome::Stopped)) = data.outcome {
-            text.push_str(&self.short_end(outcome)?);
+            text.push_str(&self.short_end(outcome, |label, id| self.quote(label, id))?);
         } else if let Some(line) = self.nothing_found(data.outcome) {
             writeln!(text, "{line}")?;
         } else {
             let last = data.last.as_ref().ok_or(ViewError::Row)?;
             text.push_str(&match format.result().count {
                 Count::Points => self.short_points(data, last)?,
-                Count::Each => self.short_each(data, last)?,
-                Count::Median => self.short_numbers(data, last)?,
+                Count::Each => self.short_each(data, last, |line| match line.same {
+                    None => self.quote_item(data, line.shown),
+                    Some(same) => {
+                        let entry = self.item_entry(data, line.shown)?;
+                        let text = entry.brief_of(&same.authors).ok_or(ViewError::Row)?;
+                        Ok(format!("{}  {text}\n", line.letters))
+                    }
+                })?,
+                Count::Median => {
+                    self.short_numbers(data, last, |label, id| self.quote(label, id))?
+                }
             });
         }
         text.push_str(&self.short_open(data)?);
@@ -2670,13 +2894,20 @@ impl View<'_> {
     }
 
     fn quote_item(&self, data: &ResultData, letter: OptionId) -> Result<String, ViewError> {
-        let mut lines = data.options.iter();
-        let line = lines.find(|line| line.option == letter);
-        self.quote(&letter.to_string(), line.ok_or(ViewError::Row)?.entry)
+        let line = data
+            .options
+            .iter()
+            .find(|line| line.option == letter)
+            .ok_or(ViewError::Row)?;
+        self.quote(&format!("{letter}{}", line.author_line()), line.entry)
     }
 
     /// Why the talk has no result.
-    fn short_end(&self, outcome: Outcome) -> Result<String, ViewError> {
+    fn short_end(
+        &self,
+        outcome: Outcome,
+        quote: impl FnOnce(&str, EntryNo) -> Result<String, ViewError>,
+    ) -> Result<String, ViewError> {
         let lap = self.talk.lap(self.track).ok_or(ViewError::Row)?;
         let def = step(self.talk, lap.place.step).ok_or(ViewError::Row)?;
         let name = self.talk.step_name(lap.place).ok_or(ViewError::Row)?;
@@ -2691,7 +2922,7 @@ impl View<'_> {
             };
             let mut text = format!("No result. {who} stopped the talk in {at}.\n");
             if self.entry(stop.n).is_some_and(Visible::has_text) {
-                text.push_str(&self.quote("Reason", stop.n)?);
+                text.push_str(&quote("Reason", stop.n)?);
             }
             return Ok(text);
         }
@@ -2769,12 +3000,17 @@ impl View<'_> {
                 text.push_str(&self.quote("Reason", id)?);
             }
             Some((_, Some(_))) => text.push_str("The ruling has no reason.\n"),
-            _ => text.push_str(&self.short_against(item, last)?),
+            _ => text.push_str(&self.short_against(item, last, &data.against_authors)?),
         }
         Ok(text)
     }
 
-    fn short_against(&self, item: &str, last: &Tally) -> Result<String, ViewError> {
+    fn short_against(
+        &self,
+        item: &str,
+        last: &Tally,
+        authors: &[SeatId],
+    ) -> Result<String, ViewError> {
         let lists = &self.talk.format().result().lists;
         if winner(&last.top).is_none() || !lists.contains(&ResultList::Against) {
             return Ok(String::new());
@@ -2798,12 +3034,89 @@ impl View<'_> {
         } else {
             by_count(n, " It says why:", " One of them says why:")
         });
-        write!(text, "\n{}\n", source.brief().ok_or(ViewError::Row)?)?;
+        write!(
+            text,
+            "{}\n{}\n",
+            author_line(authors),
+            source.brief().ok_or(ViewError::Row)?
+        )?;
         Ok(text)
     }
 
+    fn item_entry(&self, data: &ResultData, letter: OptionId) -> Result<Visible<'_>, ViewError> {
+        let line = data.options.iter().find(|line| line.option == letter);
+        let line = line.ok_or(ViewError::Row)?;
+        self.entry(line.entry).ok_or(ViewError::Row)
+    }
+
+    /// The lines of a count of each item by itself, best first. A group that the voters name as the
+    /// same has one line, with the text of its option with the most points.
+    fn lines<'d>(&self, data: &'d ResultData, last: &Tally) -> Result<Vec<Line<'d>>, ViewError> {
+        let points = |option| last.points.iter().find(|points| points.option == option);
+        let is_joined = |option| data.same.iter().any(|same| same.options.contains(&option));
+        let alone = ranked(last)
+            .into_iter()
+            .filter(|&option| !is_joined(option))
+            .filter_map(|option| Some((vec![option], points(option)?.sum, None)));
+        let same = data
+            .same
+            .iter()
+            .map(|same| (same.options.clone(), same.sum, Some(same)));
+        let mut lines = alone
+            .chain(same)
+            .map(|(options, sum, same)| {
+                let most =
+                    |&option: &OptionId| (points(option).map(|p| p.sum), std::cmp::Reverse(option));
+                Ok((
+                    options.clone(),
+                    Line {
+                        letters: list(&options, "="),
+                        shown: options
+                            .iter()
+                            .copied()
+                            .max_by_key(most)
+                            .ok_or(ViewError::Row)?,
+                        sum,
+                        same,
+                    },
+                ))
+            })
+            .collect::<Result<Vec<_>, ViewError>>()?;
+        lines.sort_by(|(a, x), (b, y)| y.sum.cmp(&x.sum).then_with(|| a.cmp(b)));
+        Ok(lines.into_iter().map(|(_, line)| line).collect())
+    }
+
+    /// The items with no answer, by name. A group that the voters name as the same has no answer
+    /// only if none of its texts has one, and then it has one name.
+    fn open_items(&self, data: &ResultData) -> Result<Vec<String>, ViewError> {
+        let (_, plan) = self.talk.current(self.track).ok_or(ViewError::Row)?;
+        let is_open = |option: &OptionId| {
+            let line = plan.options.iter().find(|line| line.label == *option);
+            line.is_some_and(|line| data.open_objections.contains(&line.entry))
+        };
+        let mut names: Vec<String> = Vec::new();
+        for &id in &data.open_objections {
+            let same = label(plan, id)
+                .and_then(|option| data.same.iter().find(|same| same.options.contains(&option)));
+            let name = match same {
+                Some(same) if same.options.iter().all(is_open) => list(&same.options, "="),
+                Some(_) => continue,
+                None => name_of(plan, id),
+            };
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        Ok(names)
+    }
+
     /// Each item counts for itself, so no item wins.
-    fn short_each(&self, data: &ResultData, last: &Tally) -> Result<String, ViewError> {
+    fn short_each(
+        &self,
+        data: &ResultData,
+        last: &Tally,
+        mut quote: impl FnMut(&Line<'_>) -> Result<String, ViewError>,
+    ) -> Result<String, ViewError> {
         let format = self.talk.format();
         let item = format.item().ok_or(ViewError::Row)?;
         // An item that needs an answer is a fault, and its points are its weight.
@@ -2812,21 +3125,38 @@ impl View<'_> {
         } else {
             "best"
         };
-        let averages = averages(last);
+        let lines = self.lines(data, last)?;
+        let n = last.counted.len();
+        let averages: Vec<_> = lines
+            .iter()
+            .filter(|_| n > 0)
+            .map(|line| (line.letters.as_str(), line.sum as f64 / n as f64))
+            .collect();
         let (first, rest) = averages.split_at(averages.len().min(3));
+        let mut count = counted(lines.len(), item);
+        if !data.same.is_empty() {
+            write!(count, ", from {}", counted(data.options.len(), "text"))?;
+        }
         let mut text = format!(
-            "{}. The {word}: {}.{}\n",
-            counted(data.options.len(), item),
+            "{count}. The {word}: {}.{}\n",
             leaders(first),
             rest_line(rest)
         );
-        for &(letter, _) in first {
-            text.push_str(&self.quote_item(data, letter)?);
+        for line in lines.iter().take(first.len()) {
+            text.push_str(&quote(line)?);
+        }
+        if !data.same.is_empty() {
+            text.push_str("More than half of the votes say that joined texts are the same.\n");
         }
         Ok(text)
     }
 
-    fn short_numbers(&self, data: &ResultData, last: &Tally) -> Result<String, ViewError> {
+    fn short_numbers(
+        &self,
+        data: &ResultData,
+        last: &Tally,
+        mut quote: impl FnMut(&str, EntryNo) -> Result<String, ViewError>,
+    ) -> Result<String, ViewError> {
         let spread = last.spread.ok_or(ViewError::Row)?;
         let mut text = format!("Middle number: {}.", middle(spread.middle));
         if let Some(first) = data.first.as_ref().and_then(|first| first.spread) {
@@ -2842,7 +3172,7 @@ impl View<'_> {
         writeln!(text, "\n{}", range_line(spread))?;
         for (end, number) in [("Lowest", spread.lowest), ("Highest", spread.highest)] {
             match self.reason_for(last, number)? {
-                Some(vote) => text.push_str(&self.quote(&format!("{end}, {number}"), vote.id())?),
+                Some(vote) => text.push_str(&quote(&format!("{end}, {number}"), vote.id())?),
                 None => writeln!(text, "{end}, {number}. {NO_REASON}")?,
             }
         }
@@ -2858,8 +3188,17 @@ impl View<'_> {
             && let Some(kind) = format.answered().next()
             && let Some(step) = format.steps().iter().find(answers)
         {
-            let n = data.open_objections.len();
             let is_item = format.item() == Some(kind);
+            let names = if is_item {
+                self.open_items(data)?
+            } else {
+                Vec::new()
+            };
+            let n = if is_item {
+                names.len()
+            } else {
+                data.open_objections.len()
+            };
             if n > 0 {
                 let mut part = format!(
                     "{} {} no answer",
@@ -2870,9 +3209,7 @@ impl View<'_> {
                     write!(part, " of the {}", step.who.role)?;
                 }
                 if is_item {
-                    let (_, plan) = self.talk.current(self.track).ok_or(ViewError::Row)?;
-                    let names = data.open_objections.iter().map(|&id| name_of(plan, id));
-                    write!(part, " ({})", few(&names.collect::<Vec<_>>()))?;
+                    write!(part, " ({})", few(&names))?;
                 }
                 parts.push(part);
             } else if is_item && !data.options.is_empty() {
@@ -3063,6 +3400,14 @@ fn no_answer_lines(rounds: &[NoAnswer]) -> String {
             line
         })
         .collect()
+}
+
+/// The votes that give no option more points than this one.
+fn agreeing<'a>(
+    votes: impl Iterator<Item = Visible<'a>>,
+    best: OptionId,
+) -> impl Iterator<Item = Visible<'a>> {
+    votes.filter(move |vote| vote.top().is_some_and(|top| top.contains(&best)))
 }
 
 /// The one option with the most points. A tie has none.

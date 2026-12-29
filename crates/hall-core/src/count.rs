@@ -1,6 +1,6 @@
 //! The count uses only ballots in force at a saved close.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -167,12 +167,91 @@ pub fn join(
     lines
 }
 
+/// Options that the ballots name as the same.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Agreed {
+    pub join: Join,
+    /// The ballots that name the pair with the fewest of them.
+    pub ballots: usize,
+}
+
+/// A pair is the same if more than half of the ballots name it, and at least 2 do. Two groups
+/// become one only if each pair between them is the same, so no chain joins. The pairs that the most
+/// ballots name come first, then the order of the letters.
+pub fn agreed(ballots: &[&[Join]]) -> Vec<Agreed> {
+    let mut named = BTreeMap::new();
+    for ballot in ballots {
+        // A ballot counts one time for a pair.
+        let own: BTreeSet<_> = ballot
+            .iter()
+            .flat_map(|join| pairs(join.options()))
+            .collect();
+        for pair in own {
+            *named.entry(pair).or_insert(0usize) += 1;
+        }
+    }
+    named.retain(|_, &mut n| n >= 2 && n * 2 > ballots.len());
+    let mut order: Vec<_> = named.iter().map(|(&pair, &n)| (pair, n)).collect();
+    order.sort_by_key(|&(pair, n)| (std::cmp::Reverse(n), pair));
+    let mut groups: Vec<Vec<OptionId>> = Vec::new();
+    let weakest = |group: &[OptionId]| pairs(group).map(|pair| named.get(&pair).copied()).min();
+    for ((a, b), _) in order {
+        let take = |groups: &mut Vec<Vec<OptionId>>, letter| {
+            let found = groups.iter().position(|group| group.contains(&letter));
+            found.map_or_else(|| vec![letter], |at| groups.swap_remove(at))
+        };
+        let left = take(&mut groups, a);
+        if left.contains(&b) {
+            groups.push(left);
+            continue;
+        }
+        let right = take(&mut groups, b);
+        let mut both = [left.as_slice(), &right].concat();
+        both.sort_unstable();
+        // A pair with no agreement has no number, and no number is the least.
+        if weakest(&both).flatten().is_some() {
+            groups.push(both);
+        } else {
+            groups.extend([left, right]);
+        }
+    }
+    groups.sort_unstable();
+    groups
+        .into_iter()
+        .filter_map(|group| {
+            let ballots = weakest(&group).flatten()?;
+            Some(Agreed {
+                join: Join::new(group)?,
+                ballots,
+            })
+        })
+        .collect()
+}
+
+/// Each pair of a sorted list, the lower option first.
+fn pairs(options: &[OptionId]) -> impl Iterator<Item = (OptionId, OptionId)> + '_ {
+    options
+        .iter()
+        .enumerate()
+        .flat_map(|(at, &a)| options.iter().skip(at + 1).map(move |&b| (a, b)))
+}
+
 fn preference(ballot: Ballot<'_>) -> Option<OptionId> {
     ballot
         .scores
         .iter()
         .max_by_key(|&(option, points)| (points, std::cmp::Reverse(option)))
         .map(|(&option, _)| option)
+}
+
+pub(crate) fn most_named(ids: impl Iterator<Item = EntryNo>) -> Option<(EntryNo, usize)> {
+    let mut marks = BTreeMap::new();
+    for id in ids {
+        *marks.entry(id).or_insert(0usize) += 1;
+    }
+    marks
+        .into_iter()
+        .max_by_key(|&(id, count)| (count, std::cmp::Reverse(id)))
 }
 
 fn minority(winner: OptionId, ballots: &[Ballot<'_>]) -> Option<Against> {
@@ -187,16 +266,12 @@ fn minority(winner: OptionId, ballots: &[Ballot<'_>]) -> Option<Against> {
     let (option, group) = groups
         .into_iter()
         .max_by_key(|(option, group)| (group.len(), std::cmp::Reverse(*option)))?;
-    let mut marks = BTreeMap::new();
-    for ballot in &group {
-        for &fact in ballot.because {
-            *marks.entry(fact).or_insert(0usize) += 1;
-        }
-    }
-    let fact = marks
-        .into_iter()
-        .max_by_key(|&(id, count)| (count, std::cmp::Reverse(id)))
-        .map(|(id, _)| id);
+    let fact = most_named(
+        group
+            .iter()
+            .flat_map(|ballot| ballot.because.iter().copied()),
+    )
+    .map(|(id, _)| id);
     Some(Against {
         option,
         ballots: group.iter().map(|b| b.id).collect(),

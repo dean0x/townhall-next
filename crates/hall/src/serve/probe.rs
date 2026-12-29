@@ -23,7 +23,13 @@ pub fn configure(home: &Home) -> Result<Hooks, Error> {
         return Ok(Hooks::default());
     };
     let stage = match hold.as_str() {
-        "" | "short_idle" | "short_wait" | "reserve_one" | "file_table" | "before_replay" => {
+        ""
+        | "short_idle"
+        | "short_wait"
+        | "reserve_one"
+        | "file_table"
+        | "before_replay"
+        | "before_socket_close" => {
             return Ok(Hooks::default());
         }
         "before_commit" => CommitStage::BeforeCommit,
@@ -51,6 +57,30 @@ pub fn before_replay(home: &Home) -> Result<(), Error> {
         return Ok(());
     }
     Err(Error::Start("The test did not release the replay.".into()))
+}
+
+const SOCKET_CLOSE: &str = "before_socket_close";
+
+pub fn socket_close_gate(home: &Home) -> Result<Option<UnixDatagram>, Error> {
+    std::env::var_os("HALL_TEST_EVENTS")
+        .filter(|_| enabled(SOCKET_CLOSE))
+        .map(|sink| gate(home, &sink).map_err(|error| Error::Start(error.to_string())))
+        .transpose()
+}
+
+pub fn before_socket_close(gate: Option<&UnixDatagram>) -> Result<(), Error> {
+    if gate.is_some_and(|gate| !hold_at(gate, SOCKET_CLOSE)) {
+        return Err(Error::Start("The test did not release the socket.".into()));
+    }
+    Ok(())
+}
+
+pub fn hall_idle(limit: Duration) -> Duration {
+    std::env::var("HALL_TEST_HALL_IDLE_MS")
+        .ok()
+        .and_then(|ms| ms.parse::<u64>().ok())
+        .filter(|ms| *ms > 0)
+        .map_or(limit, |ms| Duration::from_millis(ms).min(limit))
 }
 
 fn gate(home: &Home, sink: &std::ffi::OsStr) -> std::io::Result<UnixDatagram> {

@@ -2,7 +2,7 @@ pub mod invented;
 
 use std::time::Duration;
 
-use hall_core::format::{Count, Form, Format, FormatError, Maximum, Need, StepKind};
+use hall_core::format::{Count, Form, Format, FormatError, Maximum, Need, Say, StepKind};
 use invented::{LENGTH, ROUTES, SURVEY};
 
 const SOURCE: &str = include_str!("../formats/decision.toml");
@@ -264,6 +264,38 @@ fn a_result_names_one_or_two_votes_in_their_order() {
         assert_eq!(
             Format::parse(&SOURCE.replacen(shift, &format!("shift = {to}"), 1)),
             Err(FormatError::Invalid("shift")),
+            "{to}"
+        );
+    }
+}
+
+#[test]
+fn only_the_vote_of_a_review_takes_the_items_that_are_the_same() {
+    let takes: Vec<_> = Format::names()
+        .flat_map(|name| {
+            let format = Format::builtin(name).unwrap();
+            let steps = format.steps().to_vec();
+            steps.into_iter().map(move |step| (name, step))
+        })
+        .filter(|(_, step)| {
+            let is_same = |say: &Say| matches!(say.form, Form::Score { same: true, .. });
+            step.say.iter().any(is_same)
+        })
+        .map(|(name, step)| (name, step.name))
+        .collect();
+    assert_eq!(takes, [("review", "vote".to_owned())]);
+    let review = include_str!("../formats/review.toml");
+    for (from, to) in [
+        ("same = true", "same = 1"),
+        (
+            "chars = 400 }]\nclose = { when = \"all\", need = 2",
+            "chars = 400, same = true }]\nclose = { when = \"all\", need = 2",
+        ),
+    ] {
+        assert!(review.contains(from), "{from}");
+        assert_eq!(
+            Format::parse(&review.replacen(from, to, 1)),
+            Err(FormatError::Invalid("same")),
             "{to}"
         );
     }

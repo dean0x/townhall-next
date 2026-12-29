@@ -206,6 +206,12 @@ close = {{ when = "all", need = 1, limit = "5m", short = "stop" }}
         ),
         (Problem::Count, SURVEY, &[("\"each\"", "\"median\"")]),
         (Problem::Count, LENGTH, &[("\"median\"", "\"each\"")]),
+        // Only a count of each item by itself shows the items that are the same.
+        (
+            Problem::Count,
+            DECISION,
+            &[("reason = 300 }", "reason = 300, same = true }")],
+        ),
         // Two rules in one round, no rule in a round, a rule for a round that never comes.
         (
             Problem::Rounds,
@@ -575,4 +581,12 @@ fn a_refusal_of_open_says_what_to_change() {
     ] {
         assert_eq!(fault.to_string(), text);
     }
+}
+
+#[test]
+fn the_two_lines_about_the_same_findings_count_for_the_size_of_a_card() {
+    // 39 findings of 406 characters and 39 answers leave less than 200 characters free.
+    let long = ("chars = 400 }]", "chars = 406 }]");
+    assert_eq!(check(&changed(REVIEW, &[long, (", same = true", "")])), []);
+    assert_eq!(check(&changed(REVIEW, &[long])), [Problem::CardTooLong]);
 }

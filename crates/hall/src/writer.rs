@@ -126,6 +126,7 @@ pub struct Opened {
     pub lead: String,
     pub seats: Vec<(SeatId, String, Option<String>)>,
     pub extent: Extent,
+    pub new: bool,
     /// The role with one seat, and this seat.
     pub single: Option<(String, SeatId)>,
     pub groups: u16,
@@ -166,6 +167,8 @@ pub enum Error {
     Frozen,
     #[error("This question is already open as {}. Run hall watch {} or use --again.", .0.as_str(), .0.as_str())]
     Duplicate(TalkId),
+    #[error("Use a terminal or give the lead word for this talk. Talk: {}.", .0.as_str())]
+    NeedsControl(TalkId),
     #[error(transparent)]
     Format(#[from] FormatError),
     #[error("The hall already has 200 open talks. Run hall watch.")]
@@ -208,24 +211,33 @@ pub struct Active {
     pub frozen: bool,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Ends {
+    Step,
+    Talk,
+}
+
 impl Active {
     pub fn elapsed(&self, now: Instant) -> Duration {
         now.saturating_duration_since(self.anchor)
     }
 
-    fn remaining(&self, now: Instant) -> Option<Duration> {
-        if self.frozen {
+    pub fn remaining(&self, now: Instant) -> Option<(Duration, Ends)> {
+        if self.frozen || self.saved.ended {
             return None;
         }
         let (_, plan) = self.saved.talk.current(MAIN)?;
         let (used, run) = self.saved.talk.time_used(MAIN)?;
         let limit = self.saved.talk.roster()?.run_limit;
-        Some(
-            plan.limit
-                .saturating_sub(used)
-                .min(limit.saturating_sub(run))
-                .saturating_sub(self.elapsed(now)),
-        )
+        let step = plan.limit.saturating_sub(used);
+        let talk = limit.saturating_sub(run);
+        let (left, ends) = if step <= talk {
+            (step, Ends::Step)
+        } else {
+            (talk, Ends::Talk)
+        };
+        Some((left.saturating_sub(self.elapsed(now)), ends))
     }
 }
 
@@ -509,8 +521,13 @@ fn record_timer_retries(
     retry: &mut BTreeMap<TalkId, Instant>,
     now: Instant,
 ) {
-    let due =
-        |id: &TalkId| state.open.get(id).and_then(|a| a.remaining(now)) == Some(Duration::ZERO);
+    let due = |id: &TalkId| {
+        state
+            .open
+            .get(id)
+            .and_then(|a| a.remaining(now))
+            .is_some_and(|(left, _)| left.is_zero())
+    };
     retry.retain(|id, _| due(id));
     for job in jobs {
         if let Request::Talk {
@@ -532,7 +549,7 @@ fn timers(
     let mut jobs = Vec::new();
     let mut wait = None;
     for (id, active) in &state.open {
-        let left = active.remaining(now).map(|left| {
+        let left = active.remaining(now).map(|(left, _)| {
             left.max(retry.get(id).map_or(Duration::ZERO, |at| {
                 RETRY.saturating_sub(now.saturating_duration_since(*at))
             }))
@@ -685,6 +702,7 @@ enum Candidate {
     Open {
         entry: EntryNo,
         families: Vec<(String, u16)>,
+        new: bool,
     },
 }
 
@@ -1048,7 +1066,16 @@ impl Session {
         let found = store::find_open(db, &open.id).map_err(|_| Error::Damaged)?;
         let new = found.is_none();
         let active = if let Some(id) = found {
-            self.lookup(db, state, ended, &id)?
+            let active = self.lookup(db, state, ended, &id)?;
+            let saved = &active.saved.talk;
+            let first = saved
+                .question()
+                .and_then(|id| saved.entry(id))
+                .ok_or(Error::Damaged)?;
+            if first.row.door == Door::Terminal && open.door != Door::Terminal {
+                return Err(Error::NeedsControl(id));
+            }
+            active
         } else {
             let format = Format::builtin(&open.format)?;
             if !open.again
@@ -1099,6 +1126,7 @@ impl Session {
             work.reply = Candidate::Open {
                 entry,
                 families: open.families.clone(),
+                new,
             };
             work.new = new;
         }
@@ -1339,7 +1367,11 @@ fn deliver(home: &Path, owner: u32, active: Active, reply: Candidate) -> Respons
     match reply {
         Candidate::Act(value) => Ok(Answered::Act(value, active.saved)),
         Candidate::View(value) => Ok(Answered::View(value)),
-        Candidate::Open { entry, families } => {
+        Candidate::Open {
+            entry,
+            families,
+            new,
+        } => {
             let saved = active.saved;
             let id = saved.talk.id().clone();
             let roster = saved.talk.roster().ok_or(Error::Damaged)?;
@@ -1364,6 +1396,7 @@ fn deliver(home: &Path, owner: u32, active: Active, reply: Candidate) -> Respons
                 lead,
                 seats,
                 extent,
+                new,
                 single,
                 groups,
                 words_saved,

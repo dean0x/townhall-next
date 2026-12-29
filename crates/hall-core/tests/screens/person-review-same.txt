@@ -1,0 +1,6 @@
+Lines with > are written by agents. They can be wrong. The hall does not check them.
+1 finding, from 4 texts. The heaviest: A=B=C=D 9.0.
+A=B=C=D (agents: s1, s2, s3, s4):
+> The install step is missing.
+More than half of the votes say that joined texts are the same.
+Details: hall result t9m1 --details

@@ -23,6 +23,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Check the workflows and the public texts
+        run: scripts/check-workflows.sh
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
       - name: Install the toolchain of rust-toolchain.toml
         run: rustup toolchain install
       # Only main saves, so a pull request can not fill or change the cache of others.
@@ -44,6 +50,11 @@ jobs:
             awk '{ print } /^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; / { passed++ } END { exit passed != 1 }'
           cargo test --release --locked -p hall --test run a_release_runner_has_no_test_switches -- --exact |
             awk '{ print } /^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; / { passed++ } END { exit passed != 1 }'
+      - name: Check memory with slow why readers
+        shell: bash
+        run: |
+          cargo test --release --locked -p hall --test load twenty_slow_why_peers_use_at_most_ten_percent_more_memory_than_eight -- --ignored --exact --nocapture |
+            awk '{ print } /^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; / { passed++ } END { exit passed != 1 }'
       - name: The lock file has at most 120 packages
         run: test "$(grep -c '^\[\[package\]\]' Cargo.lock)" -le 120
       - name: The core takes only its three packages
@@ -60,6 +71,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
       - name: Install the toolchain of rust-toolchain.toml
         run: rustup toolchain install
       # Only main saves, so a pull request can not fill or change the cache of others.
@@ -69,15 +84,65 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
 
+  # All tests on static musl, with the target and the C compiler of build.yml.
+  musl:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-24.04
+          - target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+      - name: Install the toolchain of rust-toolchain.toml
+        run: rustup toolchain install
+      - name: Install the musl C compiler and target
+        run: scripts/musl-setup.sh "$TARGET"
+      # Only main saves, so a pull request can not fill or change the cache of others.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo test --workspace --locked --target "$TARGET"
+      - name: Run the small load test on the release build
+        shell: bash
+        run: |
+          cargo test --release --locked --target "$TARGET" -p hall --test load fifty_clients_save_each_act_once -- --exact --nocapture |
+            awk '{ print } /^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; / { passed++ } END { exit passed != 1 }'
+
+  build:
+    uses: ./.github/workflows/build.yml
+
+  install:
+    needs: build
+    uses: ./.github/workflows/install.yml
+
   # The one gate. A job that failed, was skipped or was cancelled closes it.
   ci:
-    needs: [linux, macos]
+    needs: [linux, macos, musl, build, install]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Require both jobs to pass
+      - name: Require each job to pass
         env:
           LINUX: ${{ needs.linux.result }}
           MACOS: ${{ needs.macos.result }}
-        run: test "$LINUX" = success && test "$MACOS" = success
+          MUSL: ${{ needs.musl.result }}
+          BUILD: ${{ needs.build.result }}
+          INSTALL: ${{ needs.install.result }}
+        run: |
+          for result in "$LINUX" "$MACOS" "$MUSL" "$BUILD" "$INSTALL"; do
+            test "$result" = success
+          done

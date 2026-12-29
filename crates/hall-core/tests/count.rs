@@ -1,6 +1,6 @@
-use hall_core::count::{Against, Ballot, Spread, Tally, median, tally};
+use hall_core::count::{Against, Ballot, Spread, Tally, agreed, median, tally};
 use hall_core::entry::EntryNo;
-use hall_core::text::OptionId;
+use hall_core::text::{Join, OptionId};
 
 fn entry(n: u64) -> EntryNo {
     let Some(id) = EntryNo::new(n) else {
@@ -141,4 +141,72 @@ fn too_few_numbers_have_no_middle() {
     assert_eq!(numbers(&[], true).spread, None);
     let few = numbers(&[14], false);
     assert_eq!((few.spread, few.counted), (None, vec![entry(1)]));
+}
+
+/// The groups that the ballots name as the same, with the ballots of the weakest pair of each. A
+/// ballot is its groups with a comma between them, or nothing.
+fn groups(ballots: &[&str]) -> Vec<(String, usize)> {
+    let parse = |text: &str| Join::parse(text).unwrap_or_else(|| panic!("No join: {text}"));
+    let ballots: Vec<Vec<Join>> = ballots
+        .iter()
+        .map(|ballot| {
+            ballot
+                .split(',')
+                .filter(|g| !g.is_empty())
+                .map(parse)
+                .collect()
+        })
+        .collect();
+    let ballots: Vec<_> = ballots.iter().map(Vec::as_slice).collect();
+    agreed(&ballots)
+        .into_iter()
+        .map(|group| (group.join.to_string(), group.ballots))
+        .collect()
+}
+
+fn expect(ballots: &[&str], wanted: &[(&str, usize)]) {
+    let wanted: Vec<_> = wanted.iter().map(|&(g, n)| (g.to_owned(), n)).collect();
+    assert_eq!(groups(ballots), wanted, "{ballots:?}");
+}
+
+#[test]
+fn a_pair_is_the_same_only_with_more_than_half_of_the_ballots_and_at_least_two() {
+    expect(&["A=B", "A=B", "", ""], &[]);
+    expect(&["A=B", "A=B", "A=B", ""], &[("A=B", 3)]);
+    expect(&["A=B"], &[]);
+    expect(&["A=B", "A=B"], &[("A=B", 2)]);
+    expect(&["A=B", "A=B", "", "", ""], &[]);
+    expect(&["A=B", "A=B", "A=B", "", ""], &[("A=B", 3)]);
+    expect(&[], &[]);
+}
+
+#[test]
+fn a_group_needs_each_of_its_pairs_so_no_chain_joins() {
+    // A=B: 3 of 5. B=C: 3 of 5. A=C: 1 of 5.
+    let ballots = ["A=B", "A=B", "B=C", "B=C", "A=B=C"];
+    expect(&ballots, &[("A=B", 3)]);
+    let mut turned = ballots;
+    for _ in 0..ballots.len() {
+        turned.rotate_left(1);
+        expect(&turned, &[("A=B", 3)]);
+        let mut back = turned;
+        back.reverse();
+        expect(&back, &[("A=B", 3)]);
+    }
+}
+
+#[test]
+fn the_pairs_with_the_most_ballots_come_first() {
+    // B=C: 4 of 5. A=B: 3 of 5. A=C: 2 of 5.
+    let ballots = ["B=C", "B=C", "A=B", "A=B=C", "A=B=C"];
+    expect(&ballots, &[("B=C", 4)]);
+}
+
+#[test]
+fn a_group_of_more_letters_has_the_number_of_its_weakest_pair() {
+    // Each pair with D: 3 of 4. Each other pair: 4 of 4.
+    let ballots = ["A=B=C=D", "A=B=C=D", "A=B=C=D", "A=B=C"];
+    expect(&ballots, &[("A=B=C=D", 3)]);
+    // Two groups of one vote stay two groups.
+    expect(&["A=B,C=D", "A=B,C=D"], &[("A=B", 2), ("C=D", 2)]);
 }

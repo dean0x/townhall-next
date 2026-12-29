@@ -28,30 +28,86 @@ const MAX_TRIES: usize = 64;
 const MAX_FRAMES: usize = 100_000;
 
 pub fn greet(home: &Home) -> Result<Greeting, Error> {
+    greet_with(home, false)
+}
+
+pub fn greet_apart(home: &Home) -> Result<Greeting, Error> {
+    greet_with(home, true)
+}
+
+fn greet_with(home: &Home, apart: bool) -> Result<Greeting, Error> {
     let socket = match home.connect()? {
         Some(socket) => socket,
-        None => home.start()?,
+        None => start_now(home, apart)?,
     };
     let runtime = runtime()?;
     runtime.block_on(async {
-        let mut socket = connected(home, socket)?;
-        let mut lines = Lines::new(BufReader::new(&mut socket));
-        let answer = greeting(home, &mut lines, FIRST, false).await?;
-        let hello = Hello {
-            protocol: wire::PROTOCOL,
-            stop: None,
-        };
-        timeout(FIRST, wire::write(&mut socket, &hello))
-            .await
-            .map_err(|_| Error::Silent(home.log_path()))?
-            .map_err(|_| Error::Silent(home.log_path()))?;
-        Ok(answer)
+        match greet_on(home, socket, None).await? {
+            Some(answer) => Ok(answer),
+            None => greet_again(home, apart).await,
+        }
     })
+}
+
+async fn greet_on(
+    home: &Home,
+    socket: Local,
+    end: Option<Instant>,
+) -> Result<Option<Greeting>, Error> {
+    let mut socket = match connected(home, socket) {
+        Ok(socket) => socket,
+        Err(Error::Silent(_)) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let mut lines = Lines::new(BufReader::new(&mut socket));
+    let answer = match greeting(home, &mut lines, remaining(FIRST, end), false).await {
+        Ok(answer) => answer,
+        Err(Error::Silent(_)) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let hello = Hello {
+        protocol: wire::PROTOCOL,
+        stop: None,
+    };
+    timeout(remaining(FIRST, end), wire::write(&mut socket, &hello))
+        .await
+        .map_err(|_| Error::Silent(home.log_path()))?
+        .map_err(|_| Error::Silent(home.log_path()))?;
+    Ok(Some(answer))
+}
+
+async fn greet_again(home: &Home, apart: bool) -> Result<Greeting, Error> {
+    let mut retry = Retry::new(Instant::now(), RETRY, jitter(46));
+    for _ in 0..MAX_TRIES {
+        let Some(delay) = retry.delay(Instant::now()) else {
+            break;
+        };
+        sleep(delay).await;
+        if Instant::now() >= retry.end {
+            break;
+        }
+        let socket = match home.connect()? {
+            Some(socket) => socket,
+            None => match start_before(home, apart, retry.end) {
+                Ok(socket) => socket,
+                Err(Error::Silent(_)) => break,
+                Err(error) => return Err(error),
+            },
+        };
+        if let Some(answer) = greet_on(home, socket, Some(retry.end)).await? {
+            return Ok(answer);
+        }
+    }
+    Err(Error::Silent(home.log_path()))
 }
 
 /// Send one command, but do not start the process. A person can have stopped it.
 pub fn call_open(home: &Home, request: Request) -> Response {
-    run(home, request, false, &mut |_| Ok(()))
+    call_open_or(home, request, None)
+}
+
+pub(crate) fn call_open_or(home: &Home, request: Request, missing: Option<&str>) -> Response {
+    run(home, request, false, false, missing, &mut |_| Ok(()))
         .unwrap_or_else(|error| Response::text(5, error.to_string()))
 }
 
@@ -62,7 +118,13 @@ pub fn call(
     mut follow: impl FnMut(&Response) -> io::Result<()>,
 ) -> Response {
     let start = request.call.may_start();
-    run(home, request, start, &mut follow)
+    run(home, request, start, false, None, &mut follow)
+        .unwrap_or_else(|error| Response::text(5, error.to_string()))
+}
+
+pub fn call_apart(home: &Home, request: Request) -> Response {
+    let start = request.call.may_start();
+    run(home, request, start, true, None, &mut |_| Ok(()))
         .unwrap_or_else(|error| Response::text(5, error.to_string()))
 }
 
@@ -70,16 +132,19 @@ fn run(
     home: &Home,
     mut request: Request,
     start: bool,
+    apart: bool,
+    missing: Option<&str>,
     follow: &mut impl FnMut(&Response) -> io::Result<()>,
 ) -> Result<Response, Error> {
     let runtime = runtime()?;
-    let Some(socket) = initial(home, &request.call, start)? else {
+    let apart = apart || goes_on(&request.call);
+    let Some(socket) = initial(home, start, apart)? else {
         let text = match &request.call {
             Command::ServeStop {} => NO_PROCESS_TO_STOP,
             call if call.is_read() => "Nothing shown. Run hall serve.",
             _ => "Nothing was saved. Run hall serve.",
         };
-        return Ok(Response::text(5, text));
+        return Ok(Response::text(5, missing.unwrap_or(text)));
     };
     let pending = if let Command::Open { id, .. } = &mut request.call {
         id.clear();
@@ -115,6 +180,7 @@ fn run(
             bytes: &bytes,
             command: &request.call,
             start,
+            apart,
         };
         match attempt.send(socket, FIRST, None, follow).await? {
             Some(response) => Ok(response),
@@ -144,12 +210,27 @@ fn run(
     Ok(answer)
 }
 
-fn initial(home: &Home, call: &Command, may_start: bool) -> Result<Option<Local>, Error> {
+fn initial(home: &Home, may_start: bool, apart: bool) -> Result<Option<Local>, Error> {
     match home.connect()? {
-        None if may_start && goes_on(call) => home.start_apart(Instant::now() + APART).map(Some),
-        None if may_start => home.start().map(Some),
+        None if may_start => start_now(home, apart).map(Some),
         None => wait_for_place(home),
         socket => Ok(socket),
+    }
+}
+
+fn start_now(home: &Home, apart: bool) -> Result<Local, Error> {
+    if apart {
+        home.start_apart(Instant::now() + APART)
+    } else {
+        home.start()
+    }
+}
+
+fn start_before(home: &Home, apart: bool, end: Instant) -> Result<Local, Error> {
+    if apart {
+        home.start_apart(end)
+    } else {
+        home.start_until(end)
     }
 }
 
@@ -182,6 +263,7 @@ struct Attempt<'a> {
     bytes: &'a [u8],
     command: &'a Command,
     start: bool,
+    apart: bool,
 }
 
 impl Attempt<'_> {
@@ -221,11 +303,11 @@ impl Attempt<'_> {
         let mut deadline = Some(remaining(reply_timeout(self.command), retry_end));
         for _ in 0..MAX_FRAMES {
             let line = match deadline {
-                Some(time) => match timeout(time, lines.read::<Response>()).await {
+                Some(time) => match timeout(time, lines.response(self.command)).await {
                     Ok(line) => line,
                     Err(_) => return Ok(None),
                 },
-                None => lines.read::<Response>().await,
+                None => lines.response(self.command).await,
             };
             match line {
                 Ok(Some(response)) if response.more => {
@@ -262,12 +344,7 @@ impl Attempt<'_> {
                 }
                 None if can_start => {
                     can_start = false;
-                    let started = if goes_on(self.command) {
-                        self.home.start_apart(end)
-                    } else {
-                        self.home.start_until(end)
-                    };
-                    match started {
+                    match start_before(self.home, self.apart, end) {
                         Ok(socket) => Some(socket),
                         Err(Error::Silent(_)) => None,
                         Err(error) => return Err(error),
@@ -352,7 +429,20 @@ fn connected(home: &Home, socket: Local) -> Result<UnixStream, Error> {
     socket.set_nonblocking(true).map_err(at)?;
     let socket = UnixStream::from_std(socket).map_err(at)?;
     check_peer(home, wire::is_user(&socket, home.owner()))?;
+    #[cfg(debug_assertions)]
+    socket_queued();
     Ok(socket)
+}
+
+#[cfg(debug_assertions)]
+fn socket_queued() {
+    if std::env::var("HALL_TEST_HOLD").is_ok_and(|hold| hold == "before_socket_close")
+        && let Some(sink) = std::env::var_os("HALL_TEST_EVENTS")
+        && let Ok(events) = std::os::unix::net::UnixDatagram::unbound()
+        && events.set_nonblocking(true).is_ok()
+    {
+        drop(events.send_to(b"client queued", sink));
+    }
 }
 
 fn check_peer(home: &Home, peer: io::Result<bool>) -> Result<(), Error> {

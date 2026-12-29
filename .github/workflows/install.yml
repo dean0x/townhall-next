@@ -1,0 +1,58 @@
+name: Install
+
+# Install the package on each system and use it with stand-ins: the package that build.yml made in
+# this run, or one published version.
+on:
+  workflow_call:
+    inputs:
+      package:
+        description: A published version, as @dean0x/townhall@0.4.0. Empty takes the package of this run.
+        type: string
+        default: ""
+  workflow_dispatch:
+    inputs:
+      package:
+        description: A published version, as @dean0x/townhall@0.4.0
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  install:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-latest, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    env:
+      PACKAGE: ${{ inputs.package }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: inputs.package == ''
+        with:
+          name: npm-package
+          path: npm-package
+      # A run by hand names a published version only. The scripts check the form of the name. A
+      # version that was published a moment ago can be absent from npm for some time.
+      - name: Install and use the package
+        shell: bash
+        run: |
+          if [ -z "$PACKAGE" ]; then
+            PACKAGE=$(echo npm-package/*.tgz)
+          elif [[ $PACKAGE == *.tgz ]]; then
+            echo "Give a published version, as @dean0x/townhall@0.4.0."
+            exit 1
+          else
+            scripts/check-release.sh wait "$PACKAGE"
+          fi
+          scripts/check-install.sh "$PACKAGE"

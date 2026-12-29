@@ -22,6 +22,8 @@ const CARD_CHARS: usize = 46_000;
 const TITLE_CHARS: usize = 50;
 /// The question, the brief, the first vote of the seat and the answer form. Orders come on top.
 const FRAME_CHARS: usize = 3_000;
+/// The two lines of a vote that can name the items that are the same.
+const SAME_CHARS: usize = 200;
 
 /// The bytes of the parts of a saved row, each with its comma. An entry number has six digits.
 const ID_BYTES: usize = 7;
@@ -367,7 +369,9 @@ fn has_wrong_count(format: &Format) -> bool {
             format.result().count,
             format.counted_rule().map(|say| &say.form)
         ),
-        (Count::Points | Count::Each, Some(Form::Score { .. }))
+        // A count with a top does not show the items that a vote names as the same.
+        (Count::Points, Some(Form::Score { same: false, .. }))
+            | (Count::Each, Some(Form::Score { .. }))
             | (Count::Median, Some(Form::Number { .. }))
     )
 }
@@ -614,10 +618,16 @@ fn mark_chars(seats: u16) -> usize {
 }
 
 fn card_chars(format: &Format, step: &Step, seats: u16) -> Option<usize> {
+    let takes_same = |say: &Say| matches!(say.form, Form::Score { same: true, .. });
+    let lines = if step.say.iter().any(takes_same) {
+        SAME_CHARS
+    } else {
+        0
+    };
     step.show
         .iter()
         .flatten()
-        .try_fold(FRAME_CHARS, |sum, kind| {
+        .try_fold(FRAME_CHARS + lines, |sum, kind| {
             let (count, chars) = shown(format, kind, seats)?;
             Some(sum.saturating_add(
                 count.saturating_mul(chars + TITLE_CHARS + MOST_LINES * mark_chars(seats)),

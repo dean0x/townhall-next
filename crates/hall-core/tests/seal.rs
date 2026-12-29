@@ -188,7 +188,10 @@ fn examine_counts(out: &Output, stage: Stage, kind: ViewKind, samples: &[Sample]
     let has_points = matches!(stage, Stage::Ruling | Stage::Ruled);
     assert_eq!(
         out.text.contains("Best: "),
-        matches!(kind, ViewKind::Result | ViewKind::ResultSame) && has_points,
+        matches!(
+            kind,
+            ViewKind::Result | ViewKind::ResultPerson | ViewKind::ResultSame
+        ) && has_points,
         "Points: {stage:?} {kind:?}"
     );
     for part in ["A=B: ", "Count with the join: ", "op with the join: "] {
@@ -398,6 +401,7 @@ fn check(talk: &Talk, stage: Stage, samples: &[Sample], refusal: Reply) {
                 ViewKind::DueJson => vec![(Request::DueJson(()), None)],
                 ViewKind::Watch => vec![(Request::Watch(Duration::ZERO), None)],
                 ViewKind::Result => vec![(Request::Result(()), None)],
+                ViewKind::ResultPerson => vec![(Request::ResultPerson(()), None)],
                 ViewKind::ResultDetails => vec![(Request::ResultDetails(()), None)],
                 ViewKind::ResultJson => vec![(Request::ResultJson(()), None)],
                 ViewKind::ResultSame => vec![(same(&joins, ResultForm::Short), None)],
@@ -446,6 +450,7 @@ fn check(talk: &Talk, stage: Stage, samples: &[Sample], refusal: Reply) {
                             stage.on_card(sample, viewer)
                         }
                         ViewKind::Result
+                        | ViewKind::ResultPerson
                         | ViewKind::ResultDetails
                         | ViewKind::ResultJson
                         | ViewKind::ResultSame
@@ -454,7 +459,7 @@ fn check(talk: &Talk, stage: Stage, samples: &[Sample], refusal: Reply) {
                             Seen::Body
                         }
                         // The short result shows the option at the top.
-                        ViewKind::Result | ViewKind::ResultSame
+                        ViewKind::Result | ViewKind::ResultPerson | ViewKind::ResultSame
                             if sample.batch == Options && matches!(stage, Stage::Ruling) =>
                         {
                             Seen::Body
@@ -688,6 +693,7 @@ fn views_without_the_second_seat(talk: &Talk) -> Vec<(ViewKind, String)> {
         look(ViewKind::Due, Request::Due(()));
         look(ViewKind::Watch, Request::Watch(Duration::ZERO));
         look(ViewKind::Result, Request::Result(()));
+        look(ViewKind::ResultPerson, Request::ResultPerson(()));
         look(ViewKind::ResultDetails, Request::ResultDetails(()));
         look(ViewKind::ResultSame, same(&join(), ResultForm::Details));
         look(ViewKind::Why, Request::Why(None));
@@ -829,6 +835,7 @@ fn each_view(talk: &Talk, viewer: Viewer, refusals: &[Reply]) -> Vec<(ViewKind, 
             ViewKind::DueJson => vec![Request::DueJson(())],
             ViewKind::Watch => vec![Request::Watch(Duration::ZERO)],
             ViewKind::Result => vec![Request::Result(())],
+            ViewKind::ResultPerson => vec![Request::ResultPerson(())],
             ViewKind::ResultDetails => vec![Request::ResultDetails(())],
             ViewKind::ResultJson => vec![Request::ResultJson(())],
             ViewKind::ResultSame => [ResultForm::Short, ResultForm::Details, ResultForm::Json]
@@ -1146,6 +1153,81 @@ fn a_discussion_stays_in_its_group_until_the_release() {
             assert_eq!(found(&play, &secrets, &[reply]), [], "{name}: {from}");
         }
     }
+}
+
+#[test]
+fn why_shows_each_round_of_facts_only_after_its_own_close() {
+    const OPEN: &str = "e1 question\ne1 person | Where does the path go?\n";
+    const OLD: &str = "e3 fact\ne3 s1 | AmberBeacon\n";
+    const CLOSED: &str = "e4 fact\ne4 s2 | StoneArch\ne5 pass\ne6 pass\ne7 pass\ne8 pass\n";
+    const RESTART: &str = concat!(
+        "e3 fact (does not count)\ne3 s1 | AmberBeacon\n",
+        "e4 fact (does not count)\ne4 s2 | StoneArch\n",
+        "e5 pass (does not count)\ne6 pass (does not count)\n",
+        "e7 pass (does not count)\ne8 pass (does not count)\n",
+        "e11 order\ne11 person | Check the flood map at revision 10.\n",
+    );
+    const NEW: &str = "e13 fact\ne13 s1 | CopperBeacon\n";
+    const NEW_CLOSED: &str =
+        "e14 fact\ne14 s2 | TimberArch\ne15 pass\ne16 pass\ne17 pass\ne18 pass\n";
+    const NEXT: &str = "Run hall result t9m1.\n";
+
+    let mut play = open_groups("decision", 6, 2);
+    let check = |play: &Play, stage, public: &str, own: &str| {
+        let saved = replay(&play.talk);
+        for (state, talk) in [("live", &play.talk), ("replayed", &saved)] {
+            for (name, viewer, extra) in [
+                ("person", Viewer::Person, ""),
+                ("lead", Viewer::Lead, ""),
+                ("own seat", Viewer::Seat(seat(1)), own),
+                ("other seat", Viewer::Seat(seat(3)), ""),
+                ("other group", Viewer::Seat(seat(2)), ""),
+            ] {
+                let why = render(talk, MAIN, viewer, Request::Why(None)).unwrap();
+                let expected = format!("{OPEN}{public}{extra}{NEXT}");
+                let context = format!("{stage}, {state}, {name}");
+                for mark in ["AmberBeacon", "CopperBeacon"] {
+                    assert_eq!(
+                        why.text.contains(mark),
+                        expected.contains(mark),
+                        "{context}, mark {mark}"
+                    );
+                }
+                let lines = why
+                    .text
+                    .split_inclusive('\n')
+                    .zip(expected.split_inclusive('\n'));
+                for (n, (actual, expected)) in lines.enumerate() {
+                    assert_eq!(actual, expected, "{context}, line {}", n + 1);
+                }
+                assert_eq!(why.text.len(), expected.len(), "{context}, byte count");
+            }
+        }
+    };
+
+    play.cast(1, "fact\nAmberBeacon");
+    check(&play, "before the close", "", OLD);
+    play.cast(2, "fact\nStoneArch");
+    play.pass_due();
+    check(&play, "after the close", &format!("{OLD}{CLOSED}"), "");
+
+    assert!(matches!(
+        play.order(Some("facts")),
+        Reply::Ordered {
+            restart: Some(1),
+            ..
+        }
+    ));
+    play.cast(1, "fact\nCopperBeacon");
+    check(&play, "after the restart", RESTART, NEW);
+    play.cast(2, "fact\nTimberArch");
+    play.pass_due();
+    check(
+        &play,
+        "after the new close",
+        &format!("{RESTART}{NEW}{NEW_CLOSED}"),
+        "",
+    );
 }
 
 #[test]
@@ -1586,6 +1668,45 @@ fn no_view_of_another_viewer_changes_with_the_votes_of_a_seat() {
         assert!(
             play.talk.result(MAIN).is_some() && compared > 3,
             "{name}: {compared}"
+        );
+    }
+}
+
+#[test]
+fn no_viewer_learns_before_the_release_that_a_vote_names_findings_as_the_same() {
+    let format = Format::builtin("review").unwrap();
+    let mut play = Play::open_in(format, 4, false, 1, &[]);
+    for n in 1..=3 {
+        play.cast(n, &format!("finding\nPage {n} has no source."));
+    }
+    act(&mut play, 4, false);
+    let mut other = play.clone();
+    let plain = "score A=9 B=4 C=9";
+    let mine = play.cast(1, plain);
+    assert_eq!(other.cast(1, &format!("{plain} --same A=C")), mine);
+    let viewers = [
+        Viewer::Seat(seat(2)),
+        Viewer::Seat(seat(4)),
+        Viewer::Person,
+        Viewer::Lead,
+    ];
+    for n in [2, 3] {
+        for (at, viewer) in viewers.into_iter().enumerate() {
+            let views = each_view(&play.talk, viewer, &[]);
+            let others = each_view(&other.talk, viewer, &[]);
+            assert_eq!(views.len(), others.len());
+            let changed = views.iter().zip(&others).find(|(one, two)| one != two);
+            assert_eq!(changed.map(|((kind, _), _)| kind), None, "viewer {at}");
+        }
+        play.cast(n, plain);
+        other.cast(n, plain);
+    }
+    // With the release, the word is there.
+    for (at, viewer) in viewers.into_iter().enumerate() {
+        let views = each_view(&other.talk, viewer, &[]);
+        assert!(
+            views.iter().any(|(_, text)| text.contains("same A=C")),
+            "viewer {at}"
         );
     }
 }

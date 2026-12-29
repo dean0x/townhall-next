@@ -564,6 +564,7 @@ fn vote_fixture() -> Fixture {
         Act::Score {
             scores,
             because: vec![id(12)],
+            same: Vec::new(),
         },
         "C builds with no network and still shares the work.",
     );
@@ -821,6 +822,7 @@ fn full_card(n: u16) -> (Fixture, Vec<EntryNo>) {
         Act::Score {
             scores,
             because: facts.iter().take(3).copied().map(id).collect(),
+            same: Vec::new(),
         },
         &full_body(300, 500),
     );

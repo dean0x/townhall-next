@@ -56,12 +56,9 @@ impl Runner<'_> {
         let empty = Work::empty(self.home).map_err(offline)?;
         let tested = self.codex_version(model, &empty.path)?;
         if tested != version {
-            return Err(Unchecked::End(Response::text(
-                1,
-                format!(
-                    "Codex {version} starts in the folder of the agents, but Codex {tested} starts in an empty folder. So the hall can not check Codex {version}. Run the same command with --no-codex."
-                ),
-            )));
+            return Err(Unchecked::End(self.not_passed(&format!(
+                "Codex {version} starts in the folder of the agents, but Codex {tested} starts in an empty folder. So the hall can not check Codex {version}."
+            ))));
         }
         if self.count_starts(1)? == 0 {
             return Ok(false);
@@ -75,6 +72,15 @@ impl Runner<'_> {
             .and_then(|()| file.sync_all())
             .map_err(|_| Response::text(5, "The hall could not save the Codex version."))?;
         Ok(true)
+    }
+
+    /// The end of a runner whose Codex must not start, with the step that works.
+    fn not_passed(&self, problem: &str) -> Response {
+        let text = match self.screen.claude_step() {
+            Some(step) => format!("{problem}\n{step}"),
+            None => format!("{problem} Run the same command with --no-codex."),
+        };
+        Response::text(1, text)
     }
 
     fn is_checked(&self, version: &str) -> Step<bool> {
@@ -100,6 +106,7 @@ impl Runner<'_> {
             return Err(not_run(UNKNOWN, NO_START));
         };
         if let Some((_, reason)) = fault(&report) {
+            let reason = self.quoted_fault(&report, &reason);
             let why = if matches!(report.result, Err(Failure::Time)) {
                 Unchecked::Hang
             } else {
@@ -145,17 +152,29 @@ impl Runner<'_> {
             matches!(listener.accept(), Err(error) if error.kind() == ErrorKind::WouldBlock);
         if silent && let Some((_, mut reason)) = fault(&report) {
             // A seat shows the notes on their own lines. Here one of them can be the only reason.
+            if self.screen.is_ask() {
+                reason = self.quoted_fault(&report, &reason);
+            }
             if let Some(note) = report.notes.iter().flatten().last()
                 && !reason.contains(note)
             {
-                reason.push_str(&format!(" It reported: {note}"));
+                if self.screen.is_ask() {
+                    let quote = hall_core::text::rows(note, true);
+                    if !reason.contains(&quote) {
+                        reason.push_str(&format!("\nIt reported:\n{quote}"));
+                    }
+                } else {
+                    reason.push_str(&format!(" It reported: {note}"));
+                }
             }
             return Err(not_run(name, &reason));
         }
         if silent && report.result.is_ok_and(|answer| is_right(&answer)) {
             Ok(())
         } else {
-            Err(refused(name).into())
+            Err(self
+                .not_passed(&format!("{name} did not pass the check."))
+                .into())
         }
     }
 }
@@ -165,13 +184,6 @@ fn listen() -> std::io::Result<(TcpListener, u16)> {
     listener.set_nonblocking(true)?;
     let port = listener.local_addr()?.port();
     Ok((listener, port))
-}
-
-fn refused(name: &str) -> Response {
-    Response::text(
-        1,
-        format!("{name} did not pass the check. Run the same command with --no-codex."),
-    )
 }
 
 fn not_run(name: &str, reason: &str) -> Unchecked {

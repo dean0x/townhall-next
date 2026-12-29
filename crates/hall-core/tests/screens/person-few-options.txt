@@ -1,0 +1,2 @@
+No answer. The agents gave too few options.
+Details: hall result t9m1 --details

@@ -5,15 +5,25 @@ pub mod answers;
 pub mod support;
 
 use answers::{Words, answer, read, seat_card};
-use hall_core::engine::{Control, Input, Open, Reply, Rule, Silent, Stop};
-use hall_core::entry::{Door, TalkId};
+use hall_core::engine::{Control, Input, Open, Planned, Reply, Rule, Silent, Stop};
+use hall_core::entry::{Door, Draft, EntryNo, TalkId, TrackId};
 use hall_core::format::Format;
-use hall_core::talk::{MAIN, Outcome, Talk};
+use hall_core::talk::{Act, MAIN, Outcome, Payload, Talk};
 use hall_core::text::{Join, OptionId};
 use hall_core::view::{
     CliCard, Data, ReadEntry, Request, ResultData, ResultForm, Same, Viewer, render,
 };
 use support::{Play, replay, rid, seat};
+
+macro_rules! person_screen {
+    ($play:expr, $name:literal) => {
+        same(
+            $name,
+            &show(&$play, Request::ResultPerson(())),
+            include_str!(concat!("screens/person-", $name, ".txt")),
+        )
+    };
+}
 
 /// Compare a result with its saved screen. A difference names its first line.
 macro_rules! screen {
@@ -151,6 +161,275 @@ fn last_vote(play: &mut Play) {
     }
 }
 
+fn evidence() -> (Play, [EntryNo; 2]) {
+    let mut play = open("decision", 5, false, "Where do we keep the log?", &LOG);
+    let first = play.cast(1, "fact\nThe first test passed.");
+    let second = play.cast(2, "fact\nThe second test passed.");
+    play.cast(4, "fact\nThe second test passed.");
+    play.pass_due();
+    play.pass_due();
+    for n in 1..=5 {
+        play.cast(n, "score A=0 B=0 C=0");
+    }
+    for (n, text) in [
+        (4, "No estimate."),
+        (1, "It costs too much."),
+        (2, "The file is too big."),
+        (3, "Copies can differ."),
+    ] {
+        play.cast(n, &format!("objection --to B\n{text}"));
+    }
+    play.pass_due();
+    play.pass_due();
+    (play, [first, second])
+}
+
+#[test]
+fn a_person_sees_the_most_named_fact_and_the_oldest_on_a_tie() {
+    let (start, [first, second]) = evidence();
+    for (both, named, reason) in [
+        (false, 2, "The first test passed."),
+        (true, 3, "The second test passed."),
+    ] {
+        let mut play = start.clone();
+        for (n, points, fact) in [(1, 7, second), (2, 6, first), (3, 6, first), (5, 8, second)] {
+            let mut ids = vec![fact];
+            if both && n == 3 {
+                ids.push(second);
+            }
+            play.show(n, ids.clone());
+            let cited = ids
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            play.cast(n, &format!("score A=0 B={points} C=0 --because {cited}"));
+        }
+        play.cast(4, "pass");
+        let text = show(&play, Request::ResultPerson(()));
+        let authors = if both { " (agents: s2, s4)" } else { "" };
+        assert!(text.contains(&format!(
+            "Why, named by {named} of the 4 agents that voted for it:{authors}\n> {reason}\n"
+        )));
+    }
+}
+
+#[test]
+fn a_joined_reason_names_its_visible_writers_in_the_log() {
+    let (mut play, [_, fact]) = evidence();
+    play.show(1, vec![fact]);
+    play.cast(1, &format!("score A=9 B=1 C=0 --because {fact}"));
+    for n in 2..=5 {
+        play.cast(n, "score A=0 B=8 C=0");
+    }
+    for request in [Request::Result(()), Request::ResultDetails(())] {
+        let text = show(&play, request);
+        assert!(text.contains("(agents: s2, s4)"));
+        assert!(text.contains("The second test passed."));
+    }
+    assert_eq!(data(&play).against_authors.as_slice(), &[seat(2), seat(4)]);
+}
+
+#[test]
+fn the_person_result_never_quotes_a_sealed_fact() {
+    let mut play = decision(false);
+    last_vote(&mut play);
+    let talk = &play.talk;
+    let mut projected = Talk::new(talk.id().clone(), talk.format().clone());
+    let foreign = TrackId { panel: 1, grp: 0 };
+    let n = u64::try_from(talk.entries().count()).unwrap();
+    let hidden = EntryNo::new(n + 2).unwrap();
+    for saved in talk.entries() {
+        let mut row = saved.row.clone();
+        if row.place.step == 5
+            && let Payload::Say(Act::Score { because, .. }) = &mut row.data.value
+        {
+            because.push(hidden);
+        }
+        Planned {
+            n: saved.n,
+            draft: Draft {
+                row,
+                body: saved.body.clone(),
+            },
+        }
+        .apply(&mut projected)
+        .unwrap();
+    }
+    let first = || talk.entries().filter(|entry| entry.row.place.step == 1);
+    let start = first()
+        .find(|entry| matches!(entry.row.data.value, Payload::Start(_)))
+        .unwrap();
+    let fact = talk.entry(EntryNo::new(6).unwrap()).unwrap();
+    let close = first()
+        .find(|entry| matches!(entry.row.data.value, Payload::Close(_)))
+        .unwrap();
+    const SECRET: &str = "Quartz at the other gate.";
+    for (offset, entry) in [start, fact, close].into_iter().enumerate() {
+        let mut row = entry.row.clone();
+        row.place.track = foreign;
+        let n = EntryNo::new(n + u64::try_from(offset).unwrap() + 1).unwrap();
+        let body = (n == hidden).then(|| SECRET.to_owned());
+        Planned {
+            n,
+            draft: Draft { row, body },
+        }
+        .apply(&mut projected)
+        .unwrap();
+    }
+    for viewer in [Viewer::Person, Viewer::Lead, Viewer::Seat(seat(1))] {
+        let output = render(&projected, MAIN, viewer, Request::ResultPerson(())).unwrap();
+        assert_eq!(output.exit, 0);
+        assert!(!output.text.contains(SECRET));
+        assert!(
+            output
+                .text
+                .contains("Why, from one of the 3 agents that voted for it:")
+        );
+    }
+}
+
+#[test]
+fn a_person_sees_the_oldest_objection_of_the_lowest_scoring_agent() {
+    let (mut play, _) = evidence();
+    for (n, points) in [(1, 7), (2, 6), (3, 6), (5, 8)] {
+        play.cast(n, &format!("score A=0 B={points} C=0"));
+    }
+    play.cast(4, "pass");
+    let text = show(&play, Request::ResultPerson(()));
+    assert!(text.contains(
+        "An objection, from an agent that gives it 6 of 10 points:\n> The file is too big.\n"
+    ));
+    assert!(!text.contains("No estimate.") && !text.contains("Copies can differ."));
+}
+
+#[test]
+fn a_person_sees_if_the_writer_of_an_objection_did_not_vote() {
+    let mut play = decision(false);
+    play.cast(1, "pass");
+    for n in 2..=5 {
+        play.cast(n, "score A=0 B=7 C=0");
+    }
+    let text = show(&play, Request::ResultPerson(()));
+    assert!(text.contains("An objection, from an agent that did not vote:\n> The lock can stay in place after a crash.\n"));
+}
+
+#[test]
+fn a_person_sees_when_there_are_no_reasons_or_objections() {
+    let mut play = decision(false);
+    for n in 1..=5 {
+        play.cast(n, "score A=7 B=0 C=0");
+    }
+    person_screen!(play, "unopposed");
+}
+
+#[test]
+fn a_person_sees_if_the_best_average_is_the_first_choice_of_no_agent() {
+    let mut play = decision(false);
+    for n in 1..=4 {
+        let points = if n % 2 == 0 {
+            "A=10 B=8 C=0"
+        } else {
+            "A=0 B=8 C=10"
+        };
+        play.cast(n, &format!("score {points}"));
+    }
+    play.cast(5, "score A=10 B=8 C=0");
+    person_screen!(play, "second-choice");
+}
+
+#[test]
+fn a_person_reads_one_agent_of_the_five_agents_with_another_choice() {
+    let mut play = decision(false);
+    play.cast(1, "score A=9 B=1 C=0");
+    for n in 2..=5 {
+        play.cast(n, "score A=0 B=8 C=0");
+    }
+    let text = show(&play, Request::ResultPerson(()));
+    assert!(text.contains("\n1 of 5 agents prefers another option:\n"));
+}
+
+#[test]
+fn a_person_sees_the_whole_answer_and_its_reasons() {
+    let mut play = decision(false);
+    last_vote(&mut play);
+    person_screen!(play, "winner");
+}
+
+#[test]
+fn a_person_sees_a_draw_without_a_winner() {
+    let mut play = decision(false);
+    for n in 1..=5 {
+        play.cast(n, "score A=7 B=7 C=3");
+    }
+    person_screen!(play, "draw");
+}
+
+#[test]
+fn a_person_sees_how_many_votes_were_necessary() {
+    let mut play = decision(false);
+    for n in 1..=2 {
+        play.cast(n, "score A=7 B=7 C=3");
+    }
+    play.pass_due();
+    person_screen!(play, "few-votes");
+}
+
+#[test]
+fn a_person_sees_how_many_answers_were_necessary() {
+    let mut play = open("decision", 5, false, "Where do we keep the log?", &LOG);
+    play.cast(1, "fact\nThe first test passed.");
+    silent(&mut play, 2);
+    play.send_at(Input::Limit(MAIN), 4 * 60 * 60);
+    person_screen!(play, "few-answers");
+}
+
+#[test]
+fn a_person_reads_that_no_agent_answered_a_step_that_needs_no_answer() {
+    let question = "Where do we keep the log of the talks?";
+    let mut play = open("decision", 5, false, question, &LOG);
+    play.pass_due();
+    play.pass_due();
+    for n in 1..=5 {
+        play.cast(n, "score A=5 B=5 C=5\nI do not know yet.");
+    }
+    assert_eq!(step(&play), 4);
+    for n in 1..=5 {
+        silent(&mut play, n);
+    }
+    person_screen!(play, "no-answers");
+}
+
+#[test]
+fn a_person_sees_why_a_talk_stopped() {
+    let play = stop(
+        &decision(false),
+        Control::Terminal,
+        Some("The room is not free."),
+    );
+    person_screen!(play, "stop");
+}
+
+#[test]
+fn a_person_sees_each_finding_with_its_agents() {
+    person_screen!(joined_review(), "findings");
+}
+
+#[test]
+fn a_person_sees_the_middle_number_and_its_range() {
+    let mut play = forecast();
+    for (n, choice) in [
+        (1, "number 3\nNo new files."),
+        (2, "number 5"),
+        (3, "number 7"),
+        (4, "number 9"),
+        (5, "number 11\nThe new files are large."),
+    ] {
+        play.cast(n, choice);
+    }
+    person_screen!(play, "numbers");
+}
+
 #[test]
 fn a_decision_has_one_screen_for_each_outcome() {
     let mut due = decision(true);
@@ -233,6 +512,7 @@ fn a_decision_with_no_option_says_what_is_missing() {
     }
     assert_eq!(outcome(&play), Some(Outcome::TooFew));
     screen!(play, "decision-too-few");
+    person_screen!(play, "few-options");
 }
 
 #[test]
@@ -408,6 +688,116 @@ fn a_review_names_the_three_heaviest_findings_and_no_winner() {
     ] {
         let text = show(&play, request).to_lowercase();
         assert!(!text.contains("winner") && !text.contains(" top"), "{text}");
+    }
+}
+
+fn joined_review() -> Play {
+    let mut play = open("review", 5, false, "What needs a repair?", &[]);
+    for (n, answer) in [
+        (3, "finding\nThe gate sticks."),
+        (1, "finding\nThe gate sticks."),
+        (2, "finding\nThe gate sticks."),
+        (4, "finding\nThe latch is loose."),
+    ] {
+        play.cast(n, answer);
+    }
+    play.cast(
+        5,
+        "answer --to e3\nI can fix it.\n---\nanswer --to e6\nI can fix it.",
+    );
+    for n in 1..=4 {
+        play.cast(n, "score A=8 B=7");
+    }
+    play
+}
+
+#[test]
+fn equal_findings_name_all_their_agents_in_entry_order() {
+    let play = joined_review();
+    for request in [Request::Result(()), Request::ResultDetails(())] {
+        let text = show(&play, request);
+        assert_eq!(text.matches("The gate sticks.").count(), 1);
+        assert_eq!(text.matches("The latch is loose.").count(), 1);
+        assert!(text.contains("(agents: s3, s1, s2)"), "{text}");
+        assert!(!text.contains("(agents: s4)"));
+    }
+    let data = data(&play);
+    let mut options = data
+        .options
+        .iter()
+        .map(|item| toml::Value::try_from(item).unwrap());
+    let first = options.next().unwrap();
+    let second = options.next().unwrap();
+    let authors = [3, 1, 2].map(toml::Value::Integer).to_vec();
+    assert_eq!(
+        first.get("authors").or_else(|| second.get("authors")),
+        Some(&toml::Value::Array(authors))
+    );
+    assert_ne!(
+        first.get("authors").is_some(),
+        second.get("authors").is_some()
+    );
+}
+
+#[test]
+fn a_join_never_names_a_sealed_author() {
+    let play = joined_review();
+    let talk = &play.talk;
+    let mut projected = Talk::new(talk.id().clone(), talk.format().clone());
+    let foreign = TrackId { panel: 1, grp: 0 };
+    let start = talk
+        .entries()
+        .find(|row| matches!(row.row.data.value, Payload::Start(_)))
+        .unwrap();
+    let other = talk.entry(EntryNo::new(6).unwrap()).unwrap();
+    let n = u64::try_from(talk.entries().count()).unwrap();
+    let hidden = EntryNo::new(n + 2).unwrap();
+    for saved in talk.entries() {
+        let mut row = saved.row.clone();
+        if let Payload::Close(close) = &mut row.data.value {
+            for group in &mut close.joined {
+                if group.len() == 3 {
+                    group.push(hidden);
+                }
+            }
+        }
+        Planned {
+            n: saved.n,
+            draft: Draft {
+                row,
+                body: saved.body.clone(),
+            },
+        }
+        .apply(&mut projected)
+        .unwrap();
+    }
+    // A join can name a row that its viewer cannot read.
+    for (n, saved) in [(n + 1, start), (n + 2, other)] {
+        let mut row = saved.row.clone();
+        row.place.track = foreign;
+        Planned {
+            n: EntryNo::new(n).unwrap(),
+            draft: Draft {
+                row,
+                body: saved.body.clone(),
+            },
+        }
+        .apply(&mut projected)
+        .unwrap();
+    }
+    for viewer in [Viewer::Person, Viewer::Lead, Viewer::Seat(seat(4))] {
+        let output = render(&projected, MAIN, viewer, Request::ResultJson(())).unwrap();
+        assert_eq!(output.exit, 0);
+        assert!(output.text.contains("(agents: s3, s1, s2)"));
+        let Some(Data::Result(data)) = output.data else {
+            panic!("No result data")
+        };
+        let line = data
+            .options
+            .iter()
+            .find(|line| !line.authors.is_empty())
+            .unwrap();
+        assert_eq!(line.authors.as_slice(), &[seat(3), seat(1), seat(2)]);
     }
 }
 
@@ -742,5 +1132,72 @@ fn a_text_that_looks_like_a_ruling_stands_behind_its_mark_in_each_view() {
         assert!(reached.later_page, "{name}: no text on a later page");
         let is_owed = matches!(name, "decision" | "review" | "devil");
         assert!(reached.owed || !is_owed, "{name}: no card with a debt");
+    }
+}
+
+/// A review of two findings, of which the author answers the first `answered`, and these votes.
+fn two_findings(answered: usize, votes: [&str; 3]) -> Play {
+    let mut play = open("review", 4, false, "What needs a repair?", &[]);
+    play.cast(1, "finding\nThe gate sticks.");
+    play.cast(2, "finding\nThe gate does not close.");
+    play.pass_due();
+    let due: Vec<_> = data_ids(&play).into_iter().take(answered).collect();
+    if due.is_empty() {
+        play.pass_due();
+    } else {
+        let answers: Vec<_> = due
+            .iter()
+            .map(|id| format!("answer --to {id}\nI can fix it."))
+            .collect();
+        play.cast(4, &answers.join("\n---\n"));
+    }
+    for (n, vote) in (1..).zip(votes) {
+        play.cast(n, vote);
+    }
+    assert_eq!(outcome(&play), Some(Outcome::Answered));
+    play
+}
+
+/// The findings of a talk, in the order of their entries.
+fn data_ids(play: &Play) -> Vec<EntryNo> {
+    let is_finding = |row: &&hall_core::talk::Saved| matches!(&row.row.action, hall_core::entry::Action::Say { kind, .. } if kind == "finding");
+    play.talk
+        .entries()
+        .filter(is_finding)
+        .map(|row| row.n)
+        .collect()
+}
+
+#[test]
+fn a_joined_finding_is_open_only_if_none_of_its_texts_has_an_answer() {
+    let votes = ["score A=8 B=8 --same A=B"; 3];
+    let one = show(&two_findings(1, votes), Request::Result(()));
+    assert!(
+        one.contains("\nOpen: each finding has an answer.\n"),
+        "{one}"
+    );
+    let none = show(&two_findings(0, votes), Request::Result(()));
+    let open = "\nOpen: 1 finding has no answer of the author (A=B).\n";
+    assert!(none.contains(open), "{none}");
+}
+
+#[test]
+fn a_review_with_no_joined_finding_keeps_the_bytes_of_its_screens() {
+    let plain = ["score A=8 B=7"; 3];
+    let one = ["score A=8 B=7 --same A=B", "score A=8 B=7", "score A=8 B=7"];
+    for answered in [0, 1] {
+        let (with, without) = (two_findings(answered, one), two_findings(answered, plain));
+        for request in [
+            || Request::Result(()),
+            || Request::ResultDetails(()),
+            || Request::ResultPerson(()),
+            || Request::ResultJson(()),
+        ] {
+            let shown = |play: &Play| {
+                let out = render(&play.talk, MAIN, Viewer::Person, request()).unwrap();
+                format!("{}{:?}", out.text, out.data)
+            };
+            assert!(shown(&with) == shown(&without), "{}", shown(&with));
+        }
     }
 }

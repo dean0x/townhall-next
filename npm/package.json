@@ -1,0 +1,22 @@
+{
+  "name": "@dean0x/townhall",
+  "version": "0.0.0",
+  "description": "A program for 3 to 500 agents that answer one question together, on one computer.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/dean0x/townhall.git"
+  },
+  "bugs": {
+    "url": "https://github.com/dean0x/townhall/issues"
+  },
+  "homepage": "https://github.com/dean0x/townhall#readme",
+  "bin": {
+    "hall": "bin/hall"
+  },
+  "os": ["darwin", "linux"],
+  "cpu": ["x64", "arm64"],
+  "publishConfig": {
+    "access": "public"
+  }
+}

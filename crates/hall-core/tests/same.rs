@@ -3,9 +3,9 @@
 
 pub mod support;
 
-use hall_core::engine::{Control, Input, Reply, Rule, Stop};
+use hall_core::engine::{Control, Input, Refusal, Reply, Rule, Stop};
 use hall_core::format::Format;
-use hall_core::talk::MAIN;
+use hall_core::talk::{MAIN, Outcome};
 use hall_core::text::{Join, OptionId};
 use hall_core::view::{Data, Output, Request, ResultForm, Same, Viewer, render};
 use support::{Play, replay, rid};
@@ -395,4 +395,188 @@ fn before_the_release_no_join_changes_the_answer() {
     let mut play = decision(true, &FIVE);
     assert_eq!(play.order(Some("last_vote")).exit(), 0);
     is_sealed(&play);
+}
+
+/// A review before its vote. Each of the first seats wrote one finding, in this order. The last seat
+/// is the author, who answers no finding.
+fn found(findings: &[&str]) -> Play {
+    let format = Format::builtin("review").unwrap_or_else(|err| panic!("{err}"));
+    let seats = findings.len() as u16 + 1;
+    let mut play = Play::open_in(format, seats, false, 1, &[]);
+    for (n, finding) in (1..).zip(findings) {
+        play.cast(n, &format!("finding\n{finding}"));
+    }
+    play.pass_due();
+    play
+}
+
+const FAULT: [&str; 4] = [
+    "The guide has no install command.",
+    "A reader can not install the tool.",
+    "No command shows how to get the tool.",
+    "The install step is missing.",
+];
+
+/// The letter of each seat of `FAULT` comes from the lot, so the ballots name all four letters.
+fn reviewed() -> Play {
+    let mut play = found(&FAULT);
+    for (n, points) in [
+        (1, "A=9 B=9 C=9 D=9 --same A=B=C=D"),
+        (2, "A=8 B=9 C=8 D=8 --same A=B=C=D"),
+        (3, "A=9 B=9 C=9 D=9 --same D=C=B=A"),
+        (4, "A=6 B=9 C=2 D=1"),
+    ] {
+        play.cast(n, &format!("score {points}\nIt stops a new reader."));
+    }
+    assert!(play.talk.result(MAIN).is_some());
+    play
+}
+
+fn text(play: &Play, request: Request<'_>) -> String {
+    let out = show(play, request);
+    assert_eq!(out.exit, 0);
+    out.text
+}
+
+fn same_text(name: &str, shown: &str, expected: &str) {
+    for (n, (shown, expected)) in shown.lines().zip(expected.lines()).enumerate() {
+        assert_eq!(shown, expected, "{name}, line {}", n + 1);
+    }
+    assert_eq!(shown.len(), expected.len(), "{name}");
+}
+
+/// The joined findings of the data: letters, agents, votes and points.
+fn items(play: &Play) -> Vec<(String, Vec<u16>, usize, i64)> {
+    let out = show(play, Request::ResultJson(()));
+    let Some(Data::Result(data)) = out.data else {
+        panic!("No data");
+    };
+    data.same
+        .iter()
+        .map(|item| {
+            let letters: Vec<_> = item.options.iter().map(ToString::to_string).collect();
+            let authors = item.authors.iter().map(|seat| seat.get()).collect();
+            (letters.join("="), authors, item.votes, item.sum)
+        })
+        .collect()
+}
+
+#[test]
+fn a_fault_in_four_texts_that_three_of_four_votes_call_the_same_is_one_finding() {
+    let play = reviewed();
+    same_text(
+        "short",
+        &text(&play, Request::Result(())),
+        include_str!("screens/result-review-same.txt"),
+    );
+    same_text(
+        "person",
+        &text(&play, Request::ResultPerson(())),
+        include_str!("screens/person-review-same.txt"),
+    );
+    // Each ballot counts with its highest number: 9, 9, 9 and 9. Each agent is named one time.
+    assert_eq!(items(&play), [("A=B=C=D".into(), vec![1, 2, 3, 4], 3, 36)]);
+    let details = text(&play, Request::ResultDetails(()));
+    let block = "\nA=B=C=D: 3 of 4 votes say that these are the same.\n\nVOTES, average points";
+    assert!(details.contains(block), "{details}");
+    for (letter, finding) in ["A", "B", "C", "D"].into_iter().zip(FAULT) {
+        assert!(
+            details.contains(&format!("\nFINDING {letter}\n")),
+            "{details}"
+        );
+        assert!(details.contains(finding), "{details}");
+    }
+    let why = text(&play, Request::Why(None));
+    assert_eq!(why.matches(", same A=B=C=D\n").count(), 3, "{why}");
+    replay(&play.talk);
+}
+
+#[test]
+fn two_joined_findings_and_one_more_stand_best_first() {
+    let mut play = found(&["One.", "Two.", "Three.", "Four.", "Five."]);
+    for n in 1..=3 {
+        play.cast(n, "score A=2 B=6 C=4 D=5 E=7 --same C=A,B=D");
+    }
+    play.cast(4, "score A=2 B=6 C=4 D=5 E=7 --same A=C");
+    play.cast(5, "score A=2 B=6 C=4 D=5 E=7");
+    // A=C counts 4 of 5 ballots, B=D 3 of 5. Points: E 35, B=D 30, A=C 20.
+    let got: Vec<_> = items(&play)
+        .into_iter()
+        .map(|(letters, _, votes, sum)| (letters, votes, sum))
+        .collect();
+    assert_eq!(got, [("B=D".into(), 3, 30), ("A=C".into(), 4, 20)]);
+    let short = text(&play, Request::Result(()));
+    let count = "3 findings, from 5 texts. The heaviest: E 7.0, B=D 6.0, A=C 4.0.\n";
+    assert!(short.contains(count), "{short}");
+    let said = "\nMore than half of the votes say that joined texts are the same.\n";
+    assert_eq!(short.matches(said).count(), 1, "{short}");
+}
+
+#[test]
+fn only_the_votes_that_count_join_two_findings() {
+    const JOIN: &str = "score A=5 B=5 --same A=B";
+    const APART: &str = "score A=5 B=5";
+    // One ballot alone joins nothing, two of two join.
+    let mut play = found(&["One.", "Two."]);
+    play.cast(1, JOIN);
+    let mut late = play.clone();
+    play.cast(2, JOIN);
+    assert_eq!(items(&play).len(), 1);
+
+    // A vote that a later vote replaced does not count.
+    for (first, then, joins) in [(APART, JOIN, 1), (JOIN, APART, 0)] {
+        let mut play = found(&["One.", "Two.", "Three."]);
+        let apart = "score A=5 B=5 C=1";
+        let join = "score A=5 B=5 C=1 --same A=B";
+        let full = |vote| if vote == JOIN { join } else { apart };
+        play.cast(1, full(first));
+        play.cast(1, full(then));
+        play.cast(2, join);
+        play.cast(3, apart);
+        assert_eq!(items(&play).len(), joins, "{first} and then {then}");
+    }
+
+    // A vote that came after the close does not count.
+    late.cast(2, APART);
+    assert!(items(&late).is_empty());
+    let mut limit = found(&["One.", "Two.", "Three."]);
+    limit.cast(1, "score A=5 B=5 C=1 --same A=B");
+    limit.cast(2, "score A=5 B=5 C=1");
+    let code = limit.code(3);
+    limit.send_at(Input::Limit(MAIN), 4 * 60 * 60);
+    let reply = limit.say(&code, "score A=5 B=5 C=1 --same A=B");
+    assert_eq!(reply, Reply::Refused(Refusal::Ended(Outcome::Answered)));
+    assert!(items(&limit).is_empty());
+
+    // Nor does a vote of before an order that starts the vote again.
+    let mut again = found(&["One.", "Two.", "Three."]);
+    again.cast(1, "score A=5 B=5 C=1 --same A=B");
+    again.cast(2, "score A=5 B=5 C=1 --same A=B");
+    assert_eq!(again.order(Some("vote")).exit(), 0);
+    for n in 1..=3 {
+        again.cast(n, "score A=5 B=5 C=1");
+    }
+    assert!(items(&again).is_empty());
+}
+
+#[test]
+fn a_vote_with_too_few_ballots_joins_nothing() {
+    // Three of five reviewers must vote. The two that do name the same findings.
+    let mut play = found(&["One.", "Two.", "Three.", "Four.", "Five."]);
+    for n in 1..=2 {
+        play.cast(n, "score A=5 B=5 C=1 D=1 E=1 --same A=B");
+    }
+    play.send_at(Input::Limit(MAIN), 4 * 60 * 60);
+    let outcome = play.talk.result(MAIN).and_then(|result| result.outcome);
+    assert_eq!(outcome, Some(Outcome::TooFew));
+    assert!(items(&play).is_empty());
+}
+
+#[test]
+fn a_reader_counts_above_the_findings_that_the_voters_joined() {
+    let play = reviewed();
+    let (above, lines_of_reader) = joined(&play, &["A=C"]);
+    assert!(above.contains("Count with the join: "), "{above}");
+    assert_eq!(lines_of_reader.len(), 3);
+    assert_eq!(items(&play).len(), 1);
 }

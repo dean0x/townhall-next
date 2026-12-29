@@ -212,6 +212,70 @@ fn a_review_runs_from_open_to_the_result() {
 }
 
 #[test]
+fn a_review_vote_can_name_findings_as_the_same_and_a_wrong_form_saves_nothing() {
+    let home = Home::new();
+    let _stop = home.stop_on_drop();
+    let table = Table::open(&home, &["review", "Is the door safe?", "--seats", "4"]);
+    table.fill(1, &[], &["The lock does not close."]);
+    table.fill(2, &[], &["The door can not be locked."]);
+    table.pass(&[3, 4]);
+    let code = code(&home, &table.words[0]);
+    let before = rows(&home);
+    let wrong = "The part --same is not valid. Give two or more letters from your card with = between them, each letter one time, such as --same A=B or --same A=B,C=D.\n";
+    for value in ["A", "A=C", "A=A", "A=B,B=A"] {
+        let head = ["score", "A=8", "B=8", "--same", value];
+        let refused = say(&home, &code, &head, "One lock.", 2);
+        assert!(refused.starts_with(wrong), "{value}: {refused}");
+    }
+    assert!(before.is_ok_and(|before| rows(&home).is_ok_and(|after| before == after)));
+    let head = ["score", "A=8", "B=8", "--same", "B=A"];
+    let receipt = say(&home, &code, &head, "One lock.", 0);
+    assert!(receipt.contains(": A=8 B=8, same A=B."), "{receipt}");
+    let second = super::code(&home, &table.words[1]);
+    let head = ["score", "A=8", "B=8", "--same", "A=B"];
+    say(&home, &second, &head, "One lock.", 0);
+    table.fill(3, &["8", "8"], &["One lock."]);
+    // A vote with no group keeps the bytes of its row.
+    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY;
+    let saved = rusqlite::Connection::open_with_flags(home.path.join("hall.db"), flags)
+        .and_then(|db| {
+            let sql = "SELECT group_concat(CAST(data AS TEXT), ' ') FROM entry WHERE CAST(data AS TEXT) LIKE '%Score%'";
+            db.query_row(sql, [], |row| row.get::<_, String>(0))
+        });
+    let saved = saved.unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(saved.matches(r#""same":["A=B"]"#).count(), 2, "{saved}");
+    assert_eq!(saved.matches("same").count(), 2, "{saved}");
+    table.shows(
+        "result",
+        &[
+            "\n1 finding, from 2 texts. The heaviest: A=B 8.0.\nA=B  e",
+            " s1, s2 | ",
+            "\nMore than half of the votes say that joined texts are the same.\n",
+        ],
+    );
+    let data = table.details(&["\nA=B: 2 of 3 votes say that these are the same.\n"]);
+    let expected =
+        serde_json::json!([{"options":["A", "B"], "authors":[1, 2], "votes":2, "sum":24}]);
+    assert_eq!(data.get("same"), Some(&expected));
+}
+
+#[test]
+fn a_format_with_no_key_takes_no_same() {
+    let home = Home::new();
+    let _stop = home.stop_on_drop();
+    let question = ["decision", "Which door?", "--seats", "3"];
+    let options = ["--option", "Oak", "--option", "Ash"];
+    let table = Table::open(&home, &[question, options].concat());
+    table.pass(&[1, 2, 3]);
+    table.pass(&[1, 2, 3]);
+    let code = code(&home, &table.words[0]);
+    let head = ["score", "A=8", "B=8", "--same", "A=B"];
+    let refused = say(&home, &code, &head, "One door.", 2);
+    let text = "The part --same is not valid here. Leave it out.\n";
+    assert!(refused.starts_with(text), "{refused}");
+}
+
+#[test]
 fn a_forecast_runs_from_open_to_the_result() {
     let home = Home::new();
     let _stop = home.stop_on_drop();

@@ -11,7 +11,9 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink};
 use std::os::unix::net::UnixDatagram;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::process::{Command, Output, Stdio};
+#[cfg(debug_assertions)]
+use std::process::Stdio;
+use std::process::{Command, Output};
 use std::time::Duration;
 #[cfg(debug_assertions)]
 use std::time::Instant;
@@ -245,11 +247,29 @@ impl Commits {
         loop {
             match self.next().as_str() {
                 "queued" => open = true,
-                "before_commit" if open => return,
+                "before_commit" if open || self.is_queued_late() => return,
                 "before_commit" => self.release(),
                 _ => (),
             }
         }
+    }
+
+    /// The writer can hold at the commit of a call before the word `queued` of this call comes.
+    /// It holds for 3 s.
+    fn is_queued_late(&self) -> bool {
+        let end = Instant::now() + Duration::from_secs(1);
+        let mut queued = false;
+        while !queued {
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            self.sink.set_read_timeout(Some(left)).unwrap();
+            let mut event = [0; 64];
+            queued = matches!(self.sink.recv(&mut event), Ok(size) if &event[..size] == b"queued");
+        }
+        self.sink.set_read_timeout(Some(support::WAIT)).unwrap();
+        queued
     }
 
     /// Let each commit go on until this is true.
@@ -2457,8 +2477,9 @@ fn each_step_has_its_own_five_seats_on_the_short_screen() {
             play.mode(&format!("s{n}.{start}"), "fail");
         }
     }
-    let out = support::output(&mut play.short(&["--claude", "opus=6"]));
-    let shown = exit(&out, 0);
+    let run = Runner::new(&mut play.short(&["--claude", "opus=6"]), &play.dir);
+    let (status, shown) = run.end_within(Duration::from_secs(40));
+    assert_eq!(status, Some(0), "{shown}");
     for (step, next) in [(1, "\nStep 2 "), (2, "\nStep 3 ")] {
         let start = shown.find(&format!("Step {step} ")).unwrap();
         let part = &shown[start..shown.find(next).unwrap()];

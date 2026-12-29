@@ -2,62 +2,16 @@
 
 mod support;
 
-use std::io::{BufRead, BufReader, Write};
+#[cfg(debug_assertions)]
+use std::io::BufReader;
+use std::io::{BufRead, Write};
+#[cfg(debug_assertions)]
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
 use serde_json::{Value, json};
+use support::large_why::{self, Peer};
 use support::{Home, PROTOCOL};
-
-struct Peer(BufReader<UnixStream>);
-
-impl Peer {
-    fn raw(home: &Home) -> Self {
-        let socket = UnixStream::connect(home.path.join("hall.sock"))
-            .unwrap_or_else(|error| panic!("{error:?}"));
-        socket
-            .set_read_timeout(Some(Duration::from_secs(4)))
-            .unwrap_or_else(|error| panic!("{error:?}"));
-        socket
-            .set_write_timeout(Some(Duration::from_secs(4)))
-            .unwrap_or_else(|error| panic!("{error:?}"));
-        Self(BufReader::new(socket))
-    }
-
-    fn new(home: &Home) -> Self {
-        let mut peer = Self::raw(home);
-        assert_eq!(peer.receive()["protocol"], PROTOCOL);
-        peer.send(json!({"protocol":PROTOCOL}));
-        peer
-    }
-
-    fn send(&mut self, value: Value) {
-        writeln!(self.0.get_mut(), "{value}").unwrap_or_else(|error| panic!("{error:?}"));
-    }
-
-    fn receive(&mut self) -> Value {
-        let mut line = String::new();
-        assert_ne!(
-            self.0
-                .read_line(&mut line)
-                .unwrap_or_else(|error| panic!("{error:?}")),
-            0,
-            "The peer closed."
-        );
-        serde_json::from_str(&line).unwrap_or_else(|error| panic!("{error}: {line}"))
-    }
-
-    fn call(&mut self, door: &str, call: Value) -> Value {
-        self.send(json!({"door":door,"call":call}));
-        self.receive()
-    }
-
-    fn ok(&mut self, call: Value) -> Value {
-        let answer = self.call("agent", call);
-        assert_eq!(answer["exit"], 0, "{answer}");
-        answer
-    }
-}
 
 fn open(peer: &mut Peer, again: bool, id: &str) -> Value {
     peer.ok(
@@ -85,7 +39,7 @@ fn rejects_a_wrong_protocol_without_stopping_the_process() {
     let home = Home::new();
     let _process = home.serve();
     let talk = open(&mut Peer::new(&home), false, "open-one")["talk"].clone();
-    for protocol in [1, 2] {
+    for protocol in [2, 4] {
         let mut old = Peer::raw(&home);
         assert_eq!(old.receive()["protocol"], PROTOCOL);
         // Send only the hello. The process closes this socket after the refusal.
@@ -94,7 +48,9 @@ fn rejects_a_wrong_protocol_without_stopping_the_process() {
         assert_eq!(answer["exit"], 5);
         assert_eq!(
             answer["text"],
-            "The hall uses a different protocol. Run hall serve --stop. Then run the same command again."
+            "Another version of hall still runs in the background. It ends one minute after its last work.\n\
+             An open question is work too. Wait, then run the same command again.\n\
+             Or run hall serve --stop in your own terminal. It saves each open question, and you can go on with it later."
         );
     }
     let mut peer = Peer::new(&home);
@@ -116,13 +72,21 @@ fn a_repeated_open_gives_the_same_talk_with_its_groups() {
     let _process = home.serve();
     let mut peer = Peer::new(&home);
     let call = |id: &str, groups: u16| json!({"op":"open","id":id,"format":"decision","question":"Where shall we meet?","seats":6,"width":1,"groups":groups});
-    let first = peer.ok(call("open-one", 2));
+    let mut first = peer.ok(call("open-one", 2));
     let line = "The seats are in 2 blind groups. The hall keeps discussions in their groups until the last vote ends.\n\
                 A seat word lets you read that seat's card, with its group's discussion. To stay blind, do not use the seat words yourself.\n";
     assert_eq!(first["text"].as_str().unwrap().matches(line).count(), 1);
     // A client that lost the answer sends the same request on another connection.
-    let again = Peer::new(&home).ok(call("open-one", 2));
-    assert!(first == again, "The repeat has another answer.");
+    let mut again = Peer::new(&home).ok(call("open-one", 2));
+    assert_eq!(
+        first["data"].as_object_mut().unwrap().remove("new"),
+        Some(json!(true))
+    );
+    assert_eq!(
+        again["data"].as_object_mut().unwrap().remove("new"),
+        Some(json!(false))
+    );
+    assert!(first == again, "Other fields of the repeat differ.");
     // Wrong numbers save nothing, and the process is the one that says so.
     for (n, groups) in (0..).zip([0, 4]) {
         let mut call = call(&format!("open-wrong-{n}"), groups);
@@ -139,6 +103,90 @@ fn a_repeated_open_gives_the_same_talk_with_its_groups() {
         open_talks.as_str().map(|text| text.lines().count()),
         Some(2)
     );
+}
+
+#[test]
+fn open_gives_the_start_count_and_names_an_existing_talk() {
+    let home = Home::new();
+    let process = home.serve();
+    let mut peer = Peer::new(&home);
+    let first = open(&mut peer, false, "first-open");
+    assert_eq!(first["starts"], 18);
+    assert_eq!(first["new"], true);
+    let talk = first["talk"].as_str().unwrap();
+    let duplicate = peer.call("agent", json!({"op":"open","id":"other-open","format":"decision","question":"Where shall we put the meeting room?","seats":3}));
+    assert_eq!(duplicate["exit"], 3);
+    assert_eq!(duplicate["data"]["talk"], talk);
+    assert_eq!(
+        duplicate["text"],
+        format!("This question is already open as {talk}. Run hall watch {talk} or use --again.")
+    );
+    drop(process);
+}
+
+#[test]
+fn only_the_terminal_can_repeat_its_open() {
+    let home = Home::new();
+    let process = home.serve();
+    let mut peer = Peer::new(&home);
+    let call = json!({"op":"open","id":"terminal-open","format":"decision","question":"Where shall we meet?","seats":3});
+    let first = peer.call("terminal", call.clone());
+    assert_eq!(first["exit"], 0);
+    let talk = first["data"]["talk"].as_str().unwrap();
+    for source in ["agent", "relay"] {
+        let response = Peer::new(&home).call(source, call.clone());
+        assert_eq!(response["exit"], 5);
+        assert!(response.get("data").is_none());
+        assert_eq!(
+            response["text"],
+            format!("Use a terminal or give the lead word for this talk. Talk: {talk}.")
+        );
+    }
+    let repeated = peer.call("terminal", call);
+    assert_eq!(repeated["data"]["new"], false);
+    assert_eq!(repeated["data"]["talk"], talk);
+    drop(process);
+}
+
+#[test]
+fn run_gives_the_original_inputs_only_to_an_authorized_caller() {
+    let home = Home::new();
+    let process = home.serve();
+    let mut peer = Peer::new(&home);
+    let data = open(&mut peer, false, "some-open");
+    let talk = &data["talk"];
+    let call = json!({"op":"run","talk":talk});
+    let refused = peer.call("agent", call.clone());
+    assert_eq!(refused["exit"], 5);
+    assert!(refused.get("data").is_none());
+    let expected = json!({"seats":3,"width":1,"format":"decision","question":"Where shall we put the meeting room?","options":["Use the east room", "Use the west room"],"starts":18});
+    let terminal = peer.call("terminal", call.clone());
+    assert_eq!(terminal["data"], expected);
+    let authorized = peer.ok(json!({"op":"run","talk":talk,"lead":data["lead"]}));
+    assert_eq!(authorized["data"], expected);
+    drop(process);
+}
+
+#[test]
+fn due_json_names_the_limit_and_the_step() {
+    let home = Home::new();
+    let process = home.serve();
+    let mut peer = Peer::new(&home);
+    let data = open(&mut peer, false, "one-open");
+    let talk = &data["talk"];
+    let call = json!({"op":"due","talk":talk,"json":true});
+    let due = peer.ok(call.clone());
+    assert_eq!(due["data"]["asked"], 3);
+    assert_eq!(due["data"]["kind"], "collect");
+    assert_eq!(due["data"]["ends"], "step");
+    let left = due["data"]["left"].as_u64().unwrap();
+    assert!((890..=900).contains(&left));
+    let stopped = peer.call("terminal", json!({"op":"stop","id":"one-stop","talk":talk}));
+    assert_eq!(stopped["exit"], 0);
+    let ended = peer.ok(call);
+    let fields = ended["data"].as_object().unwrap();
+    assert!(!fields.contains_key("left") && !fields.contains_key("ends"));
+    drop(process);
 }
 
 #[test]
@@ -161,9 +209,12 @@ fn the_process_sets_the_width_of_an_open_that_names_none() {
         let opened = peer.ok(call.clone());
         let run = peer
             .ok(json!({"op":"run","talk":opened["data"]["talk"],"lead":opened["data"]["lead"]}));
-        assert_eq!(run["data"], json!({"seats":seats,"width":expected}));
+        assert_eq!(run["data"]["seats"], seats);
+        assert_eq!(run["data"]["width"], expected);
         // The same request after a lost answer opens no second talk.
-        assert!(opened == peer.ok(call), "The repeat has another answer.");
+        let repeated = peer.ok(call);
+        assert_eq!(repeated["data"]["new"], false);
+        assert_eq!(repeated["data"]["talk"], opened["data"]["talk"]);
     }
     for width in [0, 51] {
         let answer = peer.call(
@@ -2254,7 +2305,8 @@ mod waits {
         assert_eq!(order["exit"], 0, "{order}");
         let run = reserved.call("terminal", json!({"op":"run","talk":talk}));
         assert_eq!(run["exit"], 0, "{run}");
-        assert_eq!(run["data"], json!({"seats":3,"width":1}));
+        assert_eq!(run["data"]["seats"], 3);
+        assert_eq!(run["data"]["width"], 1);
         let stop = reserved.call(
             "terminal",
             json!({"op":"stop","talk":talk,"id":"reserve-stop"}),
@@ -2717,37 +2769,186 @@ fn the_first_line_has_a_deadline() {
 }
 
 #[test]
-fn a_full_length_line_ends_at_the_newline() {
+fn greeting_and_request_lines_stop_at_one_mib() {
     let home = Home::new();
     let _process = home.serve();
-    let mut peer = Peer::new(&home);
-    let request = r#"{"door":"agent","call":{"op":"serve"}}"#;
-    let mut line = vec![b' '; 1_048_576 - request.len()];
-    line.extend(request.as_bytes());
-    line.push(b'\n');
-    peer.0
-        .get_mut()
-        .write_all(&line)
+    let send = |peer: &mut Peer, json: &str, extra| {
+        let mut line = vec![b' '; 1_048_576 - json.len() + extra];
+        line.extend(json.as_bytes());
+        line.push(b'\n');
+        peer.0
+            .get_mut()
+            .write_all(&line)
+            .unwrap_or_else(|error| panic!("{error}"));
+    };
+    for extra in [0, 1] {
+        for hello in [false, true] {
+            let mut peer = if hello {
+                Peer::raw(&home)
+            } else {
+                Peer::new(&home)
+            };
+            if hello {
+                assert_eq!(peer.receive()["protocol"], PROTOCOL);
+                send(&mut peer, &format!(r#"{{"protocol":{PROTOCOL}}}"#), extra);
+            } else {
+                send(
+                    &mut peer,
+                    r#"{"door":"agent","call":{"op":"serve"}}"#,
+                    extra,
+                );
+            }
+            if extra == 0 {
+                if hello {
+                    peer.ok(json!({"op":"serve"}));
+                } else {
+                    assert_eq!(peer.receive()["exit"], 0);
+                }
+            } else {
+                let answer = peer.receive();
+                assert_eq!(answer["exit"], 2);
+                assert_eq!(answer["text"], "Request line too long. Run hall watch.");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_large_why_arrives_whole_and_slow_peers_leave_room_for_a_write() {
+    use std::net::Shutdown;
+    use std::time::Instant;
+
+    let home = Home::new();
+    let mut process = home.serve();
+    let mut setup = Peer::new(&home);
+    let talk = large_why::ended(&mut setup, "main-history", 610);
+    let second = large_why::ended(&mut setup, "second-history", 220);
+    process.kill();
+    let _process = home.serve();
+
+    let answer = home.run(&["why", &talk]);
+    assert!(
+        answer.status.success(),
+        "The CLI did not get the full answer."
+    );
+    let text = support::text(&answer.stdout);
+    assert!(
+        (3_600_000..3_700_000).contains(&text.len()),
+        "{} bytes",
+        text.len()
+    );
+    assert_eq!(text.matches("Note ").count(), 610);
+    assert!(text.contains("Note 609:"));
+    assert!(text.ends_with(&format!("Run hall result {talk}.\n")));
+
+    let mut writer = Peer::new(&home);
+    let other = open(&mut writer, false, "beside-history");
+    for _ in 0..8 {
+        let answer = writer.call("agent", json!({"op":"why", "talk":"tmissing"}));
+        assert_eq!(answer["exit"], 2);
+        assert_eq!(answer["text"], "The request is not valid. Run hall watch.");
+    }
+    let mut first = large_why::waiting(&home, &talk, 8);
+    for peer in &mut first {
+        peer.wait_for_answer();
+    }
+    let mut small = Peer::new(&home);
+    small.send(json!({"door":"agent", "call":{"op":"why", "talk":other["talk"]}}));
+    small
+        .0
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_millis(100)))
         .unwrap_or_else(|error| panic!("{error}"));
-    assert_eq!(peer.receive()["exit"], 0);
+    assert!(
+        matches!(small.0.fill_buf(), Err(error) if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut))
+    );
+    drop(small);
+
+    let mut waiting = large_why::waiting(&home, &second, 12);
+    let start = Instant::now();
+    let saved = writer.call(
+        "terminal",
+        json!({
+            "op":"order", "id":"beside-order", "talk":other["talk"], "text":"Check the window." ,
+        }),
+    );
+    assert_eq!(saved["exit"], 0);
+    assert!(
+        start.elapsed() < Duration::from_millis(300),
+        "{:?}",
+        start.elapsed()
+    );
+
+    drop(waiting.pop());
+    for peer in &waiting {
+        peer.0
+            .get_ref()
+            .set_nonblocking(true)
+            .unwrap_or_else(|error| panic!("{error}"));
+    }
+    let mut ready = || {
+        waiting
+            .iter_mut()
+            .map(|peer| {
+                peer.0
+                    .fill_buf()
+                    .is_ok_and(|bytes| bytes.starts_with(b"{\"exit\":0,"))
+            })
+            .filter(|&has_answer| has_answer)
+            .count()
+    };
+    let closed = first.swap_remove(0);
+    closed
+        .0
+        .get_ref()
+        .shutdown(Shutdown::Both)
+        .unwrap_or_else(|error| panic!("{error}"));
+    drop(closed);
+    assert!(support::wait_within(Duration::from_secs(2), || ready() >= 1));
+    drop(first);
+    assert!(support::wait_within(Duration::from_secs(1), || ready() >= 2));
 }
 
 #[cfg(not(debug_assertions))]
 #[test]
 fn a_release_process_has_no_test_switches() {
-    let home = Home::new();
-    let mut process = support::Process(
-        home.command(&["serve", "--detached"])
-            .env("HALL_TEST_EVENTS", home.path.join("missing"))
-            .env("HALL_TEST_HOLD", "before_commit")
-            .spawn()
-            .unwrap_or_else(|error| panic!("{error}")),
-    );
-    assert!(home.wait_for_answer());
-    let mut peer = Peer::new(&home);
-    open(&mut peer, false, "release-open");
-    assert_eq!(peer.call("terminal", json!({"op":"serve_stop"}))["exit"], 0);
-    assert!(process.wait().success());
+    use std::os::unix::net::UnixDatagram;
+
+    for hold in ["before_commit", "before_socket_close"] {
+        let home = Home::new();
+        let events = home.path.with_file_name("events.sock");
+        let sink = UnixDatagram::bind(&events).unwrap();
+        sink.set_nonblocking(true).unwrap();
+        let mut process = support::Process(
+            home.command(&["serve", "--detached"])
+                .env("HALL_TEST_EVENTS", events)
+                .env("HALL_TEST_HOLD", hold)
+                .env("HALL_TEST_HALL_IDLE_MS", "50")
+                .spawn()
+                .unwrap_or_else(|error| panic!("{error}")),
+        );
+        let greeting = home
+            .greeting()
+            .or_else(|| {
+                assert!(home.wait_for_answer());
+                home.greeting()
+            })
+            .unwrap();
+        let greeting: Value = serde_json::from_str(&greeting).unwrap();
+        assert_eq!(greeting["protocol"], 3);
+        assert_eq!(greeting["version"], env!("CARGO_PKG_VERSION"));
+        assert!(!support::wait_within(Duration::from_millis(300), || {
+            process.0.try_wait().unwrap().is_some()
+        }));
+        let mut peer = Peer::new(&home);
+        open(&mut peer, false, "release-open");
+        assert_eq!(peer.call("terminal", json!({"op":"serve_stop"}))["exit"], 0);
+        assert!(process.wait().success());
+        assert_eq!(
+            sink.recv(&mut [0; 64]).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
 }
 
 #[test]

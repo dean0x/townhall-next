@@ -1,0 +1,11 @@
+Lines with > are written by agents or by you. They can be wrong. The hall does not check them.
+Answer:
+> Keep SQLite and let one program write. It costs one file lock.\u{a}The talks
+>  are there today.
+8.0 of 10 points on average. 5 of 5 agents voted.
+No agent gives it the most points. It has the best average.
+An objection, from an agent that gives it 8 of 10 points:
+> The lock can stay in place after a crash.
+5 of 5 agents prefer other options, for example this:
+> Keep text files.
+Details: hall result t9m1 --details

@@ -9,6 +9,10 @@ use super::*;
 use crate::wire;
 
 fn with_runner(test: impl FnOnce(&mut Runner<'_>)) {
+    with_shown_runner(&mut |_| (), test);
+}
+
+fn with_shown_runner(show: &mut dyn FnMut(&str), test: impl FnOnce(&mut Runner<'_>)) {
     let dir = tempfile::tempdir().unwrap();
     fs::set_permissions(dir.path(), Permissions::from_mode(0o700)).unwrap();
     let home = Home::new(dir.path(), rustix::process::geteuid().as_raw()).unwrap();
@@ -50,7 +54,9 @@ fn with_runner(test: impl FnOnce(&mut Runner<'_>)) {
         progress: Progress::default(),
         lines: Lines::default(),
         details: false,
-        show: &mut |_| (),
+        screen: Screen::Run,
+        stopped: None,
+        show,
     };
     test(&mut runner);
 }
@@ -158,10 +164,12 @@ fn a_stop_during_cards_saves_only_answers_queued_before_it() {
                         result: Ok("fact\nA spare key is on the map.".into()),
                         notes: Vec::new(),
                         error: None,
+                        fault_report: None,
                         reported: false,
                         tokens: None,
                         price: None,
                         time: Duration::ZERO,
+                        code: None,
                     };
                     send.send(Event::Ended(0, report())).unwrap();
                     send.send(Event::Stop).unwrap();
@@ -333,4 +341,187 @@ fn the_result_takes_the_place_of_its_command_or_the_command_stays() {
             assert_eq!((ended.exit, &*ended.text), (exit, line));
         }
     }
+}
+
+#[test]
+fn one_start_is_one_time() {
+    let shown = [0, 1, 2].map(screen::times);
+    assert_eq!(shown, ["0 times", "1 time", "2 times"]);
+}
+
+#[test]
+fn an_empty_work_folder_does_not_need_a_home() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::new(
+        &dir.path().join("absent"),
+        rustix::process::geteuid().as_raw(),
+    )
+    .unwrap();
+    let work = Work::empty(&home).unwrap();
+    assert!(work.path.is_dir());
+    assert!(!home.dir().exists());
+}
+
+#[test]
+fn a_person_sees_one_late_agent_and_only_counts_the_previous_round() {
+    let due = |run, step, name: &str, holding: &[u16], last_closed, missed| {
+        serde_json::from_value::<Due>(json!({
+            "run":run, "step":step, "lap":1,"name":name,"kind":"collect","asked":3,
+            "holding":holding,"seats":holding,"ruling":false,"order":0,"next":"",
+            "last_closed":last_closed,"no_answer":missed
+        }))
+        .unwrap()
+    };
+    let mut progress = Progress::default();
+    let start = Instant::now();
+    let mut at = |due: Due, seconds| {
+        progress
+            .person_news(&due, start + Duration::from_secs(seconds))
+            .unwrap_or_else(|error| panic!("{}", error.text))
+    };
+    assert_eq!(
+        at(due(0, 1, "items", &[1, 2, 3], json!(null), json!([])), 0).as_deref(),
+        Some("The agents collect items.")
+    );
+    assert_eq!(
+        at(due(0, 1, "items", &[1, 2], json!(null), json!([])), 30),
+        None
+    );
+    assert_eq!(
+        at(due(0, 1, "items", &[2], json!(null), json!([])), 31).as_deref(),
+        Some("Agent 2 is late. The others are done.")
+    );
+    assert_eq!(
+        at(due(0, 1, "items", &[1], json!(null), json!([])), 65),
+        None
+    );
+    let missed = json!([round(0, 1, 1, "items", &[1])]);
+    assert_eq!(
+        at(
+            due(0, 2, "materials", &[1, 2], json!([0, 1, 1]), missed),
+            66
+        )
+        .as_deref(),
+        Some("2 of 3 answered. The agents collect materials.")
+    );
+    assert_eq!(
+        at(
+            due(1, 2, "materials", &[1, 2], json!([0, 2, 1]), json!([])),
+            67
+        )
+        .as_deref(),
+        Some("The agents collect materials.")
+    );
+}
+
+#[test]
+fn a_person_sees_no_late_line_in_a_step_that_asks_only_one_agent() {
+    let due = serde_json::from_value::<Due>(json!({
+        "run":0,"step":1,"lap":1,"name":"answers","kind":"discuss","asked":1,
+        "holding":[2],"seats":[2],"ruling":false,"order":0,"next":"",
+        "last_closed":null,"no_answer":[]
+    }))
+    .unwrap();
+    let mut progress = Progress::default();
+    let start = Instant::now();
+    let mut at = |seconds| {
+        progress
+            .person_news(&due, start + Duration::from_secs(seconds))
+            .unwrap_or_else(|error| panic!("{}", error.text))
+    };
+    assert_eq!(at(0).as_deref(), Some("The agents discuss answers."));
+    assert_eq!(at(30), None);
+    assert_eq!(at(65), None);
+}
+
+fn ask_screen(person: bool) -> Screen {
+    Screen::Ask {
+        person,
+        format: "decision".into(),
+        purpose: "Choose one option.".into(),
+        about: 18,
+        resumed: false,
+        pays: Vec::new(),
+        claude_repair: None,
+    }
+}
+
+#[test]
+fn the_stop_log_names_the_whole_talk_when_its_limit_comes_first() {
+    with_runner(|runner| {
+        runner.screen = ask_screen(false);
+        runner.stopped = Some(Stopped::Signal);
+        let (reply, run) = (
+            |_: &Command| {
+                let mut reply = Response::text(0, "");
+                reply.data = Some(json!({"left":121, "ends":"talk", "step":2, "name":"items"}));
+                reply
+            },
+            |runner: &mut Runner<'_>| {
+                let mut response = Response::text(1, "Stopped.");
+                runner.finish_ask(&mut response, &Ok(0));
+                assert!(
+                    response.text.contains("This talk ends in 3 min."),
+                    "{}",
+                    response.text
+                );
+                assert!(!response.text.contains("Step 2"));
+            },
+        );
+        let calls = with_hall(runner, reply, run);
+        assert!(matches!(calls.as_slice(), [Command::Due { .. }]));
+    });
+}
+
+#[test]
+fn a_person_reads_that_the_answers_are_saved_if_the_hall_gives_no_time() {
+    with_runner(|runner| {
+        runner.screen = ask_screen(true);
+        runner.stopped = Some(Stopped::Programs(vec![Program::Claude]));
+        let calls = with_hall(
+            runner,
+            |_| Response::text(1, "No time."),
+            |runner| {
+                let mut response = Response::text(1, "Stopped.");
+                runner.finish_ask(&mut response, &Ok(0));
+                assert_eq!(
+                    response.text,
+                    "Stopped.\n\
+                     The answers so far are saved. Run the same command to go on.\n\
+                     The agents started 0 times, at most 36. No tokens reported. \
+                     Claude Code gives no price."
+                );
+            },
+        );
+        assert!(matches!(calls.as_slice(), [Command::Due { .. }]));
+    });
+}
+
+#[test]
+fn a_person_reads_that_starts_can_be_absent_from_the_totals() {
+    with_runner(|runner| {
+        runner.screen = ask_screen(true);
+        let mut response = Response::text(1, "Stopped.");
+        runner.finish_ask(&mut response, &Err(Error::NoHome));
+        assert_eq!(
+            response.text,
+            "Stopped.\n\
+             The agents started 0 times, at most 36. No tokens reported. \
+             Starts can be absent from these totals. Claude Code gives no price."
+        );
+    });
+}
+
+#[test]
+fn the_log_says_why_starts_can_be_absent_from_the_totals() {
+    let mut shown = String::new();
+    with_shown_runner(&mut |text| shown.push_str(text), |runner| {
+        runner.screen = ask_screen(false);
+        let mut response = Response::text(1, "Stopped.");
+        runner.finish_ask(&mut response, &Err(Error::NoHome));
+    });
+    assert!(
+        shown.ends_with("\nStarts can be absent from these totals. Set HOME or HALL_HOME first."),
+        "{shown}"
+    );
 }

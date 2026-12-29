@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use hall_core::engine::{Control, Extent, Refusal, Reply};
 use hall_core::entry::{Place, RequestId, SeatId, TalkId};
+use hall_core::format::StepKind;
 use hall_core::integrity::word;
 use hall_core::talk::MAIN;
 use hall_core::text::{self, Field, escape};
@@ -16,18 +17,15 @@ use tokio::sync::Semaphore;
 
 use crate::door::{self, Access, Needs};
 use crate::store::{self, Loaded, Store};
-use crate::wire::{Command, Limit, ReadItem, Response, Source};
+use crate::wire::{BAD_WORD, Command, Limit, ReadItem, Response, Source};
 use crate::writer::{
     self, Active, Answer, Answered, Ask, Call, NewTalk, Request, Snapshot, Writer,
 };
 
 const READERS: usize = 8;
-const CONTROL: &str = "Use a terminal or give the lead word for this talk.";
 const READER_WAIT: Duration = Duration::from_secs(3);
 const VERIFY_LINES: usize = 20;
 const VERIFY_ID_CHARS: usize = 160;
-const WORD: &str = "Invalid seat or lead word. Check the word and run the same command again.";
-
 #[derive(Debug)]
 pub enum Refused {
     Writer(writer::Error),
@@ -49,8 +47,14 @@ impl Refused {
 
     pub fn response(self) -> Response {
         match self {
-            Self::Writer(error) => Response::text(error.exit(), error.to_string()),
-            Self::Word => Response::text(2, WORD),
+            Self::Writer(error) => {
+                let mut response = Response::text(error.exit(), error.to_string());
+                if let writer::Error::Duplicate(id) = error {
+                    response.data = Some(json!({"talk":id.as_str()}));
+                }
+                response
+            }
+            Self::Word => Response::text(2, BAD_WORD),
             Self::Code => Response::text(
                 2,
                 "Not saved. Invalid act code. Get a new card with your seat word.",
@@ -178,7 +182,7 @@ impl Dispatch {
             Access::Lead => Ok(Control::Lead(source.into())),
             Access::Source => Ok(Control::Terminal),
             Access::WrongWord => Err(Refused::Word),
-            Access::Refuse => Err(Refused::Door(format!("{CONTROL} Talk: {}.", id.as_str()))),
+            Access::Refuse => Err(writer::Error::NeedsControl(id.clone()).into()),
         }
     }
 
@@ -397,7 +401,18 @@ impl Dispatch {
                 json,
                 details,
                 same,
+                person,
             } => {
+                if person
+                    && matches!(source, Source::Terminal)
+                    && !json
+                    && !details
+                    && same.is_empty()
+                {
+                    return self
+                        .view(talk_id(&talk)?, view::Request::ResultPerson(()))
+                        .await;
+                }
                 let form = if json {
                     ResultForm::Json
                 } else if details {
@@ -414,7 +429,12 @@ impl Dispatch {
                 return self.view(talk_id(&talk)?, request).await;
             }
             Command::Why { talk, entry } => {
-                return self.view(talk_id(&talk)?, view::Request::Why(entry)).await;
+                let active = self.active(talk_id(&talk)?).await?;
+                return tokio::task::spawn_blocking(move || {
+                    render(&active.saved, Viewer::Person, view::Request::Why(entry))
+                })
+                .await
+                .map_err(|_| writer::Error::Offline)?;
             }
             Command::Watch { talk, .. } => {
                 return self
@@ -485,6 +505,36 @@ impl Dispatch {
             view::Request::Due(())
         };
         let mut answer = render(saved, Viewer::Person, request)?;
+        if let Some(serde_json::Value::Object(data)) = &mut answer.data {
+            let (place, plan) = saved.talk.current(MAIN).ok_or(writer::Error::Damaged)?;
+            let index = usize::from(place.step.checked_sub(1).ok_or(writer::Error::Damaged)?);
+            let step = saved
+                .talk
+                .format()
+                .steps()
+                .get(index)
+                .ok_or(writer::Error::Damaged)?;
+            let kind = match step.kind {
+                StepKind::Collect => "collect",
+                StepKind::Discuss => "discuss",
+                StepKind::Vote => "vote",
+            };
+            data.insert("asked".into(), json!(plan.eligible.len()));
+            data.insert("kind".into(), json!(kind));
+            if matches!(source, Source::Relay) {
+                let closed = saved
+                    .talk
+                    .last_closed(MAIN)
+                    .map(|place| (place.run, place.step, place.lap));
+                data.insert("last_closed".into(), json!(closed));
+                let outcome = saved.talk.result(MAIN).and_then(|result| result.outcome);
+                data.insert("outcome".into(), json!(outcome));
+            }
+            if let Some((left, ends)) = active.remaining(Instant::now()) {
+                data.insert("left".into(), json!(left.as_secs()));
+                data.insert("ends".into(), json!(ends));
+            }
+        }
         if words {
             let mut entries = Vec::new();
             let due = saved.talk.due(MAIN).ok_or(writer::Error::Damaged)?;
@@ -671,6 +721,17 @@ fn default_width(seats: u16) -> u16 {
     if seats > 50 { 16 } else { 5 }
 }
 
+/// What a runner needs to go on with an open talk.
+#[derive(serde::Serialize)]
+struct Inputs<'a> {
+    seats: usize,
+    width: u16,
+    format: &'a str,
+    question: &'a str,
+    options: Vec<&'a str>,
+    starts: u32,
+}
+
 /// The answer has data only if a runner has work to do.
 fn can_run(saved: &Loaded) -> Result<Response> {
     let id = saved.talk.id().as_str();
@@ -692,7 +753,20 @@ fn can_run(saved: &Loaded) -> Result<Response> {
         ));
     }
     let mut response = Response::text(0, format!("{id} is open. Run hall due {id}."));
-    response.data = Some(json!({"seats":roster.seats.len(),"width":roster.width}));
+    let question = saved
+        .talk
+        .question()
+        .and_then(|id| saved.talk.entry(id))
+        .and_then(|entry| entry.body.as_deref())
+        .ok_or(writer::Error::Damaged)?;
+    response.data = Some(json!(Inputs {
+        seats: roster.seats.len(),
+        width: roster.width,
+        format: saved.talk.format().name(),
+        question,
+        options: saved.talk.given_options().ok_or(writer::Error::Damaged)?,
+        starts: saved.talk.extent().ok_or(writer::Error::Damaged)?.starts,
+    }));
     Ok(response)
 }
 
@@ -754,7 +828,8 @@ fn opened(open: writer::Opened) -> Response {
     }
     let mut answer = Response::text(0, text);
     answer.data = Some(
-        json!({"talk":talk,"entry":open.entry,"lead":open.lead,"seats":seats,"words_saved":open.words_saved}),
+        json!({"talk":talk,"entry":open.entry,"lead":open.lead,"seats":seats,"words_saved":open.words_saved,
+               "starts":open.extent.starts,"new":open.new}),
     );
     answer
 }

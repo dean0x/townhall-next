@@ -1,0 +1,34 @@
+#!/bin/sh
+# Start the program of this system. It is in a folder beside this file.
+set -eu
+
+self=$0
+links=0
+while [ -L "$self" ]; do
+  links=$((links + 1))
+  if [ "$links" -gt 40 ]; then
+    echo "hall: more than 40 links lead to hall. Install it again: npm install -g @dean0x/townhall" >&2
+    exit 1
+  fi
+  next=$(readlink -- "$self")
+  case $next in
+    /*) self=$next ;;
+    *) self=$(dirname -- "$self")/$next ;;
+  esac
+done
+# CDPATH can send `cd` to another folder. It is cleared here only, so that hall gets the
+# environment of the caller.
+folder=$(unset CDPATH && cd -P -- "$(dirname -- "$self")" && pwd)
+
+host="$(uname -s) $(uname -m)"
+case $host in
+  "Darwin arm64") system=darwin-arm64 ;;
+  "Darwin x86_64") system=darwin-x64 ;;
+  "Linux aarch64" | "Linux arm64") system=linux-arm64 ;;
+  "Linux x86_64") system=linux-x64 ;;
+  *)
+    echo "hall: no program for this system ($host). Build hall from its source: https://github.com/dean0x/townhall" >&2
+    exit 1
+    ;;
+esac
+exec "$folder/$system/hall" "$@"

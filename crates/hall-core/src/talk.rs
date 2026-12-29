@@ -11,10 +11,10 @@ use crate::entry::{
     Action, Arrival, Door, Entry, EntryNo, PartKey, Place, RequestId, Row, SeatId, TalkId, TrackId,
 };
 use crate::format::{Format, Step, StepKind};
-use crate::text::OptionId;
+use crate::text::{Join, OptionId};
 
 /// The rules number of a new talk. This build knows each number from 1 to this one.
-pub const RULES: u32 = 2;
+pub const RULES: u32 = 3;
 pub const MAIN: TrackId = TrackId { panel: 0, grp: 0 };
 pub const SLOT: &str = "";
 pub(crate) const MOST_WIDTH: u16 = 50;
@@ -176,6 +176,9 @@ pub enum Act {
     Score {
         scores: BTreeMap<OptionId, i16>,
         because: Vec<EntryNo>,
+        /// The groups of options that the voter names as the same.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        same: Vec<Join>,
     },
     Number {
         value: u64,
@@ -297,6 +300,8 @@ pub(crate) struct Track {
     pub used: Duration,
     pub run_used: Duration,
     pub laps: BTreeMap<(u16, u16), Arc<Lap>>,
+    /// The close of each round. Keep it after a restart drops the round.
+    pub closes: BTreeMap<Place, EntryNo>,
     /// The first discussion starts for all groups at once. Keep it across restarts.
     first_discussion: Option<EntryNo>,
     pub present: Option<(u16, u16)>,
@@ -397,6 +402,14 @@ impl Talk {
 
     pub fn question(&self) -> Option<EntryNo> {
         self.open
+    }
+
+    /// The options supplied at open, in the given order.
+    pub fn given_options(&self) -> Option<Vec<&str>> {
+        self.given
+            .iter()
+            .map(|&id| self.entry(id)?.body.as_deref())
+            .collect()
     }
 
     pub fn orders(&self) -> impl Iterator<Item = (u32, EntryNo)> + '_ {
@@ -824,12 +837,13 @@ pub(crate) fn apply_saved(talk: &mut Talk, entry: Saved) -> Result<(), ApplyErro
             log.bytes = bytes;
         }
         (A::Close, P::Close(_)) if active => {
-            let lap = talk
-                .tracks
-                .get_mut(&id)
-                .and_then(|track| track.laps.get_mut(&(row.place.step, row.place.lap)))
+            let track = talk.tracks.get_mut(&id).ok_or(ApplyError::Row)?;
+            let lap = track
+                .laps
+                .get_mut(&(row.place.step, row.place.lap))
                 .ok_or(ApplyError::Row)?;
             Arc::make_mut(lap).close = Some(n);
+            track.closes.insert(row.place, n);
         }
         (A::Shown(seat), P::Shown(_)) if present.is_some() => {
             let log = Arc::make_mut(talk.seats.get_mut(seat).ok_or(ApplyError::Row)?);

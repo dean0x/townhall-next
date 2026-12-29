@@ -11,8 +11,12 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const PROTOCOL: u32 = 3;
 pub const LINE_CAP: usize = 1024 * 1024;
-pub const INCOMPATIBLE: &str =
-    "The hall uses a different protocol. Run hall serve --stop. Then run the same command again.";
+const WHY_CAP: usize = 16 * LINE_CAP;
+pub const BAD_WORD: &str =
+    "Invalid seat or lead word. Check the word and run the same command again.";
+pub const INCOMPATIBLE: &str = "Another version of hall still runs in the background. It ends one minute after its last work.\n\
+     An open question is work too. Wait, then run the same command again.\n\
+     Or run hall serve --stop in your own terminal. It saves each open question, and you can go on with it later.";
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -167,6 +171,8 @@ pub enum Command {
         /// The options that the reader takes as one, only as letters.
         #[serde(default)]
         same: Vec<Join>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        person: bool,
     },
     Why {
         talk: String,
@@ -300,7 +306,20 @@ impl<R: AsyncBufRead + Unpin> Lines<R> {
     }
 
     pub async fn read<T: DeserializeOwned>(&mut self) -> Result<Option<T>, Error> {
-        for _ in 0..=LINE_CAP {
+        self.read_limited(LINE_CAP).await
+    }
+
+    pub async fn response(&mut self, command: &Command) -> Result<Option<Response>, Error> {
+        let cap = if matches!(command, Command::Why { .. }) {
+            WHY_CAP
+        } else {
+            LINE_CAP
+        };
+        self.read_limited(cap).await
+    }
+
+    async fn read_limited<T: DeserializeOwned>(&mut self, cap: usize) -> Result<Option<T>, Error> {
+        for _ in 0..=cap {
             let chunk = self.input.fill_buf().await?;
             if chunk.is_empty() {
                 return if self.partial.is_empty() {
@@ -311,7 +330,7 @@ impl<R: AsyncBufRead + Unpin> Lines<R> {
             }
             let end = chunk.iter().position(|&byte| byte == b'\n');
             let n = end.unwrap_or(chunk.len());
-            if self.partial.len() + n > LINE_CAP {
+            if self.partial.len() + n > cap {
                 return Err(Error::Size);
             }
             self.partial.extend_from_slice(&chunk[..n]);
@@ -336,12 +355,52 @@ pub fn is_user(socket: &tokio::net::UnixStream, owner: u32) -> io::Result<bool> 
 }
 
 pub fn encode(value: &impl Serialize) -> Result<Vec<u8>, Error> {
-    let mut bytes = serde_json::to_vec(value).map_err(|_| Error::Frame)?;
-    if bytes.len() > LINE_CAP {
+    encode_limited(value, LINE_CAP)
+}
+
+pub fn encode_why(response: &Response) -> Result<Vec<u8>, Error> {
+    encode_limited(response, WHY_CAP)
+}
+
+fn encode_limited(value: &impl Serialize, cap: usize) -> Result<Vec<u8>, Error> {
+    let mut line = LineWriter {
+        bytes: Vec::with_capacity(128),
+        cap,
+        too_long: false,
+    };
+    let encoded = serde_json::to_writer(&mut line, value);
+    if line.too_long {
         return Err(Error::Size);
     }
-    bytes.push(b'\n');
-    Ok(bytes)
+    encoded.map_err(|_| Error::Frame)?;
+    line.bytes.push(b'\n');
+    Ok(line.bytes)
+}
+
+struct LineWriter {
+    bytes: Vec<u8>,
+    cap: usize,
+    too_long: bool,
+}
+
+impl io::Write for LineWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() > self.cap - self.bytes.len() {
+            self.too_long = true;
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
+        let end = self.bytes.len() + bytes.len();
+        if end + 1 > self.bytes.capacity() {
+            let capacity = (2 * self.bytes.capacity()).max(end + 1).min(self.cap + 1);
+            self.bytes.reserve_exact(capacity - self.bytes.len());
+        }
+        self.bytes.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 pub async fn write(
@@ -350,4 +409,60 @@ pub async fn write(
 ) -> Result<(), Error> {
     output.write_all(&encode(value)?).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use serde::ser::SerializeSeq;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn only_the_why_client_accepts_a_larger_response() {
+        for (command, cap) in [
+            (Command::Serve {}, 1_048_576),
+            (
+                Command::Why {
+                    talk: "tabcd".into(),
+                    entry: None,
+                },
+                16_777_216,
+            ),
+        ] {
+            for extra in [0, 1] {
+                let payload = "x".repeat(cap - 20 + extra);
+                let frame = format!("{{\"exit\":0,\"text\":\"{payload}\"}}\n");
+                let mut lines = Lines::new(frame.as_bytes());
+                let response = lines.response(&command).await;
+                if extra == 0 {
+                    assert!(matches!(response, Ok(Some(reply)) if reply.text.len() == cap - 20));
+                } else {
+                    assert!(matches!(response, Err(Error::Size)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_encoder_stops_before_the_rest_of_a_long_value() {
+        struct Long<'a>(&'a Cell<usize>);
+
+        impl Serialize for Long<'_> {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                let mut sequence = serializer.serialize_seq(Some(64))?;
+                let chunk = "x".repeat(32_768);
+                for n in 1..=64 {
+                    self.0.set(n);
+                    sequence.serialize_element(&chunk)?;
+                }
+                sequence.end()
+            }
+        }
+
+        let chunks = Cell::new(0);
+        assert!(matches!(encode(&Long(&chunks)), Err(Error::Size)));
+        assert_eq!(chunks.get(), 32);
+    }
 }

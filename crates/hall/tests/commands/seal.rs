@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::process::Output;
 
-use crate::{Home, Value, answer, code, json, open, run, say};
+use crate::{Home, Value, answer, code, json, open, run, say, without_clock};
 
 const KEYS: &[&str] = &[
     "exit",
@@ -39,7 +39,18 @@ fn sealed_keys(value: &Value) {
     match value {
         Value::Object(fields) => {
             for (key, value) in fields {
-                assert!(KEYS.contains(&key.as_str()), "Unexpected key: {key}");
+                let due_field = fields.contains_key("holding")
+                    && match key.as_str() {
+                        "asked" => value.as_u64().is_some_and(|n| n <= 500),
+                        "kind" => matches!(value.as_str(), Some("collect" | "discuss" | "vote")),
+                        "left" => value.is_u64(),
+                        "ends" => matches!(value.as_str(), Some("step" | "talk")),
+                        _ => false,
+                    };
+                assert!(
+                    KEYS.contains(&key.as_str()) || due_field,
+                    "Unexpected key: {key}"
+                );
                 if EMPTY.contains(&key.as_str()) {
                     assert!(value.is_null(), "Nonempty field: {key}");
                 }
@@ -237,6 +248,7 @@ impl<'a> Talk<'a> {
                 3,
             ),
             (vec!["open", "decision", "Another room?"], 2),
+            (vec!["ask", "Where should we keep the cache?"], 2),
             (vec!["say", used, "pass"], 0),
             (
                 vec![
@@ -272,13 +284,13 @@ impl<'a> Talk<'a> {
 }
 
 fn stable(mut bytes: String) -> String {
-    // Only the random here-document word changes on each card.
+    // The random here-document word changes on each card, and the seconds change with the clock.
     if let Some((_, tail)) = bytes.split_once("<<'")
         && let Some((end, _)) = tail.split_once('\'')
     {
         bytes = bytes.replace(end, "ENDWORD");
     }
-    bytes
+    without_clock(bytes)
 }
 
 #[test]
@@ -299,8 +311,8 @@ fn real_commands_keep_values_sealed_until_release() {
     assert_eq!(
         names,
         BTreeSet::from([
-            "due", "format", "help", "join", "next", "open", "order", "read", "result", "rule",
-            "run", "say", "serve", "silent", "stop", "verify", "watch", "why",
+            "ask", "due", "format", "help", "join", "next", "open", "order", "read", "result",
+            "rule", "run", "say", "serve", "silent", "stop", "verify", "watch", "why",
         ])
     );
 
@@ -483,6 +495,29 @@ fn a_review_keeps_its_weights_sealed_until_release() {
     play.act(1, &["score", "A=4"], "");
     released(&play, "why", &marks);
     released(&play, "result", &["5.5", finding]);
+}
+
+#[test]
+fn a_review_shows_no_one_before_the_release_that_a_vote_names_findings_as_the_same() {
+    let home = Home::new();
+    let _stop = home.stop_on_drop();
+    let opened = open_format(&home, "review");
+    let play = Talk::new(&home, &opened);
+    play.act(0, &["finding"], "Quartz page 2 has a fault");
+    play.act(1, &["finding"], "Quartz page 3 has a fault");
+    play.pass(&[2]);
+    // The card of each reviewer asks for `--same A=C`, so the vote names another pair.
+    let marks = ["Quartz same reason", ", same A=B"];
+    let head = ["score", "A=7", "B=2", "--same", "A=B"];
+    let ballot = play.act(0, &head, marks[0]);
+    play.inspect(&ballot, marks[0], Some(marks[1]));
+    for (args, exit) in play.open_views(&ballot) {
+        both(&home, &args, exit, &["same", "joined"]);
+    }
+    play.log_lacks(&marks);
+    play.act(1, &head, "");
+    released(&play, "why", &marks);
+    released(&play, "result", &["are the same"]);
 }
 
 #[cfg(debug_assertions)]

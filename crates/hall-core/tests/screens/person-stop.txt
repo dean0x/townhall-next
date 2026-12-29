@@ -1,0 +1,5 @@
+Lines with > are written by agents or by you. They can be wrong. The hall does not check them.
+No result. A person stopped the talk in step 5 (last vote).
+Reason:
+> The room is not free.
+Details: hall result t9m1 --details

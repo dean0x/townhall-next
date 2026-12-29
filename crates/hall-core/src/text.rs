@@ -230,6 +230,30 @@ const BRIEF: usize = 100;
 
 /// The first line of a text that is not blank, behind its mark. It says if more follows.
 pub fn print_brief(entry: EntryNo, author: Author, text: &str) -> String {
+    format!("{entry} {author} | {}", brief(text))
+}
+
+/// Format text behind a mark on every row. Each row has at most 78 signs.
+pub fn rows(text: &str, whole: bool) -> String {
+    const WIDTH: usize = 76;
+    let shown = if whole { escape(text) } else { brief(text) };
+    let mut marked = String::new();
+    for (n, c) in shown.chars().enumerate() {
+        if n.is_multiple_of(WIDTH) {
+            if n != 0 {
+                marked.push('\n');
+            }
+            marked.push_str("> ");
+        }
+        marked.push(c);
+    }
+    if !marked.is_empty() {
+        marked.push('\n');
+    }
+    marked
+}
+
+pub(crate) fn brief(text: &str) -> String {
     let mut lines = text.split('\n').filter(|line| !line.trim().is_empty());
     let line = lines.next().unwrap_or_default();
     let mut is_cut = lines.next().is_some();
@@ -255,8 +279,10 @@ pub fn print_brief(entry: EntryNo, author: Author, text: &str) -> String {
             end = shown.len();
         }
     }
-    let more = if is_cut { " [...]" } else { "" };
-    format!("{entry} {author} | {shown}{more}")
+    if is_cut {
+        shown.push_str(" [...]");
+    }
+    shown
 }
 
 /// The sign changes the one before it: a joiner, a selector, a skin tone or an accent.
@@ -365,10 +391,14 @@ pub struct Join(Vec<OptionId>);
 impl Join {
     /// The order of the letters plays no role.
     pub fn parse(text: &str) -> Option<Self> {
-        let mut options: Vec<_> = text
-            .split('=')
-            .map(OptionId::parse)
-            .collect::<Option<_>>()?;
+        Self::new(
+            text.split('=')
+                .map(OptionId::parse)
+                .collect::<Option<_>>()?,
+        )
+    }
+
+    pub(crate) fn new(mut options: Vec<OptionId>) -> Option<Self> {
         options.sort_unstable();
         (options.len() > 1).then_some(Self(options))
     }
@@ -433,6 +463,8 @@ pub enum Answer<'a> {
         kind: &'a str,
         scores: BTreeMap<OptionId, i16>,
         because: Vec<EntryNo>,
+        /// The groups of options that the voter names as the same, by their first letters.
+        same: Vec<Join>,
         reason: Text<'a>,
     },
     Number {
@@ -614,10 +646,10 @@ fn is_ballot(line: &str) -> bool {
     }
 }
 
-/// Read the value of a flag. A list of facts can have spaces around its commas.
+/// Read the value of a flag. A list can have spaces around its commas.
 fn flag_value<'a>(flag: &str, tokens: &mut Peekable<impl Iterator<Item = &'a str>>) -> String {
     let mut value = tokens.next().unwrap_or_default().to_owned();
-    if flag == "--because" {
+    if matches!(flag, "--because" | "--same") {
         while let Some(more) = tokens.next_if(|next| goes_on(&value, next)) {
             value.push_str(more);
         }
@@ -634,6 +666,7 @@ pub fn goes_on(list: &str, next: &str) -> bool {
 struct Head<'a> {
     to: Option<Target>,
     because: Vec<EntryNo>,
+    same: Vec<Join>,
     words: Vec<&'a str>,
 }
 
@@ -677,9 +710,22 @@ fn set_flag(head: &mut Head<'_>, flag: &str, value: &str) -> Result<(), AnswerEr
                 head.because.push(id);
             }
         }
+        "--same" if head.same.is_empty() => head.same = same_groups(value).ok_or(Fault::Same)?,
         _ => return Err(Fault::Flag.into()),
     }
     Ok(())
+}
+
+/// `A=C,B=D`: each group has two letters or more, and no letter stands two times.
+fn same_groups(value: &str) -> Option<Vec<Join>> {
+    let mut groups: Vec<_> = value.split(',').map(Join::parse).collect::<Option<_>>()?;
+    let mut seen = BTreeSet::new();
+    let mut letters = groups.iter().flat_map(Join::options);
+    if !letters.all(|&letter| seen.insert(letter)) {
+        return None;
+    }
+    groups.sort_unstable_by(|a, b| a.options().cmp(b.options()));
+    Some(groups)
 }
 
 fn entry_no(value: &str) -> Option<EntryNo> {
@@ -747,12 +793,16 @@ fn parse_ballot<'a>(
         .iter()
         .any(|word| word.contains('=') || starts_score(word))
     {
+        if !head.same.is_empty() {
+            return Err(Fault::NoSame.into());
+        }
         return parse_choice(kind, &head.words, because, body);
     }
     Ok(Answer::Score {
         kind,
         scores: read_scores(&head.words).ok_or(Fault::Numbers)?,
         because,
+        same: head.same,
         reason: read_reason(body)?,
     })
 }
@@ -841,6 +891,9 @@ fn parse_texts<'a>(
     body: &'a str,
     cli: bool,
 ) -> Result<Answer<'a>, AnswerError> {
+    if !head.same.is_empty() {
+        return Err(Fault::NoSame.into());
+    }
     let mut sections = parts(body);
     let first = sections.next().ok_or(Fault::NoText)?;
     let first = if cli && head.to.is_none() && head.because.is_empty() && has_head(kind, first) {
@@ -898,6 +951,9 @@ fn text_part<'a>(kind: &str, section: &'a str) -> Result<Part<'a>, AnswerError> 
     let head = read_head(tokens)?;
     if !head.words.is_empty() {
         return Err(Fault::SameLine.into());
+    }
+    if !head.same.is_empty() {
+        return Err(Fault::NoSame.into());
     }
     Ok(Part {
         to: head.to,
@@ -974,6 +1030,8 @@ pub enum Fault {
     Because,
     ManyFacts(u16),
     Numbers,
+    Same,
+    NoSame,
     Number,
     Separator,
     NoText,
@@ -998,6 +1056,10 @@ impl fmt::Display for Fault {
             Self::Numbers => {
                 "The numbers are not valid. Give each letter on your card one number."
             }
+            Self::Same => {
+                "The part --same is not valid. Give two or more letters from your card with = between them, each letter one time, such as --same A=B or --same A=B,C=D."
+            }
+            Self::NoSame => "The part --same is not valid here. Leave it out.",
             Self::Number => {
                 "The number is not valid. Write one whole number with only digits, with no comma, point or unit."
             }

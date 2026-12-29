@@ -1,0 +1,135 @@
+name: Build
+
+# Build the four programs and pack them. It only reads, and it uses no cache, so each file comes
+# from this commit.
+on:
+  workflow_call:
+    outputs:
+      sums:
+        description: The SHA-256 sums of the release files.
+        value: ${{ jobs.package.outputs.sums }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - system: linux-x64
+            target: x86_64-unknown-linux-musl
+            runner: ubuntu-24.04
+          - system: linux-arm64
+            target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    env:
+      SYSTEM: ${{ matrix.system }}
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the toolchain of rust-toolchain.toml
+        run: rustup toolchain install
+      - name: Install the musl C compiler and target
+        run: scripts/musl-setup.sh "$TARGET"
+      - run: cargo build --release --locked -p hall --target "$TARGET"
+      - name: Check that the program is static
+        shell: bash
+        run: |
+          mkdir -p "programs/$SYSTEM"
+          cp "target/$TARGET/release/hall" "programs/$SYSTEM/hall"
+          kind=$(file --brief "programs/$SYSTEM/hall")
+          echo "$kind"
+          grep -Eq 'static-pie linked|statically linked' <<<"$kind"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: program-${{ matrix.system }}
+          path: programs
+          if-no-files-found: error
+          retention-days: 1
+
+  # One macOS runner builds both programs.
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the toolchain of rust-toolchain.toml
+        run: rustup toolchain install
+      - run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - run: >-
+          cargo build --release --locked -p hall
+          --target aarch64-apple-darwin --target x86_64-apple-darwin
+      - name: Place the programs by system
+        run: |
+          mkdir -p programs/darwin-arm64 programs/darwin-x64
+          cp target/aarch64-apple-darwin/release/hall programs/darwin-arm64/hall
+          cp target/x86_64-apple-darwin/release/hall programs/darwin-x64/hall
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: program-darwin
+          path: programs
+          if-no-files-found: error
+          retention-days: 1
+
+  package:
+    needs: [linux, macos]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      sums: ${{ steps.sums.outputs.sums }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: program-*
+          path: programs
+          merge-multiple: true
+      - name: Pack the npm package and the archives
+        shell: bash
+        run: |
+          packed=$(scripts/pack.sh programs release)
+          version=${packed##*townhall-}
+          version=${version%.tgz}
+          for pair in darwin-arm64:aarch64-apple-darwin darwin-x64:x86_64-apple-darwin \
+            linux-arm64:aarch64-unknown-linux-musl linux-x64:x86_64-unknown-linux-musl; do
+            system=${pair%:*}
+            chmod 0755 "programs/$system/hall"
+            tar -czf "release/hall-$version-${pair#*:}.tar.gz" \
+              -C "programs/$system" hall -C "$PWD" LICENSE README.md
+          done
+      - name: Sum the release files
+        id: sums
+        shell: bash
+        run: |
+          cd release
+          sha256sum -- *.tar.gz *.tgz >SHA256SUMS
+          cat SHA256SUMS
+          {
+            echo 'sums<<END_OF_SUMS'
+            cat SHA256SUMS
+            echo END_OF_SUMS
+          } >>"$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: npm-package
+          path: release
+          if-no-files-found: error
+          # A release job can start again for 30 days, and needs these same files.
+          retention-days: 30

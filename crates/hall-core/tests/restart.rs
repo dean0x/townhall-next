@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use hall_core::engine::{Control, GiveOrder, Input, NoAnswer, Refusal, Reply, Say, Stop};
 use hall_core::entry::{Action, Arrival, Door, EntryNo};
+use hall_core::format::Format;
 use hall_core::talk::{MAIN, Outcome, Payload};
 use hall_core::text::AnswerInput;
 use hall_core::view::{Data, Receipt, Request, Viewer, render};
@@ -697,14 +698,17 @@ fn each_round_keeps_its_close_and_its_texts_after_a_restart() {
     check_rounds(&play);
 
     // The first round of facts is closed, and the second one is not.
-    let hidden = render(&play.talk, MAIN, Viewer::Person, Request::Why(None)).unwrap();
-    assert!(
-        hidden
-            .text
-            .contains(&format!("{old} fact (does not count)"))
-    );
-    assert!(hidden.text.contains("The map shows a bridge."));
-    assert!(!hidden.text.contains(&new.to_string()));
+    let saved = replay(&play.talk);
+    for talk in [&play.talk, &saved] {
+        let why = |id| render(talk, MAIN, Viewer::Person, Request::Why(Some(id))).unwrap();
+        assert_eq!(
+            why(old).text,
+            format!(
+                "{old} fact (does not count)\n{old} s1 | The map shows a bridge.\nRun hall result t9m1.\n"
+            )
+        );
+        assert_eq!(why(new).text, "No entry to show.\nRun hall result t9m1.\n");
+    }
 
     while play.talk.result(MAIN).is_none() {
         let is_vote = matches!(step(&play).0, 3 | 5);
@@ -726,4 +730,45 @@ fn each_round_keeps_its_close_and_its_texts_after_a_restart() {
     let shown = render(&play.talk, MAIN, Viewer::Person, Request::Why(None)).unwrap();
     assert!(shown.text.contains("The map shows a bridge."));
     assert!(shown.text.contains("The guide shows a gate."));
+}
+
+#[test]
+fn a_review_vote_that_names_the_same_findings_gives_one_result_after_a_restart() {
+    let format = Format::builtin("review").unwrap();
+    let mut play = Play::open_in(format, 4, false, 1, &[]);
+    for n in 1..=3 {
+        play.cast(n, &format!("finding\nPage {n} has no source."));
+    }
+    play.cast(4, "pass");
+    let vote = "score A=9 B=4 C=9 --same A=C";
+    let shown = |play: &Play| {
+        let request = Request::ResultJson(());
+        let out = render(&play.talk, MAIN, Viewer::Person, request).unwrap();
+        let Some(Data::Result(data)) = out.data else {
+            panic!("No data");
+        };
+        format!("{:?}", data.same)
+    };
+    let mut straight = play.clone();
+    votes(&mut straight, 3, vote);
+    assert!(
+        shown(&straight).contains("votes: 3"),
+        "{}",
+        shown(&straight)
+    );
+
+    // The process stops after one vote, and goes on from the saved rows.
+    let mut resumed = play.clone();
+    resumed.cast(1, vote);
+    resumed.talk = replay(&resumed.talk);
+    resumed.cast(2, vote);
+    resumed.cast(3, vote);
+    assert_eq!(shown(&resumed), shown(&straight));
+
+    // An order starts the vote again, and the same votes join the same findings.
+    play.cast(1, vote);
+    assert_eq!(order(&mut play, "again", Some("vote")).exit(), 0);
+    votes(&mut play, 3, vote);
+    assert_eq!(shown(&play), shown(&straight));
+    replay(&play.talk);
 }

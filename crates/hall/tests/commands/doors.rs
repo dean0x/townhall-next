@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::process::Output;
 
-use crate::{Home, Value, answer, code, json, open, output, run, say, say_output};
+use crate::{Home, Value, answer, code, json, open, output, run, say, say_output, without_clock};
 
 pub const MARKS: &[&str] = &[
     "CLAUDECODE",
@@ -92,6 +92,8 @@ fn each_command_uses_the_expected_door() {
         (vec!["why", talk], 0),
         (vec!["serve"], 0),
         (vec!["verify", talk], 0),
+        // With no program flag an agent starts nothing.
+        (vec!["ask", "Which lamp is on?"], 2),
     ];
     let control = controls(talk, &ruling);
     let lead_only = ["due", talk, "--words"];
@@ -113,7 +115,7 @@ fn each_command_uses_the_expected_door() {
         .collect();
     assert_eq!(actual, table);
 
-    let before = run(&home, &["due", talk, "--json"], 0);
+    let before = without_clock(run(&home, &["due", talk, "--json"], 0));
     let count = rows(&home);
     for args in control
         .iter()
@@ -139,7 +141,10 @@ fn each_command_uses_the_expected_door() {
         }
     }
     run(&home, &terminal, 5);
-    assert_eq!(run(&home, &["due", talk, "--json"], 0), before);
+    assert_eq!(
+        without_clock(run(&home, &["due", talk, "--json"], 0)),
+        before
+    );
     assert_eq!(rows(&home), count);
 
     for (args, exit) in free {

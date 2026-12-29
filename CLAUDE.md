@@ -26,8 +26,15 @@
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
+scripts/check-workflows.sh
 ```
-Some tests run only on a Mac, because access lists and the sandbox exist only there. CI runs both on Linux and on macOS.
+Some tests run only on a Mac, because access lists and the sandbox exist only there. CI runs the tests on Linux, on static musl and on macOS. Keep the name of its last job, `ci`.
+
+## Package and release
+- `npm/` holds the npm package `@dean0x/townhall`. `scripts/pack.sh` packs it with the four programs. Never publish the folder `npm/` itself: it has no program.
+- `build.yml` makes the package. `install.yml` installs it on four systems with `scripts/check-install.sh`.
+- `release.yml` runs from a tag `vX.Y.Z` on `main`, with two approvals. `scripts/check-release.sh` holds its decisions. A run by hand is a dry run.
+- No workflow has a long-lived token or a secret.
 
 ## This repo is public
 Each push is public at once, also a branch and a commit text. No plan, report, private name or path of a computer enters it.

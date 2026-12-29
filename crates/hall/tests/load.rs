@@ -896,6 +896,47 @@ fn tool(name: &str, args: &[&str]) -> String {
     text(&out.stdout).to_owned()
 }
 
+#[test]
+#[ignore = "run separately with the release build"]
+fn twenty_slow_why_peers_use_at_most_ten_percent_more_memory_than_eight() {
+    use support::large_why::{self, Peer};
+
+    let home = Home::new();
+    let mut process = home.serve();
+    let talk = large_why::ended(&mut Peer::new(&home), "memory", 610);
+    process.kill();
+    let process = home.serve();
+    let pid = process.0.id().to_string();
+    let peak = || {
+        (0..5)
+            .map(|_| {
+                thread::sleep(Duration::from_millis(20));
+                must(
+                    tool("ps", &["-o", "rss=", "-p", &pid])
+                        .trim()
+                        .parse::<usize>(),
+                )
+            })
+            .max()
+            .unwrap_or_else(|| panic!("No memory sample."))
+    };
+
+    let mut eight = large_why::waiting(&home, &talk, 8);
+    for peer in &mut eight {
+        peer.wait_for_answer();
+    }
+    let before = peak();
+    let twelve = large_why::waiting(&home, &talk, 12);
+    let after = peak();
+    assert!(before > 0);
+    assert!(
+        after * 10 <= before * 11,
+        "8 peers: {before} KiB; 20 peers: {after} KiB"
+    );
+    println!("8 peers: {before} KiB; 20 peers: {after} KiB");
+    drop((eight, twelve));
+}
+
 /// The most that one look saw.
 #[derive(Default)]
 struct Most {

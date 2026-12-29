@@ -453,7 +453,11 @@ fn added(play: &mut Play, answer: AnswerInput<'_>) -> Vec<(String, Act, String)>
 fn points(a: i16, b: i16, because: Vec<EntryNo>) -> Act {
     let letters = ["A", "B"].map(|letter| OptionId::parse(letter).unwrap());
     let scores = letters.into_iter().zip([a, b]).collect();
-    Act::Score { scores, because }
+    Act::Score {
+        scores,
+        because,
+        same: Vec::new(),
+    }
 }
 
 #[test]
@@ -678,5 +682,49 @@ fn a_number_has_no_near_form() {
             ("A=14\nIt is far.", WORD),
             ("A: 14\nIt is far.", WORD),
         ],
+    );
+}
+
+const SAME: &str = "The part --same is not valid. Give two or more letters from your card with = between them, each letter one time, such as --same A=B or --same A=B,C=D.";
+const NO_SAME: &str = "The part --same is not valid here. Leave it out.";
+
+/// A review at its vote, with one finding of each of the three reviewers.
+fn at_review_vote() -> Play {
+    let format = Format::builtin("review").unwrap();
+    let mut play = Play::open_in(format, 4, false, 1, &[]);
+    for n in 1..=3 {
+        play.cast(n, &format!("finding\nPage {n} has no source."));
+    }
+    play.pass_due();
+    play
+}
+
+#[test]
+fn a_group_of_the_same_that_the_vote_can_not_take_is_refused_and_not_saved() {
+    let example = "\nEach NUMBER is a whole number from 0 to 10. Use this first line:\nscore A=NUMBER B=NUMBER C=NUMBER";
+    let mut play = at_review_vote();
+    let head = "score A=9 B=4 C=9 --same";
+    let lines = ["A", "A=D", "A=B,B=C", "A=A", "A=B,C"].map(|value| format!("{head} {value}"));
+    let cases: Vec<_> = lines.iter().map(|line| (line.as_str(), SAME)).collect();
+    check(&mut play, example, &cases);
+    // A decision has no key for it.
+    let mut play = at_vote();
+    check(&mut play, SCORE, &[("score A=8 B=3 --same A=B", NO_SAME)]);
+}
+
+#[test]
+fn a_saved_vote_has_the_groups_of_the_same_in_one_order() {
+    let mut play = at_review_vote();
+    let head = ["score", "A=9", "B=4", "C=9", "--same", "C=A"];
+    let answer = AnswerInput::Cli {
+        head: &head,
+        body: "",
+    };
+    let [(_, Act::Score { same, .. }, _)] = &added(&mut play, answer)[..] else {
+        panic!("No vote");
+    };
+    assert_eq!(
+        same.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        ["A=C"]
     );
 }
