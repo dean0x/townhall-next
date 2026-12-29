@@ -940,6 +940,30 @@ fn the_log_shows_the_real_cap_and_the_folder_choice() {
     assert_eq!(starts(&home), 1);
 }
 
+#[test]
+fn ask_with_dir_lets_claude_agents_work_in_that_folder() {
+    let home = Home::new();
+    ask::stand_ins(&home);
+    let _server = home.stop_on_drop();
+    let folder = home.dir().join("material");
+    fs::create_dir(&folder).unwrap();
+    let folder = folder.to_str().unwrap();
+    let (exit, shown) = terminal(&home, &["ask", QUESTION, "--dir", folder, "--starts", "1"]);
+    assert_eq!(exit, 1, "{shown}");
+    let line = format!("\nThey see your question and can read this folder: {folder}\n");
+    assert!(shown.contains(&line), "{shown}");
+    assert_eq!(starts(&home), 1);
+    for start in fs::read_dir(home.dir().join("stub")).unwrap() {
+        let start = start.unwrap().path();
+        if start.is_dir() {
+            let args = fs::read_to_string(start.join("args")).unwrap();
+            assert!(args.starts_with("claude\n"), "{args}");
+            let work = fs::read_to_string(start.join("folder")).unwrap();
+            assert_eq!(work.trim_end(), folder);
+        }
+    }
+}
+
 const BOTH: [&str; 4] = ["--claude", "default=3", "--codex", "default=2"];
 
 fn switch(home: &Home, name: &str) {

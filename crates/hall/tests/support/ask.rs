@@ -38,7 +38,7 @@ pub fn stand_ins(home: &Home) {
         1,
     ).replace(
         "sleep 0.2 </dev/null >/dev/null 2>&1 &",
-        "printf '%s\\n' \"${0##*/}\" \"$@\" >\"$HOME/stub/$$/args\"\n[ ! -f \"$HOME/stub/fail\" ] || exit 3\nsleep 0.2 </dev/null >/dev/null 2>&1 &",
+        "printf '%s\\n' \"${0##*/}\" \"$@\" >\"$HOME/stub/$$/args\"\npwd -P >\"$HOME/stub/$$/folder\"\n[ ! -f \"$HOME/stub/fail\" ] || exit 3\nsleep 0.2 </dev/null >/dev/null 2>&1 &",
     ).replace(
         "seat=${lines%%",
         r#"case "$lines" in
