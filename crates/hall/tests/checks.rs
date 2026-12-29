@@ -153,7 +153,7 @@ fn the_workflow_check_refuses_each_broken_rule() {
         (
             "SECURITY.md",
             "",
-            "Or https://github.com/dean0x/townhall-next.\n",
+            "The direct link to the form is https://github.com/dean0x/townhall-next/security/advisories/new.\n",
             ADDRESS,
         ),
     ];
@@ -189,30 +189,6 @@ fn the_workflow_check_needs_the_ignored_folder_of_local_data() {
         (
             Some(1),
             "check-workflows.sh: no line of .gitignore names the folder of local tool data\n"
-                .to_owned()
-        )
-    );
-}
-
-#[test]
-fn the_workflow_check_drops_no_pass_in_silence() {
-    let home = Home::new();
-    let tree = copy(&home);
-    let security = tree.join("SECURITY.md");
-    let text = done(fs::read_to_string(&security));
-    let without: String = text
-        .lines()
-        .filter(|line| !line.contains("townhall-next"))
-        .map(|line| format!("{line}\n"))
-        .collect();
-    assert_ne!(without, text);
-    done(fs::write(&security, without));
-    assert_eq!(
-        check(&home, &tree),
-        (
-            Some(1),
-            "check-workflows.sh: the line of the report link is gone, so remove its pass from this \
-             script: SECURITY.md\n"
                 .to_owned()
         )
     );

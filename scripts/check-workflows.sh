@@ -80,15 +80,9 @@ $(grep -nE 'gh[pousr]_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{22}|npm_[A-Za-z0-9
 EOF
 done
 
-# The report form of this repository has its address in this one line until the first release.
-link='The direct link to the form is https://github.com/dean0x/townhall-next/security/advisories/new.'
-grep -qxF -- "$link" SECURITY.md ||
-  fault "the line of the report link is gone, so remove its pass from this script: SECURITY.md"
-
 for file in README.md SECURITY.md CLAUDE.md docs/*.md npm/package.json npm/bin/hall; do
   report "an address of the build repository" "$file" <<EOF
-$(grep -n -i 'townhall-next' "$file" |
-    if [ "$file" = SECURITY.md ]; then grep -vxE "[0-9]+:$link"; else cat; fi)
+$(grep -n -i 'townhall-next' "$file")
 EOF
 
   # Take the right install lines out. Each other line that installs a `hall` is a fault.
