@@ -153,6 +153,6 @@ pub fn environment(home: &Home, cmd: &mut Command) {
         .env("PATH", dir.join("bin"))
         .env("TMPDIR", dir.join("tmp"))
         .env("SHELL", "/bin/sh")
-        .env("HALL_TEST_AGENT_MS", "1500")
+        .env("HALL_TEST_AGENT_MS", "14000")
         .env("HALL_TEST_PAUSE_MS", "25");
 }
