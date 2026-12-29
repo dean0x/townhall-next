@@ -72,7 +72,7 @@ cargo test --release --locked -p hall --test load five_hundred_seats_ -- --ignor
 ```
 
 ## `hall why` after orders
-Date: 2026-12-28. Engine only: no disk, no socket, no process and no model. Release build. The load average of the computer was 4.7 at the start.
+Date: 2026-12-28. Engine only: no disk, no socket, no process and no model. Release build. The load average of the computer was 4.7 at the start. The measured code was older than the present code. Its change for the speed of `hall why` is the same.
 
 The talks are a `decision` with two options and facts of about 125 characters. An order from the facts makes the agents start again from there, and `hall why` still shows the old texts. Each time is for one render of the text for a person, from 20 renders.
 
