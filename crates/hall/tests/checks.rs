@@ -258,3 +258,22 @@ fn the_install_check_refuses_another_package_before_it_starts() {
         )
     );
 }
+
+#[test]
+fn the_workflow_check_refuses_the_other_ending_of_a_workflow() {
+    let home = Home::new();
+    let tree = copy(&home);
+    done(fs::write(
+        tree.join(".github/workflows/other.yaml"),
+        "on: push\npermissions: write-all\n",
+    ));
+    assert_eq!(
+        check(&home, &tree),
+        (
+            Some(1),
+            "check-workflows.sh: a workflow ends in .yml, so rename it: \
+             .github/workflows/other.yaml\n"
+                .to_owned()
+        )
+    );
+}

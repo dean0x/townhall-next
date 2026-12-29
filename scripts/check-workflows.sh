@@ -29,6 +29,11 @@ code() {
 pinned='(\./\.github/workflows/[A-Za-z0-9_-]+\.yml'
 pinned="$pinned|[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)+@[0-9a-f]{40} # v[0-9]+\.[0-9]+\.[0-9]+)"
 
+# GitHub runs this ending too, and the checks below read *.yml only.
+for file in .github/workflows/*.yaml; do
+  [ ! -e "$file" ] || fault "a workflow ends in .yml, so rename it: $file"
+done
+
 for file in .github/workflows/*.yml; do
   report "an action needs a full commit SHA and its version" "$file" <<EOF
 $(code "$file" | grep -E "uses[\"']?[[:space:]]*:" |
