@@ -32,13 +32,21 @@ pub struct Pays {
 /// A program that can start, or the line with its repair.
 type Found = Result<Pays, String>;
 
-/// Check each program that the talk starts. With `choose`, Codex takes the place of a Claude Code
-/// that is not ready, and the second value is the repair of Claude Code. An error ends `ask` before
-/// it opens a talk.
+/// What the hall can do if the command names no program and Claude Code is not ready.
+#[derive(Clone, Copy)]
+pub(super) enum Instead {
+    /// Codex takes its place.
+    Take,
+    /// The refusal names the way to choose Codex.
+    Name,
+}
+
+/// Check each program that the talk starts. If Codex takes the place of Claude Code, the second
+/// value is the repair of Claude Code. An error ends `ask` before it opens a talk.
 pub(super) fn ready(
     home: &Home,
     models: &mut Vec<(Program, String, u16)>,
-    choose: bool,
+    instead: Option<Instead>,
     person: bool,
     stop: &Arc<AtomicBool>,
     show: &mut dyn FnMut(&str),
@@ -49,7 +57,7 @@ pub(super) fn ready(
     let claude_repair = found
         .iter()
         .find_map(|program| program.as_ref().err())
-        .filter(|_| choose)
+        .filter(|_| matches!(instead, Some(Instead::Take)))
         .cloned();
     if claude_repair.is_some() {
         let codex = check_all(home, &[Program::Codex], person, stop, show)?;
@@ -74,6 +82,13 @@ pub(super) fn ready(
     }
     if repairs.is_empty() {
         return Ok((pays, claude_repair));
+    }
+    if matches!(instead, Some(Instead::Name)) {
+        let seats: u16 = models.iter().map(|(.., n)| n).sum();
+        repairs.push_str(&format!(
+            "\nOr, to use Codex, add --codex default={seats} to the same command. \
+             Codex agents can read the files on this computer."
+        ));
     }
     let (head, one) = if claude_repair.is_some() {
         ("No agent program is ready.", "You need only one of them. ")

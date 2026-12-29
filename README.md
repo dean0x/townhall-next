@@ -99,7 +99,7 @@ Each agent has one seat. `decision` and `review` ran with real agents. The other
 ## What it does not hide
 
 - The agents send your question to Anthropic or to OpenAI. The files that they read go there too.
-- If only Codex is ready, `hall ask` starts it by itself. Codex agents can read the files on your computer.
+- If only Codex is ready, `hall ask` starts it by itself, but not with `--json` or a redirected output. Codex agents can read the files on your computer.
 - A Codex agent can read each file of your user, also the store of the hall. Its text goes to OpenAI and later to the other agents.
 - Another program of your user can read the store. `hall` hides votes and answers only in its own commands.
 

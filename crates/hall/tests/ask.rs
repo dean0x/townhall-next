@@ -1384,6 +1384,11 @@ fn calls(home: &Home) -> Vec<String> {
 
 const SIGNED_OUT: &str = "echo '{\"loggedIn\":false}'; exit 1";
 
+/// The refusal where no person would read that the hall took Codex.
+const NOT_SEEN: &str = "An agent program of this command is not ready. No talk opened.\n\
+claude: not signed in. Run: claude auth login\n\
+Or, to use Codex, add --codex default=5 to the same command. Codex agents can read the files on this computer.";
+
 #[test]
 fn with_no_program_ready_ask_opens_nothing_and_names_each_repair() {
     let home = Home::new();
@@ -1407,7 +1412,7 @@ You need only one of them. Then run the same command again.\n"
     assert_eq!(shown, format!("Checking claude.\nChecking codex.\n{log}"));
     let reply = json(&home, &["ask", QUESTION, "--json"]);
     assert_eq!(reply["exit"], 2, "{reply}");
-    assert_eq!(reply["text"], log.trim_end());
+    assert_eq!(reply["text"], NOT_SEEN);
     assert!(!home.path.exists(), "no home, no socket and no talk");
     assert_eq!(starts(&home), 0);
 
@@ -1492,6 +1497,27 @@ The agents collect facts.\n\
             assert!(args.starts_with("codex\n"), "{args}");
         }
     }
+}
+
+#[test]
+fn with_json_or_a_redirected_output_ask_takes_no_codex_by_itself() {
+    let home = Home::new();
+    ask::stand_ins(&home);
+    let _server = home.stop_on_drop();
+    sign(&home, "claude-auth", SIGNED_OUT);
+    let reply = json(&home, &["ask", QUESTION, "--json"]);
+    assert_eq!(reply["exit"], 2, "{reply}");
+    assert_eq!(reply["text"], NOT_SEEN);
+    let file = home.dir().join("output");
+    let (exit, shown) =
+        ran(ask::terminal(&home, &["ask", QUESTION]).env("HALL_TEST_OUTPUT", &file));
+    assert_eq!(exit, 2, "{shown}");
+    assert_eq!(shown, format!("{NOT_SEEN}\n"));
+    assert_eq!(fs::read_to_string(&file).unwrap(), "Checking claude.\n");
+    assert!(!home.path.exists(), "no home, no socket and no talk");
+    assert_eq!(starts(&home), 0);
+    let claude = ["claude --version", "claude auth status"];
+    assert_eq!(calls(&home), [claude, claude].concat());
 }
 
 #[test]

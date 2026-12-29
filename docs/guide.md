@@ -20,7 +20,7 @@ hall ask "Should we keep the cache on each computer or on one server?"
 
 - 5 agents answer. Without `--dir`, Claude Code agents get no folder. Add `--dir .` to let them read this folder.
 - Before the first start, `hall` checks the program and says what can pay.
-- If only Codex is ready, `hall ask` starts five Codex agents by itself. Codex agents can read the files on your computer.
+- If only Codex is ready, `hall ask` starts five Codex agents by itself. Codex agents can read the files on your computer. With `--json` or a redirected output, it starts nothing and tells you to add `--codex default=5`.
 - If Claude Code and Codex are both ready, Claude Code answers.
 - To choose the program or the number, add `--claude default=9` or `--codex default=5`. `default` is the model that the program selects itself.
 - `--option "TEXT"` adds your own choice. `--format NAME` selects a [format](#choose-a-format). `--starts N` sets the largest number of starts.

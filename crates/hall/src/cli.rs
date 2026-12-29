@@ -343,8 +343,11 @@ fn carry(options: Options, json: bool) -> Response {
 
 fn ask(options: run::ask::Ask, json: bool) -> Response {
     let source = door::source();
-    let person = for_person(source, io::stdout().is_terminal(), json, options.details);
-    run::ask::run(source, options, person, &mut |line| {
+    let stdout_terminal = io::stdout().is_terminal();
+    let person = for_person(source, stdout_terminal, json, options.details);
+    // The details are for a person too, so they do not hide a choice of the hall.
+    let seen = for_person(source, stdout_terminal, json, false);
+    run::ask::run(source, options, person, seen, &mut |line| {
         if !json {
             drop(emit(&Response::text(0, line), false));
         }

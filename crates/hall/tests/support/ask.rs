@@ -98,6 +98,9 @@ pub fn terminal_driver(home: &Home) {
         home.dir().join("terminal"),
         r#"
         echo "$$" > "$HOME/ask.pid"
+        if [ -n "${HALL_TEST_OUTPUT:-}" ]; then
+            exec "$@" > "$HALL_TEST_OUTPUT"
+        fi
         if [ -n "${HALL_TEST_INPUT:-}" ]; then
             exec "$@" < "$HALL_TEST_INPUT"
         fi

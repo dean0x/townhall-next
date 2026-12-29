@@ -13,6 +13,7 @@ use crate::client;
 use crate::host::Home;
 use crate::seat::Program;
 use crate::wire::{BAD_WORD, Command, Request, Response, Source};
+use ready::Instead;
 
 pub struct Ask {
     pub question: String,
@@ -31,7 +32,14 @@ pub struct Ask {
     pub details: bool,
 }
 
-pub fn run(door: Source, mut ask: Ask, person: bool, show: &mut dyn FnMut(&str)) -> Response {
+/// With `seen`, a person at a terminal reads each line of the hall.
+pub fn run(
+    door: Source,
+    mut ask: Ask,
+    person: bool,
+    seen: bool,
+    show: &mut dyn FnMut(&str),
+) -> Response {
     let terminal = matches!(door, Source::Terminal);
     // Nobody can see a choice of the hall here, so an agent starts only what its command names.
     if !terminal && !ask.named {
@@ -49,17 +57,15 @@ pub fn run(door: Source, mut ask: Ask, person: bool, show: &mut dyn FnMut(&str))
     if let Err(response) = watch(&signals.stop, &signals.send) {
         return response;
     }
-    let (pays, claude_repair) = match ready::ready(
-        &home,
-        &mut ask.models,
-        ask.choose,
-        person,
-        &signals.stop,
-        show,
-    ) {
-        Ok(found) => found,
-        Err(response) => return response,
-    };
+    // Codex can read all files, so the hall takes it only where a person reads that.
+    let instead = ask
+        .choose
+        .then_some(if seen { Instead::Take } else { Instead::Name });
+    let (pays, claude_repair) =
+        match ready::ready(&home, &mut ask.models, instead, person, &signals.stop, show) {
+            Ok(found) => found,
+            Err(response) => return response,
+        };
     let Found {
         talk,
         about,
